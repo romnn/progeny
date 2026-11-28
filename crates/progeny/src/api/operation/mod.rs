@@ -26,12 +26,13 @@ mod response;
 use super::route::{self, PathTemplate};
 use super::style::Location;
 use super::{ApiModel, Method, OperationContract, ParamContract};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::Config;
 use crate::contract::{Contracts, Namer, RustIdent, TypeRef};
 use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer, RejectError, RejectKind};
-use crate::doc::{Operation, PathItem};
+use crate::doc::{Operation, PathItem, Server};
 use crate::resolve::ResolvedDocument;
 use crate::schema::SchemaId;
 use crate::shape::Docs;
@@ -59,6 +60,7 @@ pub(super) fn run(
         namer: Namer::default(),
         stems: Namer::default(),
         schemes: super::security::schemes(resolved, ctx),
+        servers: super::servers(resolved),
     };
     let mut operations = Vec::new();
     // Webhooks are deliberately absent: they are carried losslessly in the document model and are
@@ -93,7 +95,7 @@ pub(super) fn run(
     super::security::name_setters(&mut schemes, &mut build.namer);
     Ok(ApiModel {
         operations,
-        servers: Vec::new(),
+        servers: build.servers,
         schemes,
     })
 }
@@ -122,6 +124,9 @@ struct Build<'a> {
     /// The schemes the client sends, read before the walk so each operation can name the ones
     /// it requires.
     schemes: Vec<super::security::CredentialScheme>,
+    /// The document's servers, read before the walk so each operation's own server can be
+    /// settled against the default it would replace.
+    servers: Vec<super::ServerEntry>,
 }
 
 impl Build<'_> {
@@ -182,9 +187,13 @@ impl Build<'_> {
             }
         };
 
+        // The path item's server, settled by the first generated operation that inherits it, so
+        // a server several operations share is reported once, where it is written.
+        let shared = OnceCell::new();
         for (method, operation) in item.operations() {
             let at = at.child(method.slug());
-            if let Some(built) = self.operation(operation, item, method, &template, route, &at, ctx)
+            if let Some(built) =
+                self.operation(operation, item, method, &template, route, &at, &shared, ctx)
             {
                 out.extend(built);
             }
@@ -194,8 +203,9 @@ impl Build<'_> {
     #[expect(
         clippy::too_many_arguments,
         reason = "an operation is the product of its document node, the path item above it, its \
-                  method, its route and where it sits; threading them through a struct would put \
-                  the same values one indirection further away"
+                  method, its route, where it sits and the server its path item's operations \
+                  share; threading them through a struct would put the same values one \
+                  indirection further away"
     )]
     fn operation(
         &mut self,
@@ -205,6 +215,7 @@ impl Build<'_> {
         template: &PathTemplate,
         route: &str,
         at: &JsonPointer,
+        shared: &OnceCell<Option<super::ServerOverride>>,
         ctx: &mut Ctx,
     ) -> Option<Vec<OperationContract>> {
         let mut params = self.params(operation, item, at, ctx)?;
@@ -258,6 +269,9 @@ impl Build<'_> {
         }
 
         let security = self.security(operation, &mut params);
+        // Settled only once the operation is known to be generated: a server nothing sends a
+        // request to loses nothing.
+        let server = self.operation_server(operation, item, at, shared, ctx);
 
         let rust_name = self.name(operation, method, route, at, ctx);
         // Body first, then responses: the order the struct literal used to evaluate them in, kept
@@ -294,7 +308,7 @@ impl Build<'_> {
             pagination: None,
             origin: at.clone(),
             security,
-            server: server_of(operation, item, at, ctx),
+            server,
         };
         // One sibling method per further declared media type. Everything but the name, the body,
         // and the sentence saying which encoding it sends is the primary's: same route, same
@@ -455,44 +469,76 @@ fn docs_of(operation: &Operation) -> Docs {
     }
 }
 
-/// The server an operation, or else its path item, declares in place of the document's.
-///
-/// Any other URL, relative, templated or of another scheme, is reported and left to the client's
-/// base URL, for the reason [`super::ApiModel::default_server_url`] declines them.
-fn server_of(
-    operation: &Operation,
-    item: &PathItem,
-    at: &JsonPointer,
-    ctx: &mut Ctx,
-) -> Option<super::ServerOverride> {
-    let url = operation
-        .servers
-        .as_deref()
-        .or(item.servers.as_deref())?
-        .first()?
-        .url
-        .clone()?;
-    if !url.contains('{') && (url.starts_with("https://") || url.starts_with("http://")) {
-        // The document's server is filled in once the whole model exists.
-        return Some(super::ServerOverride {
-            url: url.trim_end_matches('/').to_owned(),
-            replaces: String::new(),
-        });
+impl Build<'_> {
+    /// The server an operation goes to in place of the document's: its own, or else the one its
+    /// path item declares, which `shared` settles once for every operation inheriting it.
+    fn operation_server(
+        &self,
+        operation: &Operation,
+        item: &PathItem,
+        at: &JsonPointer,
+        shared: &OnceCell<Option<super::ServerOverride>>,
+        ctx: &mut Ctx,
+    ) -> Option<super::ServerOverride> {
+        if let Some(servers) = &operation.servers {
+            return self.server(Some(servers), at, ctx);
+        }
+        shared
+            .get_or_init(|| {
+                let mut item_at = at.clone();
+                item_at.pop();
+                self.server(item.servers.as_deref(), &item_at, ctx)
+            })
+            .clone()
     }
-    // An empty URL is the document's own server, which the client already sends to.
-    if url.is_empty() {
-        return None;
+
+    /// The server an operation or a path item declares in place of the document's, settled
+    /// against the document's own: the client sends the operation there only while it is pointed
+    /// at the document's default server, which the override replaces.
+    ///
+    /// A server the client cannot use is reported where it is written, at `at`, and left to the
+    /// client's base URL: one that is relative, templated or of another scheme, for the reason
+    /// [`super::ApiModel::default_server_url`] declines them, and any server at all when the
+    /// document has no default for it to replace.
+    fn server(
+        &self,
+        servers: Option<&[Server]>,
+        at: &JsonPointer,
+        ctx: &mut Ctx,
+    ) -> Option<super::ServerOverride> {
+        let url = servers?.first()?.url.clone()?;
+        // An empty URL is the document's own server, which the client already sends to.
+        if url.is_empty() {
+            return None;
+        }
+        let unusable = if !super::is_absolute(&url) {
+            "is not an absolute `http` or `https` URL without variables"
+        } else if let Some(default) = self
+            .servers
+            .first()
+            .map(|server| server.url.as_str())
+            .filter(|default| super::is_absolute(default))
+        {
+            return Some(super::ServerOverride {
+                url: url.trim_end_matches('/').to_owned(),
+                // Trimmed as the client trims the base URL it compares against.
+                replaces: default.trim_end_matches('/').to_owned(),
+            });
+        } else {
+            "has no default to replace, because the document's own server is not an absolute \
+             `http` or `https` URL without variables"
+        };
+        ctx.report(Diagnostic::new(
+            BreakageClass::UnsupportedConstruct,
+            Action::Degrade,
+            at.child("servers"),
+            format!(
+                "the server `{url}` declared here {unusable}; requests go to the client's base \
+                 URL instead"
+            ),
+        ));
+        None
     }
-    ctx.report(Diagnostic::new(
-        BreakageClass::UnsupportedConstruct,
-        Action::Degrade,
-        at.child("servers"),
-        format!(
-            "the operation declares the server `{url}`, which is not an absolute `http` or `https` \
-             URL without variables; the request goes to the client's base URL instead"
-        ),
-    ));
-    None
 }
 
 #[cfg(test)]

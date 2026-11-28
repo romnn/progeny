@@ -79,9 +79,14 @@ impl ApiModel {
     /// the document; the renderer's job is only to spell the `impl Default` when there is one.
     pub(crate) fn default_server_url(&self) -> Option<&str> {
         let url = self.servers.first()?.url.as_str();
-        (!url.contains('{') && (url.starts_with("https://") || url.starts_with("http://")))
-            .then_some(url)
+        is_absolute(url).then_some(url)
     }
+}
+
+/// Whether a server URL is one the client can be pointed at as it is written: an absolute `http`
+/// or `https` URL without variables.
+pub(crate) fn is_absolute(url: &str) -> bool {
+    !url.contains('{') && (url.starts_with("https://") || url.starts_with("http://"))
 }
 
 /// A server an operation declares in place of the document's own.
@@ -532,20 +537,6 @@ pub(crate) fn build(
     ctx: &mut Ctx,
 ) -> Result<ApiModel, crate::diag::RejectError> {
     let mut model = operation::run(resolved, contracts, config, ctx)?;
-    model.servers = servers(resolved);
-    // An override replaces the document's own server, so it means nothing where the document
-    // names none the client could be pointed at by default.
-    let default = model.default_server_url().map(ToOwned::to_owned);
-    for operation in &mut model.operations {
-        operation.server = match (operation.server.take(), &default) {
-            (Some(server), Some(default)) => Some(ServerOverride {
-                // Trimmed as the client trims the base URL it compares against.
-                replaces: default.trim_end_matches('/').to_owned(),
-                ..server
-            }),
-            _ => None,
-        };
-    }
     // After the operations exist and before anything renders: a declaration that the document
     // cannot support has to stop generation rather than produce a method that cannot work.
     pagination::attach(&mut model.operations, contracts, config)?;
@@ -554,7 +545,7 @@ pub(crate) fn build(
     Ok(model)
 }
 
-fn servers(resolved: &ResolvedDocument) -> Vec<ServerEntry> {
+pub(crate) fn servers(resolved: &ResolvedDocument) -> Vec<ServerEntry> {
     resolved
         .document()
         .servers
@@ -659,7 +650,8 @@ pub(crate) mod tests {
     }
 
     /// An operation, or else its path item, may name a server of its own, and the operation goes
-    /// there; one with variables is reported and left to the client's base URL.
+    /// there; one with variables, or one with no default server to replace, is reported where it
+    /// is written and left to the client's base URL.
     #[test_util::test]
     fn an_operation_goes_to_the_server_it_declares() {
         let ok = json!({"200": {"description": "ok"}});
@@ -667,6 +659,15 @@ pub(crate) mod tests {
             "/assets": {
                 "servers": [{"url": "https://uploads.example.test/"}],
                 "post": {"operationId": "upload", "responses": ok},
+                // Two media types make two client methods of one declaration.
+                "put": {
+                    "operationId": "replace",
+                    "requestBody": {"content": {
+                        "application/json": {"schema": {"type": "string"}},
+                        "text/plain": {"schema": {"type": "string"}},
+                    }},
+                    "responses": ok,
+                },
                 "get": {
                     "operationId": "list",
                     "servers": [{"url": "https://cdn.example.test"}],
@@ -679,8 +680,19 @@ pub(crate) mod tests {
                 "responses": ok,
             }},
             "/plain": {"get": {"operationId": "plain", "responses": ok}},
+            // Skipped, because no parameter binds `{id}`: a server nothing sends a request to
+            // loses nothing, whether the path item or the operation declares it.
+            "/ghost/{id}": {
+                "servers": [{"url": "https://ghost.example.test"}],
+                "get": {"operationId": "ghost", "responses": ok},
+                "put": {
+                    "operationId": "haunt",
+                    "servers": [{"url": "https://haunt.example.test"}],
+                    "responses": ok,
+                },
+            },
         }));
-        let without_root = model_of(document.clone())?.0;
+        let (without_root, dropped) = model_of(document.clone())?;
         document["servers"] = json!([{"url": "https://api.example.test/"}]);
         let (model, diagnostics) = model_of(document)?;
         let server = |model: &ApiModel, name: &str| {
@@ -709,7 +721,26 @@ pub(crate) mod tests {
         assert_eq!(server(&model, "regional"), Some(None));
         assert_eq!(server(&model, "plain"), Some(None));
         // With no server of the document's own, there is nothing for an override to replace.
+        // Each unused declaration is reported once, where it is written: the path item's, which
+        // three methods share, and the operation's own.
         assert_eq!(server(&without_root, "upload"), Some(None));
+        let unused: Vec<(String, u32)> = dropped
+            .iter()
+            .filter(|diagnostic| diagnostic.detail().contains("has no default to replace"))
+            .map(|diagnostic| {
+                (
+                    diagnostic.location().to_string(),
+                    diagnostic.occurrences().get(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            unused,
+            [
+                ("/paths/~1assets/get/servers".to_owned(), 1),
+                ("/paths/~1assets/servers".to_owned(), 1),
+            ]
+        );
         assert!(
             diagnostics
                 .iter()

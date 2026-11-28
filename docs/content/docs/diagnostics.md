@@ -68,7 +68,7 @@ The catalogue is closed, with no catch-all: a newly observed way for description
 | `nullable-union-branch` | A 3.0 union branch whose only content is `nullable: true`. |
 | `multi-media-type` | A position declaring several media types, of which one is primary. |
 | `undeclared-media-type` | A Swagger 2.0 body or response that no `consumes` or `produces` gives a media type, read as JSON or, for a file, as `application/octet-stream`; or form fields the declared media types cannot carry, sent as a form anyway. |
-| `server-scheme` | Swagger 2.0 `schemes` that no server carries, because the document's server is relative: it has no `host`, or names no scheme an operation's own could replace. Requests use the scheme of the client's base URL. |
+| `server-scheme` | Swagger 2.0 `schemes` that no server carries, because the document has no `host` to make an absolute server from. Requests use the scheme of the client's base URL. |
 | `unsupported-construct` | A construct progeny does not interpret — `not`, `if`/`then`/`else`, `dependentSchemas`, `unevaluated*`, a value constraint such as `pattern` — so the type accepts more than the document allows. |
 | `irreconcilable-all-of` | An `allOf` whose branches cannot be merged into one shape. |
 | `presence-collapse` | An optional and nullable property collapsed onto one `Option`. |

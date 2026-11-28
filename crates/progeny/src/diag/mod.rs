@@ -159,10 +159,9 @@ pub enum BreakageClass {
     /// `formData` parameters cannot be sent in.
     /// The body is sent or read in the media type its schema fits, which the document did not say.
     UndeclaredMediaType,
-    /// Swagger 2.0 `schemes` that no server carries.
+    /// Swagger 2.0 `schemes` that no server carries, because the document has no `host` to make
+    /// an absolute server from.
     ///
-    /// The document's server is relative: it has no host, or names no scheme an operation's own
-    /// could replace.
     /// Requests use whatever scheme the client's base URL has.
     ServerScheme,
     /// A schema construct progeny does not interpret — `not`, `if`/`then`/`else`,
