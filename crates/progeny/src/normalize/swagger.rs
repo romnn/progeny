@@ -358,8 +358,9 @@ impl Upgrade<'_> {
 
     /// The operation's own `schemes`, as servers that replace the document's.
     ///
-    /// Written only where they differ from the document's, and only where a server can carry
-    /// them: an absolute one, which replaces the document's server only when that is absolute too.
+    /// Written only where they differ from the document's, and only where a `host` makes them an
+    /// absolute server; whether that replaces the document's server is the API model's decision,
+    /// as for any OpenAPI 3 operation server.
     fn operation_servers(&mut self, operation: &mut Map<String, Value>, at: &JsonPointer) {
         let schemes = self.ctx.at(at, |ctx| {
             typed(operation, "schemes", ctx, "an array of strings", strings)
@@ -370,7 +371,7 @@ impl Upgrade<'_> {
         if schemes.is_empty() || schemes == self.schemes {
             return;
         }
-        if self.host.is_some() && !self.schemes.is_empty() {
+        if self.host.is_some() {
             operation.insert("servers".to_owned(), Value::Array(self.servers(&schemes)));
             return;
         }
@@ -379,8 +380,8 @@ impl Upgrade<'_> {
             Action::Degrade,
             at.child("servers"),
             "the operation declares `schemes` of its own, which only an absolute server can carry, \
-             and the document's server is not one; requests use the scheme of the client's base \
-             URL",
+             and the document has no `host` to make one from; requests use the scheme of the \
+             client's base URL",
         ));
     }
 
@@ -1502,6 +1503,17 @@ mod tests {
         assert_eq!(item["get"]["servers"], json!([{"url": "http://h/"}]));
         // The same schemes as the document's say nothing an operation needs a server for.
         assert_eq!(item["put"].get("servers"), None);
+        assert_eq!(diagnostics, []);
+
+        // A host makes the operation's server absolute even where the document's own is not;
+        // whether it replaces that one is the API model's decision, made and reported there.
+        let mut hosted = with_paths(&operations);
+        hosted["host"] = json!("h");
+        let (converted, diagnostics) = upgraded(hosted)?;
+        assert_eq!(
+            converted["paths"]["/a"]["put"]["servers"],
+            json!([{"url": "https://h/"}])
+        );
         assert_eq!(diagnostics, []);
 
         // Without a host there is no absolute server to replace the document's with.

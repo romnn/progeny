@@ -35,7 +35,7 @@ pub(crate) use payload::{Skipped, collect as payloads};
 
 use crate::config::Config;
 use crate::contract::{Contracts, RustIdent, TypeRef};
-use crate::diag::{Ctx, JsonPointer};
+use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer};
 use crate::resolve::ResolvedDocument;
 use crate::shape::{Docs, Shapes};
 
@@ -543,7 +543,26 @@ pub(crate) fn build(
                 replaces: default.trim_end_matches('/').to_owned(),
                 ..server
             }),
-            _ => None,
+            (Some(server), None) => {
+                // A further media type's method shares the operation's declaration, which the
+                // primary method reports.
+                if !operation.body_variant {
+                    ctx.report(Diagnostic::new(
+                        BreakageClass::UnsupportedConstruct,
+                        Action::Degrade,
+                        operation.origin.child("servers"),
+                        format!(
+                            "the operation declares the server `{}`, but the document's own \
+                             server is not an absolute `http` or `https` URL without variables, \
+                             so there is no default for it to replace; the request goes to the \
+                             client's base URL instead",
+                            server.url
+                        ),
+                    ));
+                }
+                None
+            }
+            (None, _) => None,
         };
     }
     // After the operations exist and before anything renders: a declaration that the document
@@ -680,7 +699,7 @@ pub(crate) mod tests {
             }},
             "/plain": {"get": {"operationId": "plain", "responses": ok}},
         }));
-        let without_root = model_of(document.clone())?.0;
+        let (without_root, dropped) = model_of(document.clone())?;
         document["servers"] = json!([{"url": "https://api.example.test/"}]);
         let (model, diagnostics) = model_of(document)?;
         let server = |model: &ApiModel, name: &str| {
@@ -708,8 +727,22 @@ pub(crate) mod tests {
         assert_eq!(server(&model, "list"), over("https://cdn.example.test"));
         assert_eq!(server(&model, "regional"), Some(None));
         assert_eq!(server(&model, "plain"), Some(None));
-        // With no server of the document's own, there is nothing for an override to replace.
+        // With no server of the document's own, there is nothing for an override to replace, and
+        // each operation whose server goes unused says so where it, or its path item, declares
+        // one.
         assert_eq!(server(&without_root, "upload"), Some(None));
+        let unused: Vec<String> = dropped
+            .iter()
+            .filter(|diagnostic| diagnostic.detail().contains("no default for it to replace"))
+            .map(|diagnostic| diagnostic.location().to_string())
+            .collect();
+        assert_eq!(
+            unused,
+            [
+                "/paths/~1assets/get/servers",
+                "/paths/~1assets/post/servers"
+            ]
+        );
         assert!(
             diagnostics
                 .iter()

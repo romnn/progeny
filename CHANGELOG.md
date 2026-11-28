@@ -5,6 +5,9 @@
 - **Swagger 2.0 documents are read natively.** A `swagger: "2.0"` document is read as the
   OpenAPI 3.0 document it converts to, and diagnostics and configuration name that document's
   positions.
+- **An operation server the client cannot use is reported.** Where the document's own server is
+  not an absolute `http(s)` URL, an operation's declared server is now an `unsupported-construct`
+  finding rather than silently ignored.
 
 ## v0.1.0
 
