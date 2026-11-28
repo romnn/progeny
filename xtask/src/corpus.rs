@@ -1411,7 +1411,7 @@ mod tests {
                 "pets.3.1.yaml",
                 "notes.md",
             ]
-            .map(|file| camino::Utf8PathBuf::from("convergence").join(file)),
+            .map(camino::Utf8PathBuf::from),
         );
         let checked: Vec<String> = pairs
             .iter()
@@ -1420,8 +1420,8 @@ mod tests {
         assert_eq!(
             checked,
             [
-                "convergence/pets.2.0.yaml against convergence/pets.3.1.yaml",
-                "convergence/pets.3.0.yaml against convergence/pets.3.1.yaml",
+                "pets.2.0.yaml against pets.3.1.yaml",
+                "pets.3.0.yaml against pets.3.1.yaml",
             ]
         );
     }

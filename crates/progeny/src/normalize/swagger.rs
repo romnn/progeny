@@ -579,11 +579,41 @@ impl Upgrade<'_> {
         operation: &JsonPointer,
     ) -> Option<Value> {
         let at = operation.child("requestBody").child("content");
-        let mut content = Map::new();
-        for media_type in self.form_media_types(fields, consumes, &at) {
-            if let Some(entry) = self.form_content(fields, &media_type, &at) {
-                content.insert(media_type, entry);
+        // The first declaration of each name, which a later one does not replace in part.
+        // What the form is sent as, whether it is required and every field come from these alone.
+        let mut firsts: BTreeMap<&str, &Declared> = BTreeMap::new();
+        let mut kept = Vec::new();
+        let mut repeats = Vec::new();
+        for field in fields {
+            if let Some(name) = field.member("name") {
+                if let Some(first) = firsts.get(name) {
+                    repeats.push((name, field, *first));
+                    continue;
+                }
+                firsts.insert(name, field);
             }
+            kept.push(field);
+        }
+        let mut content = Map::new();
+        for media_type in self.form_media_types(&kept, consumes, &at) {
+            let Some(entry) = self.form_content(&kept, &media_type, &at) else {
+                continue;
+            };
+            let properties = at.child(&media_type).child("schema").child("properties");
+            for (name, repeat, first) in &repeats {
+                self.ctx.report(Diagnostic::new(
+                    BreakageClass::QuerySerializationStyle,
+                    Action::Degrade,
+                    properties.child(*name),
+                    format!(
+                        "{} repeats {}; the form keeps the first, its schema and whether it is \
+                         required together",
+                        repeat.describe(),
+                        first.describe()
+                    ),
+                ));
+            }
+            content.insert(media_type, entry);
         }
         if content.is_empty() {
             self.ctx.report(Diagnostic::new(
@@ -610,7 +640,7 @@ impl Upgrade<'_> {
     /// The form media types the operation consumes, or else the one its fields fit.
     fn form_media_types(
         &mut self,
-        fields: &[Declared],
+        fields: &[&Declared],
         consumes: &[String],
         at: &JsonPointer,
     ) -> Vec<String> {
@@ -665,7 +695,7 @@ impl Upgrade<'_> {
     /// Returns `None` when a required field has no faithful encoding in this media type.
     fn form_content(
         &mut self,
-        fields: &[Declared],
+        fields: &[&Declared],
         media_type: &str,
         at: &JsonPointer,
     ) -> Option<Value> {
@@ -674,8 +704,6 @@ impl Upgrade<'_> {
         let mut properties = Map::new();
         let mut required = Vec::new();
         let mut encoding = Map::new();
-        // The first declaration of each name, which a later one does not replace in part.
-        let mut declared: BTreeMap<&str, &Declared> = BTreeMap::new();
         for field in fields {
             let Some(name) = field.member("name") else {
                 let reason = "declares no `name`, so nothing says what to call it on the wire";
@@ -685,21 +713,6 @@ impl Upgrade<'_> {
                 continue;
             };
             let property_at = entry_at.child("schema").child("properties").child(name);
-            if let Some(first) = declared.get(name) {
-                self.ctx.report(Diagnostic::new(
-                    BreakageClass::QuerySerializationStyle,
-                    Action::Degrade,
-                    property_at,
-                    format!(
-                        "{} repeats {}; the form keeps the first, its schema and whether it is \
-                         required together",
-                        field.describe(),
-                        first.describe()
-                    ),
-                ));
-                continue;
-            }
-            declared.insert(name, field);
             let format = field.member("collectionFormat").unwrap_or("csv");
             let field_encoding = match field_encoding(&field.parameter, format, multipart) {
                 Ok(found) => found,
@@ -719,7 +732,8 @@ impl Upgrade<'_> {
                 "required" => !value.is_boolean(),
                 _ => true,
             });
-            if schema.remove("allowEmptyValue").is_some() {
+            // `false` is Swagger's default, which says nothing a form loses.
+            if schema.remove("allowEmptyValue") == Some(Value::Bool(true)) {
                 self.ctx.report(Diagnostic::new(
                     BreakageClass::QuerySerializationStyle,
                     Action::Warn,
@@ -894,6 +908,9 @@ impl Upgrade<'_> {
     /// base, by its own name.
     fn mapping(&mut self, schemas: &mut Map<String, Value>, base: &str) {
         let descendants = descendants(schemas, base);
+        let composes = schemas
+            .get(base)
+            .is_some_and(|schema| schema.get("allOf").is_some());
         let at = component_schemas().child(base).child("discriminator");
         let Some(Value::Object(discriminator)) = schemas
             .get_mut(base)
@@ -908,7 +925,9 @@ impl Upgrade<'_> {
             .to_owned();
         // The base's own name is a tag Swagger allows, and no mapping can name the base: a
         // union cannot hold itself.
-        // What either finding says holds however the base is classified, as a union or not.
+        // A base that composes `allOf` itself is never read as a union, which a test pins against
+        // the generated types.
+        // What the other findings say holds however the base is classified, as a union or not.
         let detail = match descendants.as_slice() {
             [] => return,
             [only] => format!(
@@ -916,6 +935,13 @@ impl Upgrade<'_> {
                  `{only}` is the one definition extending `{base}`; one variant makes no union, so \
                  none is generated, and the members `{only}` adds are part of no generated variant \
                  of `{base}`"
+            ),
+            _ if composes => format!(
+                "Swagger 2.0 reads `{property}` as the name of the definition a payload is, and \
+                 the mapping names the definitions extending `{base}`; `{base}` composes `allOf` \
+                 itself, which is not read as a union, so no dispatch over them is generated: a \
+                 payload is read as `{base}` whatever `{property}` names, and the members a \
+                 descendant adds are read through `{base}`, as members it does not declare"
             ),
             _ => format!(
                 "Swagger 2.0 reads `{property}` as the name of the definition a payload is, and \
@@ -1652,6 +1678,50 @@ mod tests {
         );
     }
 
+    /// A repeat the form does not keep has no say in how it is sent: a later `type: file`
+    /// declaration of a string field does not make the form multipart, which cannot send the
+    /// required CSV field.
+    #[test_util::test]
+    fn a_repeated_form_field_does_not_choose_the_media_type() {
+        let (converted, diagnostics) = upgraded(with_paths(&json!({"/a": {"post": {
+            "parameters": [
+                {"name": "note", "in": "formData", "type": "string"},
+                {"name": "note", "in": "formData", "type": "file"},
+                {"name": "tags", "in": "formData", "type": "array", "items": {"type": "string"},
+                 "collectionFormat": "csv", "required": true},
+            ],
+            "responses": {},
+        }}})))?;
+        // The operation survives, sent as the urlencoded form its kept fields fit.
+        assert_eq!(
+            converted["paths"]["/a"]["post"]["requestBody"],
+            json!({"required": true, "content": {"application/x-www-form-urlencoded": {
+                "schema": {
+                    "type": "object",
+                    "required": ["tags"],
+                    "properties": {
+                        "note": {"type": "string"},
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                    },
+                },
+                "encoding": {"tags": {"style": "form", "explode": false}},
+            }}})
+        );
+        assert_eq!(
+            found(&diagnostics),
+            [
+                "degrade: undeclared-media-type at /paths/~1a/post/requestBody/content",
+                "degrade: query-serialization-style at \
+                 /paths/~1a/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/note",
+            ]
+        );
+        assert!(
+            diagnostics[0].detail().contains("none of them is a file"),
+            "{}",
+            diagnostics[0].detail()
+        );
+    }
+
     #[test_util::test]
     fn a_member_the_rewrite_reads_stays_where_it_was_when_it_is_malformed() {
         let mut document = with_paths(&json!({"/a": {
@@ -1746,7 +1816,7 @@ mod tests {
                 {"name": "text", "in": "formData", "required": true, "type": "string",
                  "description": "d", "allowEmptyValue": true},
                 {"name": "labels", "in": "formData", "type": "array", "items": {"type": "string"},
-                 "collectionFormat": "multi"},
+                 "collectionFormat": "multi", "allowEmptyValue": false},
             ],
             "responses": {},
         }}})))?;
@@ -1768,7 +1838,8 @@ mod tests {
                 "multipart/form-data": {"schema": schema},
             }})
         );
-        // Dropped from both forms, and said so at both properties.
+        // `allowEmptyValue` is dropped from both forms, and only the `true` that says something is
+        // reported, at both properties of its field.
         assert_eq!(
             found(&diagnostics),
             ["warn: query-serialization-style at \
@@ -2206,6 +2277,58 @@ mod tests {
         assert!(
             edges.iter().any(|detail| detail.contains("no union")),
             "{edges:?}"
+        );
+    }
+
+    /// What the edge case says a base composing `allOf` costs, read off the generated types.
+    #[test_util::test]
+    fn a_discriminator_base_composing_all_of_dispatches_nothing() {
+        let mut document = with_paths(&json!({
+            "/pets": {"get": {"operationId": "getPet", "produces": ["application/json"],
+                "responses": {"200": {"description": "ok", "schema": {"$ref": "#/definitions/Pet"}}}}},
+        }));
+        let extending = |member: &str| {
+            json!({"allOf": [{"$ref": "#/definitions/Pet"},
+                             {"type": "object", "properties": {member: {"type": "integer"}}}]})
+        };
+        document["definitions"] = json!({
+            "Common": {"type": "object", "properties": {"id": {"type": "integer"}}},
+            "Pet": {"discriminator": "kind", "required": ["kind"], "allOf": [
+                {"$ref": "#/definitions/Common"},
+                {"type": "object", "properties": {"kind": {"type": "string"}}},
+            ]},
+            "Cat": extending("lives"),
+            "Dog": extending("barks"),
+        });
+        let output = generate(&serde_json::to_vec(&document)?, &Config::default())?;
+        let types = &output.files[Utf8Path::new("src/types.rs")];
+
+        // `Pet` is a struct, so a `Cat` or `Dog` payload is read as one, with the members its
+        // definition adds kept beside the declared ones rather than read as its own type.
+        assert!(!types.contains("pub enum Pet"), "{types}");
+        let pet = declaration(types, "pub struct Pet")?;
+        assert!(
+            !pet.contains("lives") && !pet.contains("barks") && pet.contains("extra"),
+            "{pet}"
+        );
+        // Each descendant is still a type of its own where the description names it.
+        let cat = declaration(types, "pub struct Cat")?;
+        let dog = declaration(types, "pub struct Dog")?;
+        assert!(cat.contains("lives"), "{cat}");
+        assert!(dog.contains("barks"), "{dog}");
+
+        let edges: Vec<&str> = output
+            .diagnostics
+            .iter()
+            .filter(|found| found.class() == BreakageClass::DiscriminatorEdgeCase)
+            .map(Diagnostic::detail)
+            .collect();
+        let [edge] = edges.as_slice() else {
+            eyre::bail!("one discriminator edge case, not {edges:?}");
+        };
+        assert!(
+            edge.contains("no dispatch over them is generated"),
+            "{edge}"
         );
     }
 
