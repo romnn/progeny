@@ -1072,14 +1072,16 @@ impl Walk<'_> {
         }
     }
 
-    /// A parameter's name and location, through a component reference; `None` for one that has
-    /// no name, or whose reference addresses no parameter, which is reported where it is read.
+    /// A parameter's name and location, through the component the walk resolved its reference to;
+    /// `None` for one that has no name, or whose reference addresses no parameter, which is
+    /// reported where it is read.
     fn identity<'p>(&'p self, parameter: &'p MaybeRef<Parameter>) -> Option<(&'p str, &'p str)> {
         let parameter = match parameter {
             MaybeRef::Item(parameter) => parameter,
             MaybeRef::Reference(reference) => {
-                let name = self.chase(reference.target.as_deref()?, Section::Parameters)?;
-                match self.components?.parameters.as_ref()?.get(&name)? {
+                let written = reference.target.clone()?;
+                let name = self.targets.get(&(Section::Parameters, written))?;
+                match self.components?.parameters.as_ref()?.get(name)? {
                     MaybeRef::Item(parameter) => parameter,
                     MaybeRef::Reference(_) => return None,
                 }
