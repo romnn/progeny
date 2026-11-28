@@ -1,8 +1,11 @@
 //! Generate a Rust client and server from an OpenAPI description.
 //!
-//! progeny reads an OpenAPI 3.0.x or 3.1.x document — JSON or YAML, including the imperfect
-//! documents large real services actually publish — and produces the calling side, the serving
-//! side, and the shared type layer, so that the program and the description cannot disagree.
+//! progeny reads an OpenAPI 3.0.x, 3.1.x or Swagger 2.0 document — JSON or YAML, including the
+//! imperfect documents large real services actually publish — and produces the calling side, the
+//! serving side, and the shared type layer, so that the program and the description cannot
+//! disagree.
+//! A Swagger 2.0 document is read as the OpenAPI 3.0 document it converts to, and every position a
+//! diagnostic or the configuration names is a position of that document.
 //!
 //! Three properties govern the whole design:
 //!
@@ -20,7 +23,7 @@
 //! Implemented: loading, dialect normalization, the lossless document and schema model, reference
 //! resolution, shape classification, the wire contracts, and all three renderers — the shared type
 //! layer, the client, and the server. The model's fidelity is gated by a round trip over a corpus
-//! of 78 published descriptions; the generated crates are gated by compiling *and linting* them,
+//! of 85 published descriptions; the generated crates are gated by compiling *and linting* them,
 //! by running serde against the payloads those descriptions carry, and by standing one generated
 //! client up against the generated server of the same document over a real socket.
 //!

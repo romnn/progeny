@@ -1,8 +1,9 @@
 # progeny conformance corpus — provenance manifest
 #
-# 78 real-world OpenAPI documents, plus hermetic fixtures that each pin a generated
-# crate shape a real document is too large to stand in for. Vendor specs are NOT
-# committed: they total ~117 MB and their redistribution rights vary by publisher.
+# 85 real-world OpenAPI and Swagger 2.0 documents, plus hermetic fixtures that each
+# pin a generated crate shape a real document is too large to stand in for. Vendor
+# specs are NOT committed: they total ~117 MB and their redistribution rights vary by
+# publisher.
 # `cargo xtask corpus --fetch` downloads each `url` into `corpus/cache/`
 # (gitignored); only this manifest and specs marked `local = true` live in git.
 # A committed spec that cannot be read fails every corpus run, selected or not.
@@ -91,6 +92,14 @@ bad_examples = [
   "CreateMessageParamsWithoutStream",
   "Message",
 ]
+
+[[spec]]
+name = "argo-workflows"
+version = "2.0"
+url = "https://raw.githubusercontent.com/argoproj/argo-workflows/main/api/openapi-spec/swagger.json"
+rev = "df1095326ef1fd8bc8529f992660d323ef0038e0"
+file = "argo-workflows.json"
+notes = "Swagger 2.0; a host with a port and no basePath, `multi` query arrays"
 
 [[spec]]
 name = "bare-operation"
@@ -233,6 +242,14 @@ file = "discord.json"
 mock = true
 
 [[spec]]
+name = "docker"
+version = "2.0"
+url = "https://raw.githubusercontent.com/moby/moby/master/api/swagger.yaml"
+rev = "645f1c4c50c2d98934d5b099d65811f0f0e71129"
+file = "docker.yaml"
+notes = "Swagger 2.0 YAML, the Docker Engine API; schemes without a host, x-nullable, response examples"
+
+[[spec]]
 name = "dub"
 version = "3.0"
 url = "https://spec.speakeasy.com/dub/dub/dub-with-code-samples"
@@ -271,6 +288,14 @@ bad_examples = [
 ]
 
 [[spec]]
+name = "gitea"
+version = "2.0"
+url = "https://raw.githubusercontent.com/go-gitea/gitea/main/templates/swagger/v1-swagger.generated.json"
+rev = "16070126c36cfe8f8a4ffd42ac41bcf2308c2d85"
+file = "gitea.json"
+notes = "Swagger 2.0; formData file uploads, seven apiKey schemes"
+
+[[spec]]
 name = "github-31"
 version = "3.1"
 url = "https://raw.githubusercontent.com/github/rest-api-description/main/descriptions-next/api.github.com/api.github.com.json"
@@ -284,6 +309,22 @@ version = "3.1"
 url = "https://api.gladia.io/openapi.json"
 file = "gladia.json"
 notes = "webhooks, multipart, discriminator; speech-to-text FastAPI"
+
+[[spec]]
+name = "grafana"
+version = "2.0"
+url = "https://raw.githubusercontent.com/grafana/grafana/main/public/api-merged.json"
+rev = "ec2981390a5e11c3fd10f34abc3f59feb01157bb"
+file = "grafana.json"
+notes = "Swagger 2.0; 167 top-level responses, apiKey and basic schemes"
+
+[[spec]]
+name = "harbor"
+version = "2.0"
+url = "https://raw.githubusercontent.com/goharbor/harbor/main/api/v2.0/swagger.yaml"
+rev = "3cc8b5c161d34de16b27c17d1b2fc4bc5a7a046f"
+file = "harbor.yaml"
+notes = "Swagger 2.0 YAML; host and schemes, top-level parameters and responses"
 
 [[spec]]
 name = "hetzner-cloud"
@@ -309,6 +350,14 @@ bad_examples = [
   "create_an_entity_parameters",
   "sandbox_create_a_card_token_parameters",
 ]
+
+[[spec]]
+name = "incus"
+version = "2.0"
+url = "https://raw.githubusercontent.com/lxc/incus/main/doc/rest-api.yaml"
+rev = "447e337ce6a6fd96a67e4d10aba14b6cefd35095"
+file = "incus.yaml"
+notes = "Swagger 2.0 YAML; top-level responses, operations that declare no produces"
 
 [[spec]]
 name = "influxdb"
@@ -382,6 +431,14 @@ url = "https://raw.githubusercontent.com/klaviyo/openapi/main/openapi/stable.jso
 rev = "4de9607ca1d43b67e2f91aebaa4fa027012f2727"
 file = "klaviyo.json"
 notes = "180 oneOf; official stable.json"
+
+[[spec]]
+name = "kubernetes"
+version = "2.0"
+url = "https://raw.githubusercontent.com/kubernetes/kubernetes/master/api/openapi-spec/swagger.json"
+rev = "ce9710e510979a14cdbe27f70fd695cf5a703db7"
+file = "kubernetes.json"
+notes = "Swagger 2.0, ~4 MB; path-level and top-level parameters, per-operation schemes"
 
 [[spec]]
 name = "lago"

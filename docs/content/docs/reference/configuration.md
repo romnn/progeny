@@ -11,7 +11,7 @@ The CLI reads it with `--config`. A library caller deserializes the same TOML in
 
 ## Addressing the document
 
-Every key that names something in the document uses one grammar. A key starting with `/` is a JSON Pointer to where the thing is written, such as `/components/schemas/Pet` or `/paths/~1pets/get`. Anything else is a name in the thing's own namespace: the `components.schemas` name for a type, the generated method name for an operation. A key that names nothing is an error.
+Every key that names something in the document uses one grammar. A key starting with `/` is a JSON Pointer to where the thing is written, such as `/components/schemas/Pet` or `/paths/~1pets/get`. Anything else is a name in the thing's own namespace: the `components.schemas` name for a type, the generated method name for an operation. A key that names nothing is an error. In a Swagger 2.0 document, a pointer names a position of the [OpenAPI 3 document it is read as]({{< relref "../introduction.md#swagger-20" >}}).
 
 ## Output
 

@@ -8,8 +8,8 @@
 #
 # Every member is pinned, committed or fetched at a recorded commit, so a publisher cannot change
 # a pull request's result; live documents run in the nightly full corpus. Chosen from `notes` in
-# manifest.toml so the eight cover both dialects, both serialization formats, and the constructs
-# that break generators:
+# manifest.toml so the nine cover the three dialects, both serialization formats, and the
+# constructs that break generators:
 #
 #   petstore-31   hermetic and committed — the one spec that needs no network
 #   github-31     3.1, ~4 MB, the size ceiling
@@ -19,6 +19,7 @@
 #   lithic        3.1, 99 oneOf, 86 const, patternProperties
 #   influxdb      3.0 YAML, binary bodies
 #   oxide         3.0, the predecessor's flagship consumer spec — regression protection
+#   docker        Swagger 2.0 YAML, the Docker Engine API
 #
 # Deliberately absent: `zendesk`, whose bare `=` scalar (a YAML 1.1 `!!value` tag) is
 # covered by a loader unit test rather than by paying for a large spec, and `launchdarkly`,
@@ -27,7 +28,7 @@
 # The former derive hole is closed by Workspace packaging. As one crate Cloudflare's derive
 # rendering has a 14.7 GiB pressured floor, too large for a hosted runner. Split into types,
 # client, and server, the largest measured member is 9.19 GiB. CI therefore compiles all
-# eight documents through both serde strategies without an exclusion.
+# nine documents through both serde strategies without an exclusion.
 quick = [
   "petstore-31",
   "github-31",
@@ -37,4 +38,5 @@ quick = [
   "lithic",
   "influxdb",
   "oxide",
+  "docker",
 ]

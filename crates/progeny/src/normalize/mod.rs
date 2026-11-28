@@ -17,6 +17,11 @@
 //! `exclusiveMinimum` (`openai` writes 7). Version-gating a repair for a form that is never valid
 //! would help nobody. Those two are diagnosed where they are defects; the dialect rows are silent,
 //! because for a 3.0 document they are the documented normalization rather than a finding.
+//!
+//! A Swagger 2.0 document is first rewritten into the OpenAPI 3.0 document it describes, by
+//! [`swagger`], and from there on is read as one.
+
+mod swagger;
 
 use serde_json::{Map, Value};
 
@@ -99,7 +104,7 @@ impl Normalized {
     }
 }
 
-/// The `openapi` version a document declared.
+/// The version a document declared: its `openapi`, or a Swagger document's `swagger`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Version {
     pub(crate) major: u32,
@@ -117,8 +122,13 @@ pub(crate) fn normalize(value: Value, ctx: &mut Ctx) -> Result<Normalized, Rejec
         ));
     };
 
-    let version = version(&root)?;
-    if version.major != 3 {
+    let swagger = root.contains_key("swagger");
+    let version = if swagger {
+        swagger_version(&root)?
+    } else {
+        version(&root)?
+    };
+    if !swagger && version.major != 3 {
         return Err(RejectError::new(
             RejectKind::UnsupportedVersion,
             format!(
@@ -133,6 +143,9 @@ pub(crate) fn normalize(value: Value, ctx: &mut Ctx) -> Result<Normalized, Rejec
             RejectKind::NoOperations,
             "the document has neither `paths` nor `webhooks`, so it describes no operations",
         ));
+    }
+    if swagger {
+        root = swagger::upgrade(root, ctx);
     }
 
     // A minor version from the future is read as 3.1 rather than rejected: 3.1 is the dialect the
@@ -157,7 +170,9 @@ pub(crate) fn normalize(value: Value, ctx: &mut Ctx) -> Result<Normalized, Rejec
         report_dialect(ctx, JsonPointer::root().child("jsonSchemaDialect"), dialect);
     }
 
-    let dialect_30 = version.minor == 0;
+    // Swagger 2.0's schema dialect is the one 3.0 inherited, so a converted document is read as
+    // 3.0.
+    let dialect_30 = swagger || version.minor == 0;
     let mut walk = Walk {
         ctx,
         at: JsonPointer::root(),
@@ -274,6 +289,36 @@ fn version(root: &Map<String, Value>) -> Result<Version, RejectError> {
     };
 
     Ok(Version { major, minor, text })
+}
+
+/// The version of a document with a `swagger` member, which progeny reads when it is 2.0.
+fn swagger_version(root: &Map<String, Value>) -> Result<Version, RejectError> {
+    if root.contains_key("openapi") {
+        return Err(RejectError::new(
+            RejectKind::UnsupportedVersion,
+            "the document declares both `swagger` and `openapi`, so which of the two \
+             specifications it follows is ambiguous",
+        )
+        .at(JsonPointer::root()));
+    }
+    // A number as well as a string, as for `openapi`: YAML resolves an unquoted `2.0` to one.
+    let text = match root.get("swagger") {
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    };
+    if text != "2.0" {
+        return Err(RejectError::new(
+            RejectKind::UnsupportedVersion,
+            format!("`swagger: {text}` is not 2.0, the one Swagger version progeny reads"),
+        )
+        .at(JsonPointer::root().child("swagger")));
+    }
+    Ok(Version {
+        major: 2,
+        minor: 0,
+        text,
+    })
 }
 
 /// The path-item members that hold operations, as the wire spells them.
@@ -1665,6 +1710,34 @@ mod tests {
         assert_eq!(out.version().text, "3.0");
     }
 
+    /// A Swagger 2.0 document is converted, then read as 3.0: its schema dialect is the one 3.0
+    /// inherited.
+    #[test_util::test]
+    fn a_swagger_20_document_is_read_as_the_30_document_it_converts_to() {
+        // A number as well as a string, which is what YAML makes of an unquoted `2.0`.
+        for declared in [json!("2.0"), json!(2.0)] {
+            let document = json!({
+                "swagger": declared,
+                "paths": {},
+                "definitions": {"S": {"type": "string", "x-nullable": true}},
+            });
+            let out = normalize(document, &mut Ctx::new())?;
+            assert_eq!(
+                out.version(),
+                &super::Version {
+                    major: 2,
+                    minor: 0,
+                    text: "2.0".to_owned(),
+                }
+            );
+            assert!(out.dialect_30());
+            assert_eq!(
+                out.into_value()["components"]["schemas"]["S"],
+                json!({"type": ["string", "null"]})
+            );
+        }
+    }
+
     #[test_util::test]
     fn the_declared_version_string_is_not_rewritten() {
         let out = normalized(json!({"openapi": "3.0.2", "paths": {}}))?;
@@ -1700,6 +1773,16 @@ mod tests {
                 RejectKind::UnsupportedVersion,
             ),
             (json!({"openapi": "3.1.0"}), RejectKind::NoOperations),
+            (
+                json!({"swagger": "3.0", "paths": {}}),
+                RejectKind::UnsupportedVersion,
+            ),
+            // Which of the two specifications the document follows is anybody's guess.
+            (
+                json!({"swagger": "2.0", "openapi": "3.0.0", "paths": {}}),
+                RejectKind::UnsupportedVersion,
+            ),
+            (json!({"swagger": "2.0"}), RejectKind::NoOperations),
         ] {
             assert_eq!(
                 normalize(value.clone(), &mut ctx)

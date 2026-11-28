@@ -26,7 +26,7 @@ bookToc: false
 
 </div>
 
-progeny reads an OpenAPI 3.0.x or 3.1.x document (JSON or YAML) and emits the calling side (`reqwest`), the serving side (`axum`), and the shared type layer, so the program and the description cannot disagree. Every deviation from the input document is a structured diagnostic rather than silence, and the cost of compiling the generated crate is a measured property rather than folklore.
+progeny reads an OpenAPI 3.0.x, 3.1.x or Swagger 2.0 document (JSON or YAML) and emits the calling side (`reqwest`), the serving side (`axum`), and the shared type layer, so the program and the description cannot disagree. Every deviation from the input document is a structured diagnostic rather than silence, and the cost of compiling the generated crate is a measured property rather than folklore.
 
 ## What it does
 

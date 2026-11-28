@@ -6,7 +6,7 @@ bookFlatSection: false
 
 # Documentation
 
-progeny generates a Rust client, a Rust server, and the type layer they share from an OpenAPI 3.0.x or 3.1.x description. This documentation covers running it, configuring it, what it generates, and how it reports what it could not represent.
+progeny generates a Rust client, a Rust server, and the type layer they share from an OpenAPI 3.0.x, 3.1.x or Swagger 2.0 description. This documentation covers running it, configuring it, what it generates, and how it reports what it could not represent.
 
 ## Start here
 

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Swagger 2.0 documents are read natively.** A `swagger: "2.0"` document is read as the
+  OpenAPI 3.0 document it converts to, and diagnostics and configuration name that document's
+  positions.
+
 ## v0.1.0
 
 - **Breaking: a binary server response streams.** Its arm carries an `axum::body::Body` instead

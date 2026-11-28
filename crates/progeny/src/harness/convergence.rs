@@ -10,7 +10,7 @@ use super::trip::diff;
 use crate::diag::{Ctx, Diagnostic, JsonPointer, RejectError};
 use crate::{api, contract, doc, load, normalize, render, resolve, shape};
 
-/// What comparing a 3.0 document with its hand-written 3.1 equivalent found.
+/// What comparing a 3.0 or Swagger 2.0 document with its hand-written 3.1 equivalent found.
 #[derive(Debug, Clone)]
 pub struct Convergence {
     /// Where the two models disagree. Empty means the normalization did its job.
@@ -43,7 +43,7 @@ impl Convergence {
     }
 }
 
-/// Check that a 3.0 document and its 3.1 equivalent generate the same thing.
+/// Check that a 3.0 or Swagger 2.0 document and its 3.1 equivalent generate the same thing.
 ///
 /// The two dialects are supposed to converge on one lowering, and a normalization row that is
 /// merely *self-consistent* would satisfy the round-trip property while still meaning the wrong
@@ -57,13 +57,15 @@ impl Convergence {
 /// the source is a defect in a later stage.
 ///
 /// The `openapi` member is excluded from the model comparison: it is the one member the two
-/// documents are *supposed* to disagree about, and normalization deliberately does not rewrite it.
+/// documents are *supposed* to disagree about.
+/// Normalization deliberately leaves a 3.0 document's as written, and a converted Swagger 2.0
+/// document's says 3.0.
 ///
 /// # Errors
 ///
 /// Returns [`RejectError`] when either document is unusable.
-pub fn convergence(three_zero: &[u8], three_one: &[u8]) -> Result<Convergence, RejectError> {
-    let old = generated(three_zero)?;
+pub fn convergence(older: &[u8], three_one: &[u8]) -> Result<Convergence, RejectError> {
+    let old = generated(older)?;
     let new = generated(three_one)?;
 
     let mut differences = Vec::new();
@@ -203,24 +205,33 @@ mod tests {
 
     #[test_util::test]
     fn the_two_dialects_converge_on_one_model() {
-        // The committed pair, so the check runs offline in `task test` as well as in the corpus.
-        const OLD: &[u8] = include_bytes!("../../../../corpus/convergence/dialects.3.0.yaml");
-        const NEW: &[u8] = include_bytes!("../../../../corpus/convergence/dialects.3.1.yaml");
-        let result = super::convergence(OLD, NEW)?;
-        // Three assertions rather than one `is_clean`, because they fail for three different
-        // reasons: a model difference is a normalization defect, a source difference with the
-        // models agreeing is a defect in a stage after it, and an asymmetric loss means one dialect
-        // was understood less well than the other.
-        assert!(result.differences.is_empty(), "{:#?}", result.differences);
-        assert!(result.output.is_empty(), "{:#?}", result.output);
-        assert!(result.asymmetric.is_empty(), "{:#?}", result.asymmetric);
-        assert!(result.is_clean());
-        // Two empty renderings compare equal, so the source half of this gate would pass whether or
-        // not it worked. What makes it a check is that there was something to compare.
-        let rendered = super::generated(NEW)?.files;
-        let types = &rendered[camino::Utf8Path::new("src/types.rs")];
-        assert!(types.contains("pub struct"), "{types}");
-        assert!(types.contains("pub enum"), "{types}");
+        // The committed pairs, so the check runs offline in `task test` as well as in the corpus.
+        for (old, new) in [
+            (
+                include_bytes!("../../../../corpus/convergence/dialects.3.0.yaml").as_slice(),
+                include_bytes!("../../../../corpus/convergence/dialects.3.1.yaml").as_slice(),
+            ),
+            (
+                include_bytes!("../../../../corpus/convergence/swagger.2.0.yaml").as_slice(),
+                include_bytes!("../../../../corpus/convergence/swagger.3.1.yaml").as_slice(),
+            ),
+        ] {
+            let result = super::convergence(old, new)?;
+            // Three assertions rather than one `is_clean`, because they fail for three different
+            // reasons: a model difference is a normalization defect, a source difference with the
+            // models agreeing is a defect in a stage after it, and an asymmetric loss means one
+            // dialect was understood less well than the other.
+            assert!(result.differences.is_empty(), "{:#?}", result.differences);
+            assert!(result.output.is_empty(), "{:#?}", result.output);
+            assert!(result.asymmetric.is_empty(), "{:#?}", result.asymmetric);
+            // Two empty renderings compare equal, so the source half of this gate would pass
+            // whether or not it worked.
+            // What makes it a check is that there was something to compare.
+            let rendered = super::generated(new)?.files;
+            let types = &rendered[camino::Utf8Path::new("src/types.rs")];
+            assert!(types.contains("pub struct"), "{types}");
+            assert!(types.contains("pub enum"), "{types}");
+        }
     }
 
     #[test_util::test]

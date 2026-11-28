@@ -1,0 +1,225 @@
+# The Swagger 2.0 half of the convergence pair: every construct whose conversion to OpenAPI 3 is
+# exact. `swagger.3.1.yaml` states the same API independently, and the two must generate the same
+# crate with the same losses, so a lossy construct has no place here.
+swagger: "2.0"
+info:
+  title: Pet shelter
+  version: "1.0.0"
+host: api.example.com
+basePath: /v1
+schemes: [https, http]
+consumes: [application/json]
+produces: [application/json]
+securityDefinitions:
+  basic:
+    type: basic
+  key:
+    type: apiKey
+    name: X-Api-Key
+    in: header
+  oauth:
+    type: oauth2
+    flow: accessCode
+    authorizationUrl: https://auth.example.com/authorize
+    tokenUrl: https://auth.example.com/token
+    scopes:
+      read: read pets
+      write: change pets
+security:
+  - basic: []
+parameters:
+  # Shared by two operations that consume different media types.
+  PetBody:
+    name: pet
+    in: body
+    required: true
+    schema:
+      $ref: "#/definitions/Pet"
+  # A path array, separated by commas as `csv` says.
+  PetIds:
+    name: petIds
+    in: path
+    required: true
+    type: array
+    items:
+      type: integer
+responses:
+  # Shared by two operations that produce different media types.
+  NotFound:
+    description: no such pet
+    schema:
+      $ref: "#/definitions/Error"
+paths:
+  /pets:
+    get:
+      operationId: listPets
+      parameters:
+        - name: tags
+          in: query
+          type: array
+          items:
+            type: string
+        - name: ids
+          in: query
+          type: array
+          items:
+            type: integer
+          collectionFormat: multi
+        - name: words
+          in: query
+          type: array
+          items:
+            type: string
+          collectionFormat: ssv
+        - name: codes
+          in: query
+          type: array
+          items:
+            type: string
+          collectionFormat: pipes
+        - name: X-Trace
+          in: header
+          type: array
+          items:
+            type: string
+        - name: limit
+          in: query
+          type: integer
+          format: int32
+          default: 20
+      responses:
+        "200":
+          description: the pets
+          schema:
+            type: array
+            items:
+              $ref: "#/definitions/Pet"
+          headers:
+            X-Total:
+              type: integer
+          examples:
+            application/json:
+              - name: Rex
+        "404":
+          $ref: "#/responses/NotFound"
+    post:
+      operationId: createPet
+      security:
+        - oauth: [write]
+      parameters:
+        - $ref: "#/parameters/PetBody"
+      responses:
+        "201":
+          description: created
+          schema:
+            $ref: "#/definitions/Pet"
+  /pets/{petIds}:
+    # Inherited by the one operation, body and all.
+    parameters:
+      - $ref: "#/parameters/PetIds"
+      - name: patch
+        in: body
+        schema:
+          $ref: "#/definitions/Pet"
+    patch:
+      operationId: patchPets
+      consumes: [application/merge-patch+json]
+      security:
+        - key: []
+      responses:
+        "204":
+          description: patched
+  /pets/{petIds}/replace:
+    put:
+      operationId: replacePets
+      consumes: [application/merge-patch+json]
+      parameters:
+        - $ref: "#/parameters/PetIds"
+        - $ref: "#/parameters/PetBody"
+      responses:
+        "204":
+          description: replaced
+  /pets/{petId}/photo:
+    parameters:
+      - name: petId
+        in: path
+        required: true
+        type: string
+    get:
+      operationId: getPhoto
+      produces: [image/png]
+      responses:
+        "200":
+          description: the photo
+          schema:
+            type: file
+        "404":
+          $ref: "#/responses/NotFound"
+    put:
+      operationId: putPhoto
+      consumes: [multipart/form-data]
+      parameters:
+        - name: photo
+          in: formData
+          required: true
+          type: file
+        - name: caption
+          in: formData
+          type: string
+      responses:
+        "204":
+          description: stored
+  /pets/{petId}/notes:
+    parameters:
+      - name: petId
+        in: path
+        required: true
+        type: string
+    post:
+      operationId: addNote
+      consumes: [application/x-www-form-urlencoded, multipart/form-data]
+      parameters:
+        - name: text
+          in: formData
+          required: true
+          type: string
+        - name: labels
+          in: formData
+          type: array
+          items:
+            type: string
+          collectionFormat: multi
+      responses:
+        "204":
+          description: noted
+definitions:
+  Pet:
+    type: object
+    required: [name]
+    properties:
+      name:
+        type: string
+        example: Rex
+      nickname:
+        type: string
+        x-nullable: true
+      status:
+        type: string
+        enum: [available, adopted]
+      category:
+        $ref: "#/definitions/Category"
+  Category:
+    type: object
+    properties:
+      id:
+        type: integer
+        format: int64
+      label:
+        type: string
+        x-nullable: false
+  Error:
+    type: object
+    required: [message]
+    properties:
+      message:
+        type: string

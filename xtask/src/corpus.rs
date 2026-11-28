@@ -733,45 +733,34 @@ fn transient(error: &ureq::Error) -> bool {
     }
 }
 
-/// Check every 3.0/3.1 pair, and say how many disagreed.
+/// Check every 3.0/3.1 and 2.0/3.1 pair, and say how many disagreed.
 ///
-/// A pair is two hand-written documents describing the same API in the two dialects. They are
-/// committed and tiny, so this runs offline and on every invocation: the round trip proves the
-/// model holds what a document said, and only this proves that what the *normalizer* said it said
-/// is right.
+/// A pair is two hand-written documents describing the same API in two dialects, the older one a
+/// 3.0 or a Swagger 2.0 document.
+/// They are committed and tiny, so this runs offline and on every invocation: the round trip
+/// proves the model holds what a document said, and only this proves that what the *normalizer*
+/// said it said is right.
 fn check_convergence() -> eyre::Result<usize> {
     let root = paths::convergence_root();
-    // Name to extension, from the file actually found — the pair is opened with the same
-    // extension discovery matched, where a discovery that accepted any `.3.0.<ext>` and an open
-    // step that hardcoded `.yaml` once meant a committed `.3.0.json` failed the whole gate with
-    // "reading …3.0.yaml" instead of being tested.
-    let mut pairs: BTreeMap<String, String> = BTreeMap::new();
     let entries = match std::fs::read_dir(&root) {
         Ok(entries) => entries,
         Err(error) => bail!("{root}: {error}"),
     };
-    for entry in entries.flatten() {
-        let Ok(path) = Utf8PathBuf::from_path_buf(entry.path()) else {
-            continue;
-        };
-        if let Some((name, extension)) = path.file_name().and_then(|file| file.split_once(".3.0."))
-        {
-            pairs.insert(name.to_owned(), extension.to_owned());
-        }
-    }
+    let pairs = convergence_pairs(
+        entries
+            .flatten()
+            .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok()),
+    );
     if pairs.is_empty() {
-        bail!("{root} holds no `<name>.3.0.<ext>` document");
+        bail!("{root} holds no `<name>.3.0.<ext>` or `<name>.2.0.<ext>` document");
     }
 
     let mut failures = 0usize;
-    for (name, extension) in &pairs {
-        let (old, new) = (
-            root.join(format!("{name}.3.0.{extension}")),
-            root.join(format!("{name}.3.1.{extension}")),
-        );
-        let old_bytes = std::fs::read(&old).wrap_err_with(|| format!("reading {old}"))?;
-        let new_bytes = std::fs::read(&new).wrap_err_with(|| {
-            format!("reading {new}; a `.3.0.` document needs its `.3.1.` counterpart beside it")
+    for (old, new) in &pairs {
+        let name = old.file_name().unwrap_or_default();
+        let old_bytes = std::fs::read(old).wrap_err_with(|| format!("reading {old}"))?;
+        let new_bytes = std::fs::read(new).wrap_err_with(|| {
+            format!("reading {new}; `{name}` needs its 3.1 counterpart beside it")
         })?;
         match harness::convergence(&old_bytes, &new_bytes) {
             Ok(result) if result.is_clean() => {
@@ -814,6 +803,31 @@ fn check_convergence() -> eyre::Result<usize> {
         pairs.len()
     );
     Ok(failures)
+}
+
+/// Each older document of a convergence pair among `files`, and the 3.1 document beside it.
+///
+/// Keyed by the older document, so a 3.0 and a 2.0 one of the same name are each checked against
+/// the one 3.1 document.
+/// The 3.1 path keeps the extension discovery matched, where a discovery that accepted any
+/// `.3.0.<ext>` and an open step that hardcoded `.yaml` once meant a committed `.3.0.json` failed
+/// the whole gate with "reading …3.0.yaml" instead of being tested.
+fn convergence_pairs(
+    files: impl IntoIterator<Item = Utf8PathBuf>,
+) -> BTreeMap<Utf8PathBuf, Utf8PathBuf> {
+    let mut pairs = BTreeMap::new();
+    for path in files {
+        let Some(file) = path.file_name() else {
+            continue;
+        };
+        for older in ["3.0", "2.0"] {
+            if let Some((name, extension)) = file.split_once(&format!(".{older}.")) {
+                let newer = path.with_file_name(format!("{name}.3.1.{extension}"));
+                pairs.insert(path.clone(), newer);
+            }
+        }
+    }
+    pairs
 }
 
 /// Check one document, and collect its model-level counts when the run reports them.
@@ -1383,9 +1397,34 @@ mod tests {
     use color_eyre::eyre::{self, OptionExt as _};
 
     use super::{
-        Args, Outcome, Spec, fetch_all, require_committed, require_crate_packaging, select,
-        transient, verdict,
+        Args, Outcome, Spec, convergence_pairs, fetch_all, require_committed,
+        require_crate_packaging, select, transient, verdict,
     };
+
+    /// A 3.0 and a Swagger 2.0 document of one name each make a pair with the 3.1 one.
+    #[test]
+    fn both_older_dialects_of_one_name_are_checked() {
+        let pairs = convergence_pairs(
+            [
+                "pets.2.0.yaml",
+                "pets.3.0.yaml",
+                "pets.3.1.yaml",
+                "notes.md",
+            ]
+            .map(camino::Utf8PathBuf::from),
+        );
+        let checked: Vec<String> = pairs
+            .iter()
+            .map(|(older, newer)| format!("{older} against {newer}"))
+            .collect();
+        assert_eq!(
+            checked,
+            [
+                "pets.2.0.yaml against pets.3.1.yaml",
+                "pets.3.0.yaml against pets.3.1.yaml",
+            ]
+        );
+    }
 
     /// A download is retried only when trying again may get another answer: a rate limit, a
     /// server error, no response, or a connection that dropped mid-transfer.
