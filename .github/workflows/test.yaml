@@ -95,7 +95,7 @@ jobs:
         if: matrix.part == 'hand-written'
         run: task corpus -- --pinned
       # Compiling every generated crate is minutes-to-hours, so pull requests compile the reviewed
-      # 8-document tier and the full matrix is a deliberate, on-demand run.
+      # 9-document tier and the full matrix is a deliberate, on-demand run.
       # This lints them too, with warnings denied: a warning in generated code is a defect its
       # consumer meets in their own build, about source they did not write.
       - name: Compile and lint the generated crates for the quick tier

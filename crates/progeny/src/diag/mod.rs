@@ -153,6 +153,18 @@ pub enum BreakageClass {
     /// half-faithful ones, and the alternates are named so a caller who needs one knows progeny
     /// saw it and chose another.
     MultiMediaType,
+    /// A Swagger 2.0 body or response sent in a media type the document does not declare for it.
+    ///
+    /// No `consumes` or `produces` applies to it, or the operation consumes a media type its
+    /// `formData` parameters cannot be sent in.
+    /// The body is sent or read in the media type its schema fits, which the document did not say.
+    UndeclaredMediaType,
+    /// Swagger 2.0 `schemes` that no server carries.
+    ///
+    /// The document's server is relative: it has no host, or names no scheme an operation's own
+    /// could replace.
+    /// Requests use whatever scheme the client's base URL has.
+    ServerScheme,
     /// A schema construct progeny does not interpret — `not`, `if`/`then`/`else`,
     /// `dependentSchemas`, `unevaluated*`, non-uniform `patternProperties`, a mixed-type `enum`.
     /// Held losslessly and typed as `serde_json::Value`.
@@ -212,7 +224,7 @@ impl BreakageClass {
             reason = "consumed by the catalogue and the completeness test, which are test-only"
         )
     )]
-    pub(crate) const ALL: [Self; 39] = [
+    pub(crate) const ALL: [Self; 41] = [
         Self::MalformedMember,
         Self::MissingFinalLineBreak,
         Self::NonFiniteNumber,
@@ -225,6 +237,8 @@ impl BreakageClass {
         Self::DiscriminatorEdgeCase,
         Self::InheritanceDiscriminator,
         Self::MultiMediaType,
+        Self::UndeclaredMediaType,
+        Self::ServerScheme,
         Self::WildUnion,
         Self::CollidingOperationId,
         Self::ConnectionUpgrade,
@@ -270,6 +284,8 @@ impl BreakageClass {
             Self::DiscriminatorEdgeCase => "discriminator-edge-case",
             Self::InheritanceDiscriminator => "inheritance-discriminator",
             Self::MultiMediaType => "multi-media-type",
+            Self::UndeclaredMediaType => "undeclared-media-type",
+            Self::ServerScheme => "server-scheme",
             Self::WildUnion => "wild-union",
             Self::CollidingOperationId => "colliding-operation-id",
             Self::ConnectionUpgrade => "connection-upgrade",
@@ -338,6 +354,10 @@ impl BreakageClass {
             | Self::LegacyRequiredFlag
             | Self::InheritanceDiscriminator
             | Self::MultiMediaType
+            // A Swagger 2.0 document that leaves out `produces` leaves it out of every operation
+            // that inherits it, and one without a `host` says so of every operation's `schemes`.
+            | Self::UndeclaredMediaType
+            | Self::ServerScheme
             | Self::NullableUnionBranch
             | Self::UnsupportedConstruct
             | Self::IrreconcilableAllOf
@@ -872,11 +892,16 @@ impl Ctx {
     /// Record that `key` held a value progeny could not interpret. The caller keeps the
     /// member verbatim among the node's uninterpreted members.
     pub(crate) fn malformed(&mut self, key: &str, expected: &str) {
-        let location = self.child(key);
+        let parent = self.path.clone();
+        self.malformed_at(&parent, key, expected);
+    }
+
+    /// The same, for a member of the node at `parent` rather than of the node being read.
+    pub(crate) fn malformed_at(&mut self, parent: &JsonPointer, key: &str, expected: &str) {
         self.report(Diagnostic::new(
             BreakageClass::MalformedMember,
             Action::Degrade,
-            location,
+            parent.child(key),
             format!(
                 "`{key}` should be {expected}; kept the member verbatim and ignored it for generation"
             ),

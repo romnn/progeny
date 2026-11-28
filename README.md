@@ -3,8 +3,8 @@
 Generate a Rust client and server from an OpenAPI description — faithfully, even when the
 description is imperfect, and saying out loud exactly what could not be represented.
 
-progeny reads an OpenAPI 3.0.x or 3.1.x document (JSON or YAML) and emits the calling side
-(`reqwest`), the serving side (`axum`), and the shared type layer, so the program and the
+progeny reads an OpenAPI 3.0.x, 3.1.x or Swagger 2.0 document (JSON or YAML) and emits the calling
+side (`reqwest`), the serving side (`axum`), and the shared type layer, so the program and the
 description cannot disagree. Every deviation from the input document is a structured
 diagnostic rather than silence, and the cost of compiling the generated crate is a measured
 property rather than folklore.
@@ -38,7 +38,7 @@ Under construction. What exists today:
 - **The server renderer.** An `Api` trait to implement, an `axum` router, and a rejection envelope —
   emitting a handler only for routes a router will actually accept, which is asked of `matchit`
   rather than guessed from the template's shape.
-- **The conformance corpus.** 78 real-world published API descriptions: round-tripped through the
+- **The conformance corpus.** 85 real-world published API descriptions: round-tripped through the
   model and compared by value, references resolved and accounted for, generated twice and
   byte-compared, with every finding recorded in a hash-keyed snapshot. What those measurements
   settled is written down in [corpus/findings.md](corpus/findings.md).
@@ -132,6 +132,26 @@ A bundle declaring draft-07 or earlier is read by that draft's rules where they 
 beside a `$ref` are dropped, because that draft ignores them, and `dependencies` becomes
 `dependentSchemas` and `dependentRequired`; each is reported.
 Nested `$id` scopes are not followed: a reference resolves against the bundle's root.
+
+## Swagger 2.0
+
+A Swagger 2.0 document is read as the OpenAPI 3.0 document it converts to, and generates what that
+document would.
+Every diagnostic and every configuration key that names a position, such as a `media-types` or a
+`[[deny.accept]]` entry, names a position of the converted document:
+
+| Swagger 2.0 | OpenAPI 3 |
+| --- | --- |
+| `/definitions/Pet` | `/components/schemas/Pet` |
+| a `body` or `formData` parameter | the operation's `requestBody` |
+| a response's `schema` | `content/<media type>/schema`, once per type `produces` lists |
+| a path item's `parameters` | the `parameters` of each of its operations |
+| a top-level parameter or response | a copy at each place that references it |
+
+What has no exact counterpart is reported as for any document: a `collectionFormat` OpenAPI 3 has
+no style for, `schemes` without a `host`, a body or response whose media type nothing declares, and
+a discriminator's base, which a payload may name but no union can hold as a variant.
+`swagger: 2.0` is read as a string or, as YAML resolves it unquoted, a number.
 
 ## Preserving explicit null
 
@@ -711,7 +731,7 @@ quietly writing one down.
 mise install                # tooling
 task check                  # fast inner loop
 task test                   # hermetic unit tests
-task corpus:fetch           # download the 78 corpus documents into corpus/cache/
+task corpus:fetch           # download the 85 corpus documents into corpus/cache/
 task corpus                 # round-trip, resolve, generate and snapshot every one of them
 task corpus:compile         # generate the quick tier and compile it
 task differential           # the two serde renderings, asserted equivalent on the wire

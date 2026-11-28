@@ -5,7 +5,7 @@ weight: 5
 
 # Conformance corpus
 
-progeny is measured against 78 real-world published API descriptions rather than against hand-picked examples. They cover both OpenAPI dialects, both serialization formats, and the constructs that break generators: thousands of `anyOf`s, discriminator-heavy schemas, self-contradicting examples, and descriptions several megabytes large.
+progeny is measured against 85 real-world published API descriptions rather than against hand-picked examples. They cover both OpenAPI 3 dialects and Swagger 2.0, both serialization formats, and the constructs that break generators: thousands of `anyOf`s, discriminator-heavy schemas, self-contradicting examples, and descriptions several megabytes large.
 
 ## The documents
 
@@ -30,7 +30,7 @@ Beside the corpus, `corpus/convergence/` describes one API by hand in both the 3
 
 ## The quick tier
 
-Compiling a generated crate is not cheap, so the compile and payload checks run over eight documents on every pull request, listed in `corpus/tier.toml`:
+Compiling a generated crate is not cheap, so the compile and payload checks run over nine documents on every pull request, listed in `corpus/tier.toml`:
 
 | Document | Why |
 | --- | --- |
@@ -42,6 +42,7 @@ Compiling a generated crate is not cheap, so the compile and payload checks run 
 | `lithic` | 3.1, 99 `oneOf`, 86 `const`, `patternProperties` |
 | `influxdb` | 3.0 YAML, binary bodies |
 | `oxide` | 3.0, the predecessor's flagship consumer document |
+| `docker` | Swagger 2.0 YAML, the Docker Engine API |
 
 Each pull request:
 

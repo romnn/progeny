@@ -733,19 +733,20 @@ fn transient(error: &ureq::Error) -> bool {
     }
 }
 
-/// Check every 3.0/3.1 pair, and say how many disagreed.
+/// Check every 3.0/3.1 and 2.0/3.1 pair, and say how many disagreed.
 ///
-/// A pair is two hand-written documents describing the same API in the two dialects. They are
-/// committed and tiny, so this runs offline and on every invocation: the round trip proves the
-/// model holds what a document said, and only this proves that what the *normalizer* said it said
-/// is right.
+/// A pair is two hand-written documents describing the same API in two dialects, the older one a
+/// 3.0 or a Swagger 2.0 document.
+/// They are committed and tiny, so this runs offline and on every invocation: the round trip
+/// proves the model holds what a document said, and only this proves that what the *normalizer*
+/// said it said is right.
 fn check_convergence() -> eyre::Result<usize> {
     let root = paths::convergence_root();
-    // Name to extension, from the file actually found — the pair is opened with the same
-    // extension discovery matched, where a discovery that accepted any `.3.0.<ext>` and an open
-    // step that hardcoded `.yaml` once meant a committed `.3.0.json` failed the whole gate with
-    // "reading …3.0.yaml" instead of being tested.
-    let mut pairs: BTreeMap<String, String> = BTreeMap::new();
+    // Name to the older dialect and the extension, from the file actually found — the pair is
+    // opened with the same extension discovery matched, where a discovery that accepted any
+    // `.3.0.<ext>` and an open step that hardcoded `.yaml` once meant a committed `.3.0.json`
+    // failed the whole gate with "reading …3.0.yaml" instead of being tested.
+    let mut pairs: BTreeMap<String, (&str, String)> = BTreeMap::new();
     let entries = match std::fs::read_dir(&root) {
         Ok(entries) => entries,
         Err(error) => bail!("{root}: {error}"),
@@ -754,24 +755,28 @@ fn check_convergence() -> eyre::Result<usize> {
         let Ok(path) = Utf8PathBuf::from_path_buf(entry.path()) else {
             continue;
         };
-        if let Some((name, extension)) = path.file_name().and_then(|file| file.split_once(".3.0."))
-        {
-            pairs.insert(name.to_owned(), extension.to_owned());
+        let Some(file) = path.file_name() else {
+            continue;
+        };
+        for older in ["3.0", "2.0"] {
+            if let Some((name, extension)) = file.split_once(&format!(".{older}.")) {
+                pairs.insert(name.to_owned(), (older, extension.to_owned()));
+            }
         }
     }
     if pairs.is_empty() {
-        bail!("{root} holds no `<name>.3.0.<ext>` document");
+        bail!("{root} holds no `<name>.3.0.<ext>` or `<name>.2.0.<ext>` document");
     }
 
     let mut failures = 0usize;
-    for (name, extension) in &pairs {
+    for (name, (older, extension)) in &pairs {
         let (old, new) = (
-            root.join(format!("{name}.3.0.{extension}")),
+            root.join(format!("{name}.{older}.{extension}")),
             root.join(format!("{name}.3.1.{extension}")),
         );
         let old_bytes = std::fs::read(&old).wrap_err_with(|| format!("reading {old}"))?;
         let new_bytes = std::fs::read(&new).wrap_err_with(|| {
-            format!("reading {new}; a `.3.0.` document needs its `.3.1.` counterpart beside it")
+            format!("reading {new}; a `.{older}.` document needs its `.3.1.` counterpart beside it")
         })?;
         match harness::convergence(&old_bytes, &new_bytes) {
             Ok(result) if result.is_clean() => {

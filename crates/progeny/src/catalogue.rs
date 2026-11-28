@@ -284,6 +284,21 @@ fn wiring(class: BreakageClass) -> Wiring {
                 },
             },
         }))),
+        // A Swagger 2.0 response with a schema, and no `produces` to say what it is sent in.
+        BreakageClass::UndeclaredMediaType => Wiring::Fixture(json!({
+            "swagger": "2.0",
+            "paths": {"/pets": {"get": {
+                "operationId": "listPets",
+                "responses": {"200": {"description": "ok", "schema": {"type": "object"}}},
+            }}},
+        })),
+        // Swagger 2.0 `schemes` with no `host` to make a server absolute.
+        BreakageClass::ServerScheme => Wiring::Fixture(json!({
+            "swagger": "2.0",
+            "basePath": "/v1",
+            "schemes": ["https"],
+            "paths": {},
+        })),
         BreakageClass::CollidingOperationId => Wiring::Fixture(paths(json!({
             "/a": {"get": {"operationId": "list-pets", "responses": {"200": {"description": "ok"}}}},
             "/b": {"get": {"operationId": "list_pets", "responses": {"200": {"description": "ok"}}}},
