@@ -931,9 +931,9 @@ impl Upgrade<'_> {
         // The finding says only that, which holds however the base is classified, as a union or
         // not.
         let detail = format!(
-            "Swagger 2.0 reads `{property}` as the name of the definition a payload is, and the \
-             mapping names each definition extending `{base}`; a payload tagged `{base}` names the \
-             base itself, which is not one of the mapping's variants"
+            "Swagger 2.0 reads `{property}` as the name of the definition a payload is, so a \
+             payload tagged `{base}` names the base itself, which is not one of the mapping's \
+             variants"
         );
         let mapping = descendants
             .iter()
