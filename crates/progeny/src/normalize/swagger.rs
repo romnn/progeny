@@ -1509,12 +1509,22 @@ mod tests {
         // whether it replaces that one is the API model's decision, made and reported there.
         let mut hosted = with_paths(&operations);
         hosted["host"] = json!("h");
-        let (converted, diagnostics) = upgraded(hosted)?;
+        let (converted, diagnostics) = upgraded(hosted.clone())?;
         assert_eq!(
             converted["paths"]["/a"]["put"]["servers"],
             json!([{"url": "https://h/"}])
         );
         assert_eq!(diagnostics, []);
+        // The document's server `//h/` is relative, so neither operation's server has a default
+        // to replace, and the model reports both.
+        let output = generate(&serde_json::to_vec(&hosted)?, &Config::default())?;
+        let unused: Vec<String> = output
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.class() == BreakageClass::UnsupportedConstruct)
+            .map(|diagnostic| diagnostic.location().to_string())
+            .collect();
+        assert_eq!(unused, ["/paths/~1a/get/servers", "/paths/~1a/put/servers"]);
 
         // Without a host there is no absolute server to replace the document's with.
         let mut relative = with_paths(&operations);
