@@ -732,8 +732,11 @@ impl Upgrade<'_> {
                 "required" => !value.is_boolean(),
                 _ => true,
             });
+            let allow_empty = self.ctx.at(&property_at, |ctx| {
+                typed(&mut schema, "allowEmptyValue", ctx, "a boolean", boolean)
+            });
             // `false` is Swagger's default, which says nothing a form loses.
-            if schema.remove("allowEmptyValue") == Some(Value::Bool(true)) {
+            if allow_empty == Some(true) {
                 self.ctx.report(Diagnostic::new(
                     BreakageClass::QuerySerializationStyle,
                     Action::Warn,
@@ -908,9 +911,9 @@ impl Upgrade<'_> {
     /// base, by its own name.
     fn mapping(&mut self, schemas: &mut Map<String, Value>, base: &str) {
         let descendants = descendants(schemas, base);
-        let composes = schemas
-            .get(base)
-            .is_some_and(|schema| schema.get("allOf").is_some());
+        if descendants.is_empty() {
+            return;
+        }
         let at = component_schemas().child(base).child("discriminator");
         let Some(Value::Object(discriminator)) = schemas
             .get_mut(base)
@@ -925,30 +928,13 @@ impl Upgrade<'_> {
             .to_owned();
         // The base's own name is a tag Swagger allows, and no mapping can name the base: a
         // union cannot hold itself.
-        // A base that composes `allOf` itself is never read as a union, which a test pins against
-        // the generated types.
-        // What the other findings say holds however the base is classified, as a union or not.
-        let detail = match descendants.as_slice() {
-            [] => return,
-            [only] => format!(
-                "Swagger 2.0 reads `{property}` as the name of the definition a payload is, and \
-                 `{only}` is the one definition extending `{base}`; one variant makes no union, so \
-                 none is generated, and the members `{only}` adds are part of no generated variant \
-                 of `{base}`"
-            ),
-            _ if composes => format!(
-                "Swagger 2.0 reads `{property}` as the name of the definition a payload is, and \
-                 the mapping names the definitions extending `{base}`; `{base}` composes `allOf` \
-                 itself, which is not read as a union, so no dispatch over them is generated: a \
-                 payload is read as `{base}` whatever `{property}` names, and the members a \
-                 descendant adds are read through `{base}`, as members it does not declare"
-            ),
-            _ => format!(
-                "Swagger 2.0 reads `{property}` as the name of the definition a payload is, and \
-                 the mapping names the definitions extending `{base}`; a payload tagged `{base}` \
-                 names the base itself, which is not one of the mapping's variants"
-            ),
-        };
+        // The finding says only that, which holds however the base is classified, as a union or
+        // not.
+        let detail = format!(
+            "Swagger 2.0 reads `{property}` as the name of the definition a payload is, and the \
+             mapping names each definition extending `{base}`; a payload tagged `{base}` names the \
+             base itself, which is not one of the mapping's variants"
+        );
         let mapping = descendants
             .iter()
             .map(|name| {
@@ -1175,6 +1161,13 @@ fn field_encoding(
 fn string(value: Value, _: &mut Ctx) -> Result<String, Value> {
     match value {
         Value::String(text) => Ok(text),
+        other => Err(other),
+    }
+}
+
+fn boolean(value: Value, _: &mut Ctx) -> Result<bool, Value> {
+    match value {
+        Value::Bool(flag) => Ok(flag),
         other => Err(other),
     }
 }
@@ -1732,7 +1725,8 @@ mod tests {
             },
             "post": {
                 "consumes": ["application/x-www-form-urlencoded"],
-                "parameters": [{"name": "tags", "in": "formData", "type": "array", "collectionFormat": 5}],
+                "parameters": [{"name": "tags", "in": "formData", "type": "array", "collectionFormat": 5,
+                                "allowEmptyValue": "true"}],
                 "responses": {},
             },
         }}));
@@ -1746,12 +1740,11 @@ mod tests {
             json!([{"name": "f", "in": "query", "type": "file"}])
         );
         // A form field moves into the form, and what it holds that the rewrite cannot read moves
-        // with it; the field is read as though it had no `collectionFormat`.
+        // with it; the field is read as though it had no `collectionFormat` or `allowEmptyValue`.
         let form = &item["post"]["requestBody"]["content"]["application/x-www-form-urlencoded"];
-        assert_eq!(
-            form["schema"]["properties"]["tags"]["collectionFormat"],
-            json!(5)
-        );
+        let tags = &form["schema"]["properties"]["tags"];
+        assert_eq!(tags["collectionFormat"], json!(5));
+        assert_eq!(tags["allowEmptyValue"], json!("true"));
         assert_eq!(
             form["encoding"],
             json!({"tags": {"style": "form", "explode": false}})
@@ -1762,6 +1755,7 @@ mod tests {
                 "degrade: malformed-member at /consumes",
                 "degrade: malformed-member at /paths/~1a/get/produces",
                 "degrade: malformed-member at /paths/~1a/get/parameters/0/type",
+                "degrade: malformed-member at /paths/~1a/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/tags/allowEmptyValue",
                 "degrade: malformed-member at /paths/~1a/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/tags/collectionFormat",
             ]
         );
@@ -2224,7 +2218,7 @@ mod tests {
         );
     }
 
-    /// What the edge case says it costs, read off the generated types.
+    /// What the edge case says, read off the types generated where the base is a union.
     #[test_util::test]
     fn a_discriminator_base_is_never_a_variant_of_its_own() {
         let mut document = with_paths(&json!({
@@ -2249,18 +2243,14 @@ mod tests {
         let output = generate(&serde_json::to_vec(&document)?, &Config::default())?;
         let types = &output.files[Utf8Path::new("src/types.rs")];
 
-        // Two descendants are the mapping's variants, and the base is not one of them.
+        // The descendants are the mapping's variants, and the base is not one of them.
         let pet = declaration(types, "pub enum Pet")?;
         assert!(
             pet.contains("Cat(") && pet.contains("Dog(") && !pet.contains("Pet("),
             "{pet}"
         );
-        // One descendant makes no union, and the member it adds is part of no type generated
-        // for the base.
-        assert!(!types.contains("pub enum Shape"), "{types}");
-        let shape = declaration(types, "pub struct Shape")?;
-        assert!(!shape.contains("radius"), "{shape}");
 
+        // Each base says that much, with one descendant as with two.
         let edges: Vec<&str> = output
             .diagnostics
             .iter()
@@ -2271,64 +2261,8 @@ mod tests {
         assert!(
             edges
                 .iter()
-                .any(|detail| detail.contains("not one of the mapping's variants")),
+                .all(|detail| detail.contains("not one of the mapping's variants")),
             "{edges:?}"
-        );
-        assert!(
-            edges.iter().any(|detail| detail.contains("no union")),
-            "{edges:?}"
-        );
-    }
-
-    /// What the edge case says a base composing `allOf` costs, read off the generated types.
-    #[test_util::test]
-    fn a_discriminator_base_composing_all_of_dispatches_nothing() {
-        let mut document = with_paths(&json!({
-            "/pets": {"get": {"operationId": "getPet", "produces": ["application/json"],
-                "responses": {"200": {"description": "ok", "schema": {"$ref": "#/definitions/Pet"}}}}},
-        }));
-        let extending = |member: &str| {
-            json!({"allOf": [{"$ref": "#/definitions/Pet"},
-                             {"type": "object", "properties": {member: {"type": "integer"}}}]})
-        };
-        document["definitions"] = json!({
-            "Common": {"type": "object", "properties": {"id": {"type": "integer"}}},
-            "Pet": {"discriminator": "kind", "required": ["kind"], "allOf": [
-                {"$ref": "#/definitions/Common"},
-                {"type": "object", "properties": {"kind": {"type": "string"}}},
-            ]},
-            "Cat": extending("lives"),
-            "Dog": extending("barks"),
-        });
-        let output = generate(&serde_json::to_vec(&document)?, &Config::default())?;
-        let types = &output.files[Utf8Path::new("src/types.rs")];
-
-        // `Pet` is a struct, so a `Cat` or `Dog` payload is read as one, with the members its
-        // definition adds kept beside the declared ones rather than read as its own type.
-        assert!(!types.contains("pub enum Pet"), "{types}");
-        let pet = declaration(types, "pub struct Pet")?;
-        assert!(
-            !pet.contains("lives") && !pet.contains("barks") && pet.contains("extra"),
-            "{pet}"
-        );
-        // Each descendant is still a type of its own where the description names it.
-        let cat = declaration(types, "pub struct Cat")?;
-        let dog = declaration(types, "pub struct Dog")?;
-        assert!(cat.contains("lives"), "{cat}");
-        assert!(dog.contains("barks"), "{dog}");
-
-        let edges: Vec<&str> = output
-            .diagnostics
-            .iter()
-            .filter(|found| found.class() == BreakageClass::DiscriminatorEdgeCase)
-            .map(Diagnostic::detail)
-            .collect();
-        let [edge] = edges.as_slice() else {
-            eyre::bail!("one discriminator edge case, not {edges:?}");
-        };
-        assert!(
-            edge.contains("no dispatch over them is generated"),
-            "{edge}"
         );
     }
 
