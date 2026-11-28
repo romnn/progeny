@@ -1026,6 +1026,67 @@ impl Walk<'_> {
             let at = at.child(index.to_string());
             self.maybe_ref(parameter, Section::Parameters, &at, Self::parameter);
         }
+        self.repeated_parameters(parameters.unwrap_or_default(), &at);
+    }
+
+    /// Each parameter a list declares again by the same name and location, which OpenAPI says a
+    /// list must not do.
+    ///
+    /// Reported here, where each list is walked once at the position it is written, rather than
+    /// where an operation merges its path item's parameters with its own, which sees a shared list
+    /// once per operation and a referenced path item's list at the referencing position.
+    /// The last declaration is the one the list contributes, so each earlier one is reported.
+    fn repeated_parameters(&mut self, parameters: &[MaybeRef<Parameter>], at: &JsonPointer) {
+        let identities: Vec<Option<(String, String)>> = parameters
+            .iter()
+            .map(|parameter| {
+                self.identity(parameter)
+                    .map(|(name, location)| (name.to_owned(), location.to_owned()))
+            })
+            .collect();
+        let mut last: BTreeMap<&(String, String), usize> = BTreeMap::new();
+        for (index, identity) in identities.iter().enumerate() {
+            if let Some(identity) = identity {
+                last.insert(identity, index);
+            }
+        }
+        for (index, identity) in identities.iter().enumerate() {
+            let Some(identity) = identity else {
+                continue;
+            };
+            let Some(&kept) = last.get(identity).filter(|&&kept| kept != index) else {
+                continue;
+            };
+            let (name, location) = identity;
+            self.ctx.report(Diagnostic::new(
+                BreakageClass::RepeatedParameter,
+                Action::Degrade,
+                at.child(index.to_string()),
+                format!(
+                    "the `{name}` {location} parameter is declared again in this list, at `{}`, \
+                     which OpenAPI forbids; that last declaration is the one this list gives, and \
+                     this one is discarded",
+                    at.child(kept.to_string())
+                ),
+            ));
+        }
+    }
+
+    /// A parameter's name and location, through a component reference; `None` for one that has
+    /// no name, or whose reference addresses no parameter, which is reported where it is read.
+    fn identity<'p>(&'p self, parameter: &'p MaybeRef<Parameter>) -> Option<(&'p str, &'p str)> {
+        let parameter = match parameter {
+            MaybeRef::Item(parameter) => parameter,
+            MaybeRef::Reference(reference) => {
+                let name = self.chase(reference.target.as_deref()?, Section::Parameters)?;
+                match self.components?.parameters.as_ref()?.get(&name)? {
+                    MaybeRef::Item(parameter) => parameter,
+                    MaybeRef::Reference(_) => return None,
+                }
+            }
+        };
+        let name = parameter.name.as_deref().filter(|name| !name.is_empty())?;
+        Some((name, parameter.location.as_deref()?))
     }
 
     fn parameter(&mut self, parameter: &Parameter, at: &JsonPointer) {

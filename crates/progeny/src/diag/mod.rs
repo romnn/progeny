@@ -112,6 +112,9 @@ pub enum BreakageClass {
     /// The key that sorts first gets the arm and the other is dropped, because a client decodes a
     /// status by one arm only.
     RepeatedStatus,
+    /// A parameter one list declares again by the same name and location, which OpenAPI forbids.
+    /// The list's last declaration is the one read, and each earlier one is dropped.
+    RepeatedParameter,
     /// A (location, style, explode, shape) parameter combination OpenAPI leaves undefined.
     QuerySerializationStyle,
     /// A declared response header progeny gives no typed field: its name is not an HTTP field
@@ -223,7 +226,7 @@ impl BreakageClass {
             reason = "consumed by the catalogue and the completeness test, which are test-only"
         )
     )]
-    pub(crate) const ALL: [Self; 41] = [
+    pub(crate) const ALL: [Self; 42] = [
         Self::MalformedMember,
         Self::MissingFinalLineBreak,
         Self::NonFiniteNumber,
@@ -242,6 +245,7 @@ impl BreakageClass {
         Self::CollidingOperationId,
         Self::ConnectionUpgrade,
         Self::RepeatedStatus,
+        Self::RepeatedParameter,
         Self::QuerySerializationStyle,
         Self::UntypedResponseHeader,
         Self::InvalidExample,
@@ -289,6 +293,7 @@ impl BreakageClass {
             Self::CollidingOperationId => "colliding-operation-id",
             Self::ConnectionUpgrade => "connection-upgrade",
             Self::RepeatedStatus => "repeated-status",
+            Self::RepeatedParameter => "repeated-parameter",
             Self::QuerySerializationStyle => "query-serialization-style",
             Self::UntypedResponseHeader => "untyped-response-header",
             Self::InvalidExample => "invalid-example",
@@ -390,6 +395,7 @@ impl BreakageClass {
             | Self::DiscriminatorEdgeCase
             | Self::ConnectionUpgrade
             | Self::RepeatedStatus
+            | Self::RepeatedParameter
             | Self::NonproductiveCycle
             | Self::NonConsumingCycle
             | Self::InheritanceCycle

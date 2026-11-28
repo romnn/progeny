@@ -25,7 +25,22 @@ impl Build<'_> {
         at: &JsonPointer,
         ctx: &mut Ctx,
     ) -> Option<Vec<ParamContract>> {
-        let merged = self.merged(operation, item, at, ctx);
+        // An operation-level parameter overrides a path-level one with the same (name, in), which
+        // is the specification's own rule; a map keyed by the pair implements it exactly.
+        let mut merged: BTreeMap<(String, String), &Parameter> = BTreeMap::new();
+        let listed = item
+            .parameters
+            .iter()
+            .flatten()
+            .chain(operation.parameters.iter().flatten());
+        for node in listed {
+            let Some(parameter) = self.resolved.parameter(node) else {
+                continue;
+            };
+            let name = parameter.name.clone().unwrap_or_default();
+            let location = parameter.location.clone().unwrap_or_default();
+            merged.insert((name, location), parameter);
+        }
 
         let mut used = Namer::default();
         // The params struct reserves this: `body` is the field the request body lives in, and a
@@ -121,54 +136,6 @@ impl Build<'_> {
             });
         }
         Some(params)
-    }
-
-    /// The operation's parameters by (name, in), its path item's first: an operation-level
-    /// parameter overrides a path-level one with the same pair, which is the specification's own
-    /// rule, and a map keyed by the pair implements it exactly.
-    fn merged<'a>(
-        &'a self,
-        operation: &'a Operation,
-        item: &'a PathItem,
-        at: &JsonPointer,
-        ctx: &mut Ctx,
-    ) -> BTreeMap<(String, String), &'a Parameter> {
-        let mut merged: BTreeMap<(String, String), &'a Parameter> = BTreeMap::new();
-        let mut item_at = at.clone();
-        item_at.pop();
-        for (list, list_at) in [
-            (&item.parameters, item_at),
-            (&operation.parameters, at.clone()),
-        ] {
-            // Where each (name, in) was first declared in this list, which OpenAPI says must not
-            // repeat one: the map keeps the last, so an earlier one is reported as discarded.
-            let mut declared: BTreeMap<(String, String), usize> = BTreeMap::new();
-            for (index, node) in list.iter().flatten().enumerate() {
-                let Some(parameter) = self.resolved.parameter(node) else {
-                    continue;
-                };
-                let name = parameter.name.clone().unwrap_or_default();
-                let location = parameter.location.clone().unwrap_or_default();
-                let key = (name, location);
-                if let Some(earlier) = declared.insert(key.clone(), index) {
-                    let earlier_at = list_at.child("parameters").child(earlier.to_string());
-                    let later_at = list_at.child("parameters").child(index.to_string());
-                    ctx.report(Diagnostic::new(
-                        BreakageClass::QuerySerializationStyle,
-                        Action::Degrade,
-                        earlier_at,
-                        format!(
-                            "the `{}` {} parameter is declared again at `{later_at}` in the same \
-                             list, which OpenAPI forbids; the later declaration is the one \
-                             generated, and this one is discarded",
-                            key.0, key.1
-                        ),
-                    ));
-                }
-                merged.insert(key, parameter);
-            }
-        }
-        merged
     }
 
     /// A parameter's type, and which of the three serialization shapes it has.
@@ -399,50 +366,79 @@ mod tests {
         assert_eq!(report.action(), Action::Degrade);
     }
 
-    /// A (name, in) repeated within one list keeps its last declaration and reports each earlier
-    /// one; an operation overriding its path item's parameter is the specification's own rule and
-    /// says nothing.
+    /// A list's last declaration of a (name, in) is the one read; each earlier one is reported
+    /// once, where the list is written, however many operations share the list, and an operation
+    /// overriding its path item's parameter is the specification's own rule and says nothing.
     #[test_util::test]
-    fn a_parameter_repeated_within_one_list_reports_the_declaration_it_discards() {
-        let (model, diagnostics) = model_of(with_paths(json!({
+    fn a_parameter_a_list_repeats_is_read_from_its_last_declaration() {
+        let ok = json!({"200": {"description": "ok"}});
+        let mut document = with_paths(json!({
             "/pets": {
                 "parameters": [
-                    {"name": "tenant", "in": "header", "schema": {"type": "string"}},
-                    {"name": "trace", "in": "header", "schema": {"type": "string"}},
                     {"name": "trace", "in": "header", "schema": {"type": "integer"}},
+                    {"name": "trace", "in": "header", "schema": {"type": "boolean"}},
+                    {"name": "trace", "in": "header", "schema": {"type": "string"}},
+                    {"name": "tenant", "in": "header", "schema": {"type": "string"}},
                 ],
                 "get": {
                     "operationId": "listPets",
                     "parameters": [
-                        {"name": "limit", "in": "query", "required": true,
-                         "schema": {"type": "integer"}},
-                        {"name": "limit", "in": "query", "schema": {"type": "string"}},
-                        {"name": "tenant", "in": "header", "schema": {"type": "integer"}},
+                        {"name": "tenant", "in": "header", "schema": {"type": "boolean"}},
                     ],
-                    "responses": {"200": {"description": "ok"}},
+                    "responses": ok,
                 },
+                "post": {"operationId": "addPet", "responses": ok},
             },
-        })))?;
-        let limit = model.operations()[0]
-            .params
+            "/owners": {"$ref": "#/components/pathItems/Owners"},
+        }));
+        document["components"] = json!({"pathItems": {"Owners": {
+            "get": {
+                "operationId": "listOwners",
+                "parameters": [
+                    {"name": "limit", "in": "query", "schema": {"type": "integer"}},
+                    {"name": "limit", "in": "query", "schema": {"type": "string"}},
+                ],
+                "responses": ok,
+            },
+        }}});
+        let (model, diagnostics) = model_of(document)?;
+        let ty = |operation: &str, name: &str| {
+            model
+                .operations()
+                .iter()
+                .find(|found| found.rust_name.as_str() == operation)
+                .and_then(|found| found.params.iter().find(|param| param.wire_name == name))
+                .map(|param| param.ty.clone())
+        };
+        // Each list's last declaration is read, and the operation's own `tenant` wins.
+        assert_eq!(ty("list_pets", "trace"), Some(TypeRef::String));
+        assert_eq!(ty("add_pet", "trace"), Some(TypeRef::String));
+        assert_eq!(ty("list_pets", "tenant"), Some(TypeRef::Bool));
+        assert_eq!(ty("list_owners", "limit"), Some(TypeRef::String));
+
+        let repeated: Vec<(String, u32)> = diagnostics
             .iter()
-            .find(|param| param.wire_name == "limit")
-            .ok_or_eyre("the repeated parameter is generated")?;
-        assert!(
-            !limit.required,
-            "the later, optional declaration is generated"
-        );
-        let repeated: Vec<String> = diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.detail().contains("declared again"))
-            .map(|diagnostic| diagnostic.location().to_string())
+            .filter(|found| found.class() == crate::BreakageClass::RepeatedParameter)
+            .map(|found| (found.location().to_string(), found.occurrences().get()))
             .collect();
         assert_eq!(
             repeated,
             [
-                "/paths/~1pets/parameters/1",
-                "/paths/~1pets/get/parameters/0"
+                ("/paths/~1pets/parameters/0".to_owned(), 1),
+                ("/paths/~1pets/parameters/1".to_owned(), 1),
+                (
+                    "/components/pathItems/Owners/get/parameters/0".to_owned(),
+                    1
+                ),
             ]
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .filter(|found| found.class() == crate::BreakageClass::RepeatedParameter)
+                .take(2)
+                .all(|found| found.detail().contains("at `/paths/~1pets/parameters/2`")),
+            "{diagnostics:?}"
         );
     }
 

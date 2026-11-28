@@ -9,9 +9,9 @@
   document's own server is not an absolute `http(s)` URL, an operation's declared server is now an
   `unsupported-construct` finding rather than silently ignored, and a path item's server is
   reported once at the path item instead of at each operation.
-- **A parameter repeated within one list is reported.** OpenAPI forbids it; the later
-  declaration is still the one generated, and each earlier one is now a
-  `query-serialization-style` finding naming both positions.
+- **A parameter repeated within one list is reported.** OpenAPI forbids it; the list's last
+  declaration is still the one read, and each earlier one is now a `repeated-parameter` finding
+  at its own position, once per list.
 
 ## v0.1.0
 

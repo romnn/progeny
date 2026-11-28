@@ -322,6 +322,18 @@ fn wiring(class: BreakageClass) -> Wiring {
                 },
             },
         }))),
+        BreakageClass::RepeatedParameter => Wiring::Fixture(paths(json!({
+            "/pets": {
+                "get": {
+                    "operationId": "listPets",
+                    "parameters": [
+                        {"name": "limit", "in": "query", "schema": {"type": "integer"}},
+                        {"name": "limit", "in": "query", "schema": {"type": "string"}},
+                    ],
+                    "responses": {"200": {"description": "ok"}},
+                },
+            },
+        }))),
         BreakageClass::QuerySerializationStyle => Wiring::Fixture(paths(json!({
             "/pets": {
                 "get": {
