@@ -680,6 +680,17 @@ pub(crate) mod tests {
                 "responses": ok,
             }},
             "/plain": {"get": {"operationId": "plain", "responses": ok}},
+            // Skipped, because no parameter binds `{id}`: a server nothing sends a request to
+            // loses nothing, whether the path item or the operation declares it.
+            "/ghost/{id}": {
+                "servers": [{"url": "https://ghost.example.test"}],
+                "get": {"operationId": "ghost", "responses": ok},
+                "put": {
+                    "operationId": "haunt",
+                    "servers": [{"url": "https://haunt.example.test"}],
+                    "responses": ok,
+                },
+            },
         }));
         let (without_root, dropped) = model_of(document.clone())?;
         document["servers"] = json!([{"url": "https://api.example.test/"}]);
@@ -726,8 +737,8 @@ pub(crate) mod tests {
         assert_eq!(
             unused,
             [
-                ("/paths/~1assets/servers".to_owned(), 1),
                 ("/paths/~1assets/get/servers".to_owned(), 1),
+                ("/paths/~1assets/servers".to_owned(), 1),
             ]
         );
         assert!(

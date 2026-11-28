@@ -26,6 +26,7 @@ mod response;
 use super::route::{self, PathTemplate};
 use super::style::Location;
 use super::{ApiModel, Method, OperationContract, ParamContract};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::Config;
@@ -186,24 +187,13 @@ impl Build<'_> {
             }
         };
 
-        // The path item's server is settled once, for every operation that declares none of its
-        // own, so a server several operations share is reported once, where it is written.
-        let inherited = item
-            .operations()
-            .any(|(_, operation)| operation.servers.is_none());
-        let shared = if inherited {
-            self.server(item.servers.as_deref(), &at, ctx)
-        } else {
-            None
-        };
+        // The path item's server, settled by the first generated operation that inherits it, so
+        // a server several operations share is reported once, where it is written.
+        let shared = OnceCell::new();
         for (method, operation) in item.operations() {
             let at = at.child(method.slug());
-            let server = match &operation.servers {
-                Some(servers) => self.server(Some(servers), &at, ctx),
-                None => shared.clone(),
-            };
             if let Some(built) =
-                self.operation(operation, item, method, &template, route, &at, server, ctx)
+                self.operation(operation, item, method, &template, route, &at, &shared, ctx)
             {
                 out.extend(built);
             }
@@ -213,8 +203,9 @@ impl Build<'_> {
     #[expect(
         clippy::too_many_arguments,
         reason = "an operation is the product of its document node, the path item above it, its \
-                  method, its route and where it sits; threading them through a struct would put \
-                  the same values one indirection further away"
+                  method, its route, where it sits and the server its path item's operations \
+                  share; threading them through a struct would put the same values one \
+                  indirection further away"
     )]
     fn operation(
         &mut self,
@@ -224,7 +215,7 @@ impl Build<'_> {
         template: &PathTemplate,
         route: &str,
         at: &JsonPointer,
-        server: Option<super::ServerOverride>,
+        shared: &OnceCell<Option<super::ServerOverride>>,
         ctx: &mut Ctx,
     ) -> Option<Vec<OperationContract>> {
         let mut params = self.params(operation, item, at, ctx)?;
@@ -278,6 +269,9 @@ impl Build<'_> {
         }
 
         let security = self.security(operation, &mut params);
+        // Settled only once the operation is known to be generated: a server nothing sends a
+        // request to loses nothing.
+        let server = self.operation_server(operation, item, at, shared, ctx);
 
         let rust_name = self.name(operation, method, route, at, ctx);
         // Body first, then responses: the order the struct literal used to evaluate them in, kept
@@ -476,6 +470,28 @@ fn docs_of(operation: &Operation) -> Docs {
 }
 
 impl Build<'_> {
+    /// The server an operation goes to in place of the document's: its own, or else the one its
+    /// path item declares, which `shared` settles once for every operation inheriting it.
+    fn operation_server(
+        &self,
+        operation: &Operation,
+        item: &PathItem,
+        at: &JsonPointer,
+        shared: &OnceCell<Option<super::ServerOverride>>,
+        ctx: &mut Ctx,
+    ) -> Option<super::ServerOverride> {
+        if let Some(servers) = &operation.servers {
+            return self.server(Some(servers), at, ctx);
+        }
+        shared
+            .get_or_init(|| {
+                let mut item_at = at.clone();
+                item_at.pop();
+                self.server(item.servers.as_deref(), &item_at, ctx)
+            })
+            .clone()
+    }
+
     /// The server an operation or a path item declares in place of the document's, settled
     /// against the document's own: the client sends the operation there only while it is pointed
     /// at the document's default server, which the override replaces.
