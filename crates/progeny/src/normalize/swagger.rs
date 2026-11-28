@@ -14,10 +14,13 @@
 //! A member the rewrite reads and finds the wrong shape stays where it was, among the members
 //! nothing interprets, and the rewrite goes on as though it were absent.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Value, json};
 
 use super::{METHODS, SUBSCHEMA, SUBSCHEMA_ARRAY, SUBSCHEMA_MAP, is_extension};
 use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer};
+use crate::value::typed;
 
 const URLENCODED: &str = "application/x-www-form-urlencoded";
 const MULTIPART: &str = "multipart/form-data";
@@ -48,13 +51,13 @@ const SCHEMA_KEYWORDS: [&str; 17] = [
 pub(super) fn upgrade(mut root: Map<String, Value>, ctx: &mut Ctx) -> Map<String, Value> {
     let at = JsonPointer::root();
     root.remove("swagger");
-    let host = take(&mut root, "host", &at, ctx, &STRING);
-    let base_path = take(&mut root, "basePath", &at, ctx, &STRING);
-    let schemes = take(&mut root, "schemes", &at, ctx, &STRINGS);
-    let consumes = take(&mut root, "consumes", &at, ctx, &STRINGS);
-    let produces = take(&mut root, "produces", &at, ctx, &STRINGS);
-    let parameters = take(&mut root, "parameters", &at, ctx, &OBJECT);
-    let responses = take(&mut root, "responses", &at, ctx, &OBJECT);
+    let host = typed(&mut root, "host", ctx, "a string", string);
+    let base_path = typed(&mut root, "basePath", ctx, "a string", string);
+    let schemes = typed(&mut root, "schemes", ctx, "an array of strings", strings);
+    let consumes = typed(&mut root, "consumes", ctx, "an array of strings", strings);
+    let produces = typed(&mut root, "produces", ctx, "an array of strings", strings);
+    let parameters = typed(&mut root, "parameters", ctx, "an object", object);
+    let responses = typed(&mut root, "responses", ctx, "an object", object);
     let mut upgrade = Upgrade {
         ctx,
         consumes: consumes.unwrap_or_default(),
@@ -81,9 +84,10 @@ pub(super) fn upgrade(mut root: Map<String, Value>, ctx: &mut Ctx) -> Map<String
         upgrade.paths(paths);
     }
     let mut components = Map::new();
-    if let Some(definitions) = take(&mut root, "definitions", &at, upgrade.ctx, &OBJECT) {
-        let converted = upgrade.definitions(definitions);
-        components.insert("schemas".to_owned(), Value::Object(converted));
+    if let Some(mut definitions) = typed(&mut root, "definitions", upgrade.ctx, "an object", object)
+    {
+        upgrade.definitions(&mut definitions);
+        components.insert("schemas".to_owned(), Value::Object(definitions));
     }
     let security_schemes = upgrade.security_schemes(&mut root);
     if !security_schemes.is_empty() {
@@ -186,7 +190,7 @@ impl Upgrade<'_> {
 
     /// A path item, whose parameters move into each of its operations.
     fn path_item(&mut self, item: &mut Map<String, Value>, at: &JsonPointer) {
-        let inherited = self.parameter_list(item, at);
+        let inherited = self.parameter_list(item, at).unwrap_or_default();
         for method in METHODS {
             let Some(Value::Object(operation)) = item.get_mut(method) else {
                 continue;
@@ -199,18 +203,23 @@ impl Upgrade<'_> {
 
     /// The parameters a path item or an operation lists, which leave it.
     ///
-    /// A list that is not an array of objects stays where it is, for the parameter reader to
-    /// report, and declares nothing here.
-    fn parameter_list(&self, node: &mut Map<String, Value>, at: &JsonPointer) -> Vec<Declared> {
+    /// Returns `None` for a list that is not an array of objects, which stays where it is for the
+    /// parameter reader to report.
+    fn parameter_list(
+        &self,
+        node: &mut Map<String, Value>,
+        at: &JsonPointer,
+    ) -> Option<Vec<Declared>> {
         let list = match node.remove("parameters") {
             Some(Value::Array(list)) if list.iter().all(Value::is_object) => list,
             Some(other) => {
                 node.insert("parameters".to_owned(), other);
-                return Vec::new();
+                return None;
             }
-            None => return Vec::new(),
+            None => return Some(Vec::new()),
         };
-        list.into_iter()
+        let declared = list
+            .into_iter()
             .enumerate()
             .filter_map(|(index, parameter)| match parameter {
                 Value::Object(parameter) => Some(Declared {
@@ -220,7 +229,8 @@ impl Upgrade<'_> {
                 // Unreachable: the guard above checked every element.
                 _ => None,
             })
-            .collect()
+            .collect();
+        Some(declared)
     }
 
     /// Rewrite one operation, saying whether it is kept: an operation whose request cannot be
@@ -231,23 +241,73 @@ impl Upgrade<'_> {
         inherited: &[Declared],
         at: &JsonPointer,
     ) -> bool {
-        let consumes = take(operation, "consumes", at, self.ctx, &STRINGS)
+        let consumes = self
+            .ctx
+            .at(at, |ctx| {
+                typed(operation, "consumes", ctx, "an array of strings", strings)
+            })
             .unwrap_or_else(|| self.consumes.clone());
-        let produces = take(operation, "produces", at, self.ctx, &STRINGS)
+        let produces = self
+            .ctx
+            .at(at, |ctx| {
+                typed(operation, "produces", ctx, "an array of strings", strings)
+            })
             .unwrap_or_else(|| self.produces.clone());
+        match self.parameter_list(operation, at) {
+            Some(own) => {
+                if !self.parameters(operation, inherited, own, &consumes, at) {
+                    return false;
+                }
+            }
+            // The list stays for the parameter reader to report, so there is nothing to merge the
+            // path item's parameters into, and this operation goes without them.
+            None if !inherited.is_empty() => self.ctx.report(Diagnostic::new(
+                BreakageClass::MalformedMember,
+                Action::Degrade,
+                at.child("parameters"),
+                "`parameters` should be an array of objects, so the path item's parameters \
+                 cannot be merged into it; kept the member verbatim and ignored it for \
+                 generation, and the operation goes without the path item's parameters",
+            )),
+            None => {}
+        }
 
+        if let Some(Value::Object(responses)) = operation.get_mut("responses") {
+            for (status, response) in responses.iter_mut() {
+                if !is_extension(status) {
+                    let at = at.child("responses").child(status.clone());
+                    self.response(response, &produces, &at);
+                }
+            }
+        }
+        self.operation_servers(operation, at);
+        true
+    }
+
+    /// The operation's own parameters and those of its path item: a body or a form becomes its
+    /// `requestBody`, and the rest its `parameters`.
+    ///
+    /// Returns `false` when no request can be built from them.
+    fn parameters(
+        &mut self,
+        operation: &mut Map<String, Value>,
+        inherited: &[Declared],
+        own: Vec<Declared>,
+        consumes: &[String],
+        at: &JsonPointer,
+    ) -> bool {
         // The path item's parameters first, each unless the operation declares its own with the
-        // same name and location; repeats within one list are left for the parameter reader.
-        let own = self.parameter_list(operation, at);
-        let mut bodies = Vec::new();
-        let mut fields = Vec::new();
-        let mut parameters = Vec::new();
-        for declared in inherited
+        // same name and location; a path, query or header parameter repeated within one list is
+        // left for the parameter reader.
+        let kept: Vec<Declared> = inherited
             .iter()
             .filter(|inherited| !own.iter().any(|mine| mine.is_same(inherited)))
             .cloned()
-            .chain(own.iter().cloned())
-        {
+            .collect();
+        let mut bodies = Vec::new();
+        let mut fields = Vec::new();
+        let mut parameters = Vec::new();
+        for declared in kept.into_iter().chain(own) {
             match declared.location() {
                 "body" => bodies.push(declared),
                 "formData" => fields.push(declared),
@@ -272,11 +332,11 @@ impl Upgrade<'_> {
             return false;
         }
         if let Some(body) = bodies.pop() {
-            let body = self.body(body.parameter, &consumes, &at.child("requestBody"));
+            let body = self.body(body.parameter, consumes, &at.child("requestBody"));
             operation.insert("requestBody".to_owned(), body);
         }
         if !fields.is_empty() {
-            let Some(body) = self.form(&fields, &consumes, at) else {
+            let Some(body) = self.form(&fields, consumes, at) else {
                 return false;
             };
             operation.insert("requestBody".to_owned(), body);
@@ -293,16 +353,6 @@ impl Upgrade<'_> {
                 .collect();
             operation.insert("parameters".to_owned(), Value::Array(converted));
         }
-
-        if let Some(Value::Object(responses)) = operation.get_mut("responses") {
-            for (status, response) in responses.iter_mut() {
-                if !is_extension(status) {
-                    let at = at.child("responses").child(status.clone());
-                    self.response(response, &produces, &at);
-                }
-            }
-        }
-        self.operation_servers(operation, at);
         true
     }
 
@@ -311,7 +361,10 @@ impl Upgrade<'_> {
     /// Written only where they differ from the document's, and only where a server can carry
     /// them: an absolute one, which replaces the document's server only when that is absolute too.
     fn operation_servers(&mut self, operation: &mut Map<String, Value>, at: &JsonPointer) {
-        let Some(schemes) = take(operation, "schemes", at, self.ctx, &STRINGS) else {
+        let schemes = self.ctx.at(at, |ctx| {
+            typed(operation, "schemes", ctx, "an array of strings", strings)
+        });
+        let Some(schemes) = schemes else {
             return;
         };
         if schemes.is_empty() || schemes == self.schemes {
@@ -339,7 +392,9 @@ impl Upgrade<'_> {
         location: &str,
         at: &JsonPointer,
     ) -> Map<String, Value> {
-        let format = take(&mut parameter, "collectionFormat", at, self.ctx, &STRING);
+        let format = self.ctx.at(at, |ctx| {
+            typed(&mut parameter, "collectionFormat", ctx, "a string", string)
+        });
         let mut schema = Map::new();
         for keyword in SCHEMA_KEYWORDS {
             if let Some(value) = parameter.remove(keyword) {
@@ -350,11 +405,12 @@ impl Upgrade<'_> {
             && let Some(file) = schema.remove("type")
         {
             parameter.insert("type".to_owned(), file);
-            self.ctx.malformed_at(
-                at,
-                "type",
-                "a type other than `file`, which only a formData parameter can have",
-            );
+            self.ctx.at(at, |ctx| {
+                ctx.malformed(
+                    "type",
+                    "a type other than `file`, which only a formData parameter can have",
+                );
+            });
         }
         if kind(&schema) == Some("array") {
             let format = format.as_deref().unwrap_or("csv");
@@ -409,13 +465,26 @@ impl Upgrade<'_> {
         }
         if let Some(Value::Object(headers)) = map.get_mut("headers") {
             for (name, header) in headers.iter_mut() {
+                let at = at.child("headers").child(name.clone());
+                // OpenAPI 3 ignores a response header by this name, whatever it declares.
+                if name.eq_ignore_ascii_case("content-type") {
+                    self.ctx.report(Diagnostic::new(
+                        BreakageClass::UntypedResponseHeader,
+                        Action::Warn,
+                        at.clone(),
+                        "a response's media type is what `produces` declares, and a \
+                         `Content-Type` header declared beside it is not read, so what it \
+                         constrains is not checked",
+                    ));
+                }
                 if let Value::Object(header) = header {
-                    let at = at.child("headers").child(name.clone());
                     *header = self.parameter(std::mem::take(header), "header", &at);
                 }
             }
         }
-        let examples = take(map, "examples", at, self.ctx, &OBJECT);
+        let examples = self
+            .ctx
+            .at(at, |ctx| typed(map, "examples", ctx, "an object", object));
         let Some(schema) = map.remove("schema") else {
             for media_type in examples.iter().flat_map(Map::keys) {
                 self.ctx.report(Diagnostic::new(
@@ -526,12 +595,13 @@ impl Upgrade<'_> {
             ));
             return None;
         }
+        // Required when a form it is sent as requires a field.
+        let required = content
+            .values()
+            .any(|entry| entry.pointer("/schema/required").is_some());
         let mut body = Map::new();
         body.insert("content".to_owned(), Value::Object(content));
-        if fields
-            .iter()
-            .any(|field| field.parameter.get("required") == Some(&Value::Bool(true)))
-        {
+        if required {
             body.insert("required".to_owned(), Value::Bool(true));
         }
         Some(Value::Object(body))
@@ -548,23 +618,13 @@ impl Upgrade<'_> {
             .iter()
             .cloned()
             .partition(|media_type| [URLENCODED, MULTIPART].contains(&base(media_type).as_str()));
-        if !others.is_empty() {
-            let named: Vec<String> = others
-                .iter()
-                .map(|media_type| format!("`{media_type}`"))
-                .collect();
-            self.ctx.report(Diagnostic::new(
-                BreakageClass::UndeclaredMediaType,
-                Action::Degrade,
-                at.clone(),
-                format!(
-                    "the operation consumes {}, which cannot carry formData parameters, so the \
-                     form is not sent in it",
-                    named.join(", ")
-                ),
-            ));
-        }
-        if forms.is_empty() {
+        let others: Vec<String> = others
+            .iter()
+            .map(|media_type| format!("`{media_type}`"))
+            .collect();
+        let others = others.join(", ");
+        // One finding per position: what the form is not sent in, and what it is sent in instead.
+        let detail = if forms.is_empty() {
             let file = fields
                 .iter()
                 .any(|field| kind(&field.parameter) == Some("file"));
@@ -573,17 +633,30 @@ impl Upgrade<'_> {
             } else {
                 (URLENCODED, "none of them is a file")
             };
-            self.ctx.report(Diagnostic::new(
-                BreakageClass::UndeclaredMediaType,
-                Action::Degrade,
-                at.clone(),
-                format!(
-                    "the operation declares no form media type for its formData parameters; the \
-                     form is sent as `{fallback}`, because {fits}"
-                ),
-            ));
             forms.push(fallback.to_owned());
-        }
+            let declared = if others.is_empty() {
+                "declares no form media type".to_owned()
+            } else {
+                format!("consumes {others}, which cannot carry them, and no form media type")
+            };
+            format!(
+                "the operation {declared} for its formData parameters; the form is sent as \
+                 `{fallback}`, because {fits}"
+            )
+        } else if others.is_empty() {
+            return forms;
+        } else {
+            format!(
+                "the operation consumes {others}, which cannot carry formData parameters, so the \
+                 form is not sent in it"
+            )
+        };
+        self.ctx.report(Diagnostic::new(
+            BreakageClass::UndeclaredMediaType,
+            Action::Degrade,
+            at.clone(),
+            detail,
+        ));
         forms
     }
 
@@ -601,68 +674,74 @@ impl Upgrade<'_> {
         let mut properties = Map::new();
         let mut required = Vec::new();
         let mut encoding = Map::new();
+        // The first declaration of each name, which a later one does not replace in part.
+        let mut declared: BTreeMap<&str, &Declared> = BTreeMap::new();
         for field in fields {
-            // What is left of the parameter is what it says about its value.
-            // `allowEmptyValue` says what a server accepts, which nothing generated depends on.
-            let mut schema = field.parameter.clone();
-            for key in ["in", "allowEmptyValue"] {
-                schema.remove(key);
+            let Some(name) = field.member("name") else {
+                let reason = "declares no `name`, so nothing says what to call it on the wire";
+                if !self.leave_out(field, reason, media_type, &entry_at, &entry_at) {
+                    return None;
+                }
+                continue;
+            };
+            let property_at = entry_at.child("schema").child("properties").child(name);
+            if let Some(first) = declared.get(name) {
+                self.ctx.report(Diagnostic::new(
+                    BreakageClass::QuerySerializationStyle,
+                    Action::Degrade,
+                    property_at,
+                    format!(
+                        "{} repeats {}; the form keeps the first, its schema and whether it is \
+                         required together",
+                        field.describe(),
+                        first.describe()
+                    ),
+                ));
+                continue;
             }
-            let name = remove_as(&mut schema, "name", string);
-            let is_required = remove_as(&mut schema, "required", boolean).unwrap_or(false);
-            let format = remove_as(&mut schema, "collectionFormat", string);
-            let format = format.as_deref().unwrap_or("csv");
-            let name = match (name, unsendable(&schema, format, multipart)) {
-                (Some(name), None) => name,
-                (_, reason) => {
-                    let reason = reason.unwrap_or_else(|| {
-                        "declares no `name`, so nothing says what to call it on the wire".to_owned()
-                    });
-                    let field = field.describe();
-                    if is_required {
-                        self.ctx.report(Diagnostic::new(
-                            BreakageClass::QuerySerializationStyle,
-                            Action::Degrade,
-                            at.clone(),
-                            format!(
-                                "{field} {reason}; it is required, so the form is not sent as \
-                                 `{media_type}`"
-                            ),
-                        ));
+            declared.insert(name, field);
+            let format = field.member("collectionFormat").unwrap_or("csv");
+            let field_encoding = match field_encoding(&field.parameter, format, multipart) {
+                Ok(found) => found,
+                Err(reason) => {
+                    if !self.leave_out(field, &reason, media_type, &property_at, &entry_at) {
                         return None;
                     }
-                    self.ctx.report(Diagnostic::new(
-                        BreakageClass::QuerySerializationStyle,
-                        Action::Degrade,
-                        entry_at.clone(),
-                        format!(
-                            "{field} {reason}; it is optional, so the `{media_type}` form leaves \
-                             it out"
-                        ),
-                    ));
                     continue;
                 }
             };
-            let property_at = entry_at
-                .child("schema")
-                .child("properties")
-                .child(name.clone());
-            if schema.contains_key("collectionFormat") {
-                self.ctx
-                    .malformed_at(&property_at, "collectionFormat", "a string");
+            // What is left of the parameter is what it says about its value; a member read above
+            // that has another shape stays in it, for the schema reader to keep or report.
+            let mut schema = field.parameter.clone();
+            schema.retain(|key, value| match key.as_str() {
+                "in" => false,
+                "name" | "collectionFormat" => !value.is_string(),
+                "required" => !value.is_boolean(),
+                _ => true,
+            });
+            if schema.remove("allowEmptyValue").is_some() {
+                self.ctx.report(Diagnostic::new(
+                    BreakageClass::QuerySerializationStyle,
+                    Action::Warn,
+                    property_at.clone(),
+                    "`allowEmptyValue` says what a server accepts for the field, which nothing \
+                     generated reads; it is dropped",
+                ));
             }
-            if !multipart
-                && kind(&schema) == Some("array")
-                && let Some(style) = style_of("query", format)
-            {
-                encoding.insert(name.clone(), Value::Object(style));
+            if schema.contains_key("collectionFormat") {
+                self.ctx.at(&property_at, |ctx| {
+                    ctx.malformed("collectionFormat", "a string");
+                });
+            }
+            if let Some(field_encoding) = field_encoding {
+                encoding.insert(name.to_owned(), Value::Object(field_encoding));
             }
             let mut property = Value::Object(schema);
             self.schema(&mut property, &property_at);
-            if is_required {
-                required.push(Value::String(name.clone()));
+            if field.parameter.get("required") == Some(&Value::Bool(true)) {
+                required.push(Value::String(name.to_owned()));
             }
-            properties.insert(name, property);
+            properties.insert(name.to_owned(), property);
         }
         let mut schema = Map::new();
         schema.insert("type".to_owned(), Value::String("object".to_owned()));
@@ -676,6 +755,38 @@ impl Upgrade<'_> {
             entry.insert("encoding".to_owned(), Value::Object(encoding));
         }
         Some(Value::Object(entry))
+    }
+
+    /// Report a form field with no faithful encoding in `media_type`, and say whether the form is
+    /// still sent in it: an optional field is left out, at its property, and a required one costs
+    /// the form the media type, at its entry.
+    fn leave_out(
+        &mut self,
+        field: &Declared,
+        reason: &str,
+        media_type: &str,
+        property_at: &JsonPointer,
+        entry_at: &JsonPointer,
+    ) -> bool {
+        let required = field.parameter.get("required") == Some(&Value::Bool(true));
+        let (at, consequence) = if required {
+            (
+                entry_at,
+                format!("it is required, so the form is not sent as `{media_type}`"),
+            )
+        } else {
+            (
+                property_at,
+                format!("it is optional, so the `{media_type}` form leaves it out"),
+            )
+        };
+        self.ctx.report(Diagnostic::new(
+            BreakageClass::QuerySerializationStyle,
+            Action::Degrade,
+            at.clone(),
+            format!("{} {reason}; {consequence}", field.describe()),
+        ));
+        !required
     }
 
     /// Rewrite one schema and every subschema in it.
@@ -727,11 +838,20 @@ impl Upgrade<'_> {
             map.insert("type".to_owned(), Value::String("string".to_owned()));
             map.insert("format".to_owned(), Value::String("binary".to_owned()));
         }
-        // A discriminator that is not a string is left for the schema reader, which reads an
-        // object as OpenAPI 3's and reports anything else.
-        if let Some(Value::String(property)) = map.get("discriminator") {
-            let discriminator = json!({"propertyName": property});
-            map.insert("discriminator".to_owned(), discriminator);
+        // A discriminator of any other shape is left for the schema reader, which reports it.
+        match map.get("discriminator") {
+            Some(Value::String(property)) => {
+                let discriminator = json!({"propertyName": property});
+                map.insert("discriminator".to_owned(), discriminator);
+            }
+            Some(Value::Object(_)) => self.ctx.report(Diagnostic::new(
+                BreakageClass::DiscriminatorEdgeCase,
+                Action::Warn,
+                at.child("discriminator"),
+                "a Swagger 2.0 discriminator is the name of a property, and this one is an \
+                 object; it is read as an OpenAPI 3 discriminator object",
+            )),
+            _ => {}
         }
 
         for key in SUBSCHEMA {
@@ -756,21 +876,18 @@ impl Upgrade<'_> {
     }
 
     /// `definitions`, as `components.schemas`, with each string discriminator mapped.
-    fn definitions(&mut self, definitions: Map<String, Value>) -> Map<String, Value> {
+    fn definitions(&mut self, definitions: &mut Map<String, Value>) {
         let bases: Vec<String> = definitions
             .iter()
             .filter(|(_, schema)| schema.get("discriminator").is_some_and(Value::is_string))
             .map(|(name, _)| name.clone())
             .collect();
-        let mut converted = Map::new();
-        for (name, mut schema) in definitions {
-            self.schema(&mut schema, &component_schemas().child(name.clone()));
-            converted.insert(name, schema);
+        for (name, schema) in definitions.iter_mut() {
+            self.schema(schema, &component_schemas().child(name.clone()));
         }
         for base in bases {
-            self.mapping(&mut converted, &base);
+            self.mapping(definitions, &base);
         }
-        converted
     }
 
     /// A Swagger discriminator's mapping, which it never writes: every definition that extends the
@@ -791,20 +908,19 @@ impl Upgrade<'_> {
             .to_owned();
         // The base's own name is a tag Swagger allows, and no mapping can name the base: a
         // union cannot hold itself.
+        // What either finding says holds however the base is classified, as a union or not.
         let detail = match descendants.as_slice() {
             [] => return,
             [only] => format!(
                 "Swagger 2.0 reads `{property}` as the name of the definition a payload is, and \
-                 `{only}` is the one definition extending `{base}`; one variant is not a union, \
-                 so `{base}` is read as the struct it declares, and a `{only}` payload where \
-                 `{base}` is expected decodes as `{base}`, with the members `{only}` adds read as \
-                 undeclared ones"
+                 `{only}` is the one definition extending `{base}`; one variant makes no union, so \
+                 none is generated, and the members `{only}` adds are part of no generated variant \
+                 of `{base}`"
             ),
             _ => format!(
                 "Swagger 2.0 reads `{property}` as the name of the definition a payload is, and \
-                 the mapping names the definitions extending `{base}`; a payload naming `{base}` \
-                 itself, which no union can hold as a variant, is read only as the raw JSON of \
-                 the union's open arm"
+                 the mapping names the definitions extending `{base}`; a payload tagged `{base}` \
+                 names the base itself, which is not one of the mapping's variants"
             ),
         };
         let mapping = descendants
@@ -827,8 +943,8 @@ impl Upgrade<'_> {
     ///
     /// A definition OpenAPI 3 has no scheme for stays under `securityDefinitions`.
     fn security_schemes(&mut self, root: &mut Map<String, Value>) -> Map<String, Value> {
-        let at = JsonPointer::root();
-        let Some(definitions) = take(root, "securityDefinitions", &at, self.ctx, &OBJECT) else {
+        let Some(definitions) = typed(root, "securityDefinitions", self.ctx, "an object", object)
+        else {
             return Map::new();
         };
         let mut schemes = Map::new();
@@ -867,8 +983,8 @@ impl Upgrade<'_> {
                     "a `basic`, `apiKey` or `oauth2` scheme"
                 }
             };
-            self.ctx
-                .malformed_at(&at.child("securityDefinitions"), &name, expected);
+            let at = JsonPointer::root().child("securityDefinitions");
+            self.ctx.at(&at, |ctx| ctx.malformed(&name, expected));
         }
         if !unread.is_empty() {
             root.insert("securityDefinitions".to_owned(), Value::Object(unread));
@@ -947,7 +1063,9 @@ fn descendants(schemas: &Map<String, Value>, base: &str) -> Vec<String> {
                 .into_iter()
                 .flatten()
                 .filter_map(|branch| branch.get("$ref")?.as_str())
-                .filter_map(local_pointer)
+                // The rewritten spelling is a pointer already, and decoding it again would read
+                // a definition named `A%20B` as `A B`.
+                .filter_map(|reference| JsonPointer::parse(reference.strip_prefix('#')?))
                 .any(|pointer| match pointer.tokens() {
                     [components, section, parent]
                         if components == "components" && section == "schemas" =>
@@ -985,27 +1103,42 @@ fn style_of(location: &str, format: &str) -> Option<Map<String, Value>> {
     Some(members)
 }
 
-/// Why a form field has no faithful encoding in a multipart or a urlencoded body, if it has none.
-fn unsendable(schema: &Map<String, Value>, format: &str, multipart: bool) -> Option<String> {
-    let array = kind(schema) == Some("array");
+/// The `encoding` entry a form field needs in a multipart or a urlencoded body, or why it has no
+/// faithful encoding there.
+fn field_encoding(
+    field: &Map<String, Value>,
+    format: &str,
+    multipart: bool,
+) -> Result<Option<Map<String, Value>>, String> {
+    let array = kind(field) == Some("array");
     if multipart {
-        // A multipart body sends an array as one part per element, which is what `multi` says.
-        return (array && format != "multi").then(|| {
-            format!(
+        // A multipart body sends an array as one part per element, which is what `multi` says, and
+        // a part holds no array of its own.
+        if array && format != "multi" {
+            return Err(format!(
                 "is an array with `collectionFormat: {format}`, and a multipart body sends an \
                  array as one part per element"
-            )
-        });
+            ));
+        }
+        if array && nested(field) {
+            return Err(
+                "is an array of arrays, and a multipart part cannot hold an array".to_owned(),
+            );
+        }
+        return Ok(None);
     }
-    if kind(schema) == Some("file") {
-        return Some("is a file, which a urlencoded body cannot carry".to_owned());
+    if kind(field) == Some("file") {
+        return Err("is a file, which a urlencoded body cannot carry".to_owned());
     }
-    if array && nested(schema) {
-        return Some(
+    if !array {
+        return Ok(None);
+    }
+    if nested(field) {
+        return Err(
             "is an array of arrays, which a urlencoded body has no encoding for".to_owned(),
         );
     }
-    (array && style_of("query", format).is_none()).then(|| {
+    style_of("query", format).map(Some).ok_or_else(|| {
         format!(
             "is an array with `collectionFormat: {format}`, which a urlencoded body has no \
              encoding for"
@@ -1013,74 +1146,14 @@ fn unsendable(schema: &Map<String, Value>, format: &str, multipart: bool) -> Opt
     })
 }
 
-/// A shape the rewrite reads a member as, and what a diagnostic calls it.
-struct Expected<T> {
-    shape: &'static str,
-    read: fn(Value) -> Result<T, Value>,
-}
-
-const STRING: Expected<String> = Expected {
-    shape: "a string",
-    read: string,
-};
-const STRINGS: Expected<Vec<String>> = Expected {
-    shape: "an array of strings",
-    read: strings,
-};
-const OBJECT: Expected<Map<String, Value>> = Expected {
-    shape: "an object",
-    read: object,
-};
-
-/// Take `key` of the node at `at` out of `map`, when it has the shape expected.
-///
-/// A value of another shape is put back, where the reader of the converted document keeps it
-/// among the members nothing interprets, and reported; the caller goes on as though it were
-/// absent.
-fn take<T>(
-    map: &mut Map<String, Value>,
-    key: &str,
-    at: &JsonPointer,
-    ctx: &mut Ctx,
-    expected: &Expected<T>,
-) -> Option<T> {
-    let found = remove_as(map, key, expected.read);
-    if found.is_none() && map.contains_key(key) {
-        ctx.malformed_at(at, key, expected.shape);
-    }
-    found
-}
-
-/// Take `key` out of `map` when `read` interprets it, and leave it where it is otherwise.
-fn remove_as<T>(
-    map: &mut Map<String, Value>,
-    key: &str,
-    read: impl FnOnce(Value) -> Result<T, Value>,
-) -> Option<T> {
-    match read(map.remove(key)?) {
-        Ok(found) => Some(found),
-        Err(value) => {
-            map.insert(key.to_owned(), value);
-            None
-        }
-    }
-}
-
-fn string(value: Value) -> Result<String, Value> {
+fn string(value: Value, _: &mut Ctx) -> Result<String, Value> {
     match value {
         Value::String(text) => Ok(text),
         other => Err(other),
     }
 }
 
-fn boolean(value: Value) -> Result<bool, Value> {
-    match value {
-        Value::Bool(flag) => Ok(flag),
-        other => Err(other),
-    }
-}
-
-fn strings(value: Value) -> Result<Vec<String>, Value> {
+fn strings(value: Value, _: &mut Ctx) -> Result<Vec<String>, Value> {
     match value {
         Value::Array(items) if items.iter().all(Value::is_string) => Ok(items
             .into_iter()
@@ -1094,7 +1167,7 @@ fn strings(value: Value) -> Result<Vec<String>, Value> {
     }
 }
 
-fn object(value: Value) -> Result<Map<String, Value>, Value> {
+fn object(value: Value, _: &mut Ctx) -> Result<Map<String, Value>, Value> {
     match value {
         Value::Object(map) => Ok(map),
         other => Err(other),
@@ -1322,15 +1395,45 @@ mod tests {
                 "Lion": "#/components/schemas/Lion",
             }})
         );
-        // A discriminator that is already OpenAPI 3's is left for the schema reader.
+        // A discriminator already in OpenAPI 3's shape is kept as written, and said to be read as
+        // one, since Swagger 2.0 has no such shape.
         assert_eq!(
             schemas["Toy"]["discriminator"],
             json!({"propertyName": "shape"})
         );
         assert_eq!(
             found(&diagnostics),
-            ["degrade: discriminator-edge-case at /components/schemas/Pet/discriminator"]
+            [
+                "warn: discriminator-edge-case at /components/schemas/Toy/discriminator",
+                "degrade: discriminator-edge-case at /components/schemas/Pet/discriminator",
+            ]
         );
+    }
+
+    /// A definition named `A%20B` is referenced as `#/definitions/A%2520B`, and its rewritten
+    /// reference names it as it is spelled, which is not `A B`.
+    #[test_util::test]
+    fn a_rewritten_reference_is_not_decoded_twice() {
+        let (converted, diagnostics) = upgraded(json!({
+            "swagger": "2.0",
+            "paths": {},
+            "definitions": {
+                "A B": {"type": "object", "discriminator": "kind"},
+                "A%20B": {"type": "object"},
+                "Child": {"allOf": [{"$ref": "#/definitions/A%2520B"}]},
+            },
+        }))?;
+        let schemas = &converted["components"]["schemas"];
+        assert_eq!(
+            schemas["Child"]["allOf"][0],
+            json!({"$ref": "#/components/schemas/A%20B"})
+        );
+        // `Child` extends `A%20B`, so `A B` has no descendant to map.
+        assert_eq!(
+            schemas["A B"]["discriminator"],
+            json!({"propertyName": "kind"})
+        );
+        assert_eq!(diagnostics, []);
     }
 
     #[test_util::test]
@@ -1495,6 +1598,60 @@ mod tests {
         assert_eq!(diagnostics, []);
     }
 
+    /// An operation's list that is not one of parameters is left for the parameter reader, and
+    /// nothing the path item declares is merged over it.
+    #[test_util::test]
+    fn a_malformed_parameter_list_is_kept_and_inherits_nothing() {
+        let (converted, diagnostics) = upgraded(with_paths(&json!({"/a": {
+            "parameters": [{"name": "q", "in": "query", "type": "string"}],
+            "get": {"parameters": [42, {"name": "p", "in": "query", "type": "string"}], "responses": {}},
+        }})))?;
+        assert_eq!(
+            converted["paths"]["/a"]["get"]["parameters"],
+            json!([42, {"name": "p", "in": "query", "type": "string"}])
+        );
+        assert_eq!(
+            found(&diagnostics),
+            ["degrade: malformed-member at /paths/~1a/get/parameters"]
+        );
+    }
+
+    /// A form field declared twice keeps its first declaration whole: its schema and whether it
+    /// is required come from the same parameter.
+    #[test_util::test]
+    fn a_repeated_form_field_keeps_its_first_declaration() {
+        let (converted, diagnostics) = upgraded(with_paths(&json!({"/a": {"post": {
+            "consumes": ["application/x-www-form-urlencoded"],
+            "parameters": [
+                {"name": "note", "in": "formData", "type": "string"},
+                {"name": "note", "in": "formData", "type": "integer", "required": true},
+            ],
+            "responses": {},
+        }}})))?;
+        assert_eq!(
+            converted["paths"]["/a"]["post"]["requestBody"],
+            json!({"content": {"application/x-www-form-urlencoded": {"schema": {
+                "type": "object",
+                "properties": {"note": {"type": "string"}},
+            }}}})
+        );
+        assert_eq!(
+            found(&diagnostics),
+            ["degrade: query-serialization-style at \
+              /paths/~1a/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/note"]
+        );
+        assert!(
+            diagnostics[0]
+                .detail()
+                .contains("`/paths/~1a/post/parameters/1`")
+                && diagnostics[0]
+                    .detail()
+                    .contains("`/paths/~1a/post/parameters/0`"),
+            "{}",
+            diagnostics[0].detail()
+        );
+    }
+
     #[test_util::test]
     fn a_member_the_rewrite_reads_stays_where_it_was_when_it_is_malformed() {
         let mut document = with_paths(&json!({"/a": {
@@ -1611,7 +1768,13 @@ mod tests {
                 "multipart/form-data": {"schema": schema},
             }})
         );
-        assert_eq!(diagnostics, []);
+        // Dropped from both forms, and said so at both properties.
+        assert_eq!(
+            found(&diagnostics),
+            ["warn: query-serialization-style at \
+                 /paths/~1a/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/text, \
+                 /paths/~1a/post/requestBody/content/multipart~1form-data/schema/properties/text"]
+        );
     }
 
     #[test_util::test]
@@ -1621,19 +1784,22 @@ mod tests {
                    "items": {"type": "string"}, "collectionFormat": format})
         };
         let both = json!(["application/x-www-form-urlencoded", "multipart/form-data"]);
+        let grid = json!({"name": "grid", "in": "formData", "type": "array", "collectionFormat": "multi",
+                          "items": {"type": "array", "items": {"type": "string"}}});
         let (converted, diagnostics) = upgraded(with_paths(&json!({
-            // Optional, and a multipart body sends an array only one part per element.
+            // Optional: a multipart body sends an array only one part per element, a field with
+            // no name has nothing to be called on the wire, and an array of arrays fits neither
+            // body.
             "/optional": {"post": {
                 "consumes": both,
-                "parameters": [field("tags", false, "csv"), {"in": "formData", "type": "string"}],
+                "parameters": [field("tags", false, "csv"), {"in": "formData", "type": "string"}, grid],
                 "responses": {},
             }},
-            // Required, and a urlencoded body has no `tsv`.
+            // Required, and neither body has a `tsv`.
             "/required": {"post": {"consumes": both, "parameters": [field("tabs", true, "tsv")], "responses": {}}},
         })))?;
         let paths = &converted["paths"];
         let content = &paths["/optional"]["post"]["requestBody"]["content"];
-        // A field with no name has nothing to be called on the wire in either form.
         assert_eq!(
             content["multipart/form-data"]["schema"]["properties"],
             json!({})
@@ -1644,17 +1810,85 @@ mod tests {
         );
         // No media type can send it, so neither can the operation be called.
         assert_eq!(paths["/required"].get("post"), None);
+        // A field left out is reported at the property it would have been, and a form not sent
+        // at the media type it would have been sent as.
+        let content = "requestBody/content";
+        let urlencoded = "application~1x-www-form-urlencoded";
+        let multipart = "multipart~1form-data";
         assert_eq!(
             found(&diagnostics),
             [
-                "degrade: query-serialization-style at /paths/~1optional/post/requestBody/content/application~1x-www-form-urlencoded",
-                "degrade: query-serialization-style at /paths/~1optional/post/requestBody/content/multipart~1form-data",
-                "degrade: query-serialization-style at /paths/~1optional/post/requestBody/content/multipart~1form-data",
-                "degrade: query-serialization-style at /paths/~1required/post/requestBody/content",
-                "degrade: query-serialization-style at /paths/~1required/post/requestBody/content",
-                "degrade: query-serialization-style at /paths/~1required/post",
+                format!(
+                    "degrade: query-serialization-style at /paths/~1optional/post/{content}/{urlencoded}"
+                ),
+                format!(
+                    "degrade: query-serialization-style at /paths/~1optional/post/{content}/{urlencoded}/schema/properties/grid"
+                ),
+                format!(
+                    "degrade: query-serialization-style at /paths/~1optional/post/{content}/{multipart}/schema/properties/tags"
+                ),
+                format!(
+                    "degrade: query-serialization-style at /paths/~1optional/post/{content}/{multipart}"
+                ),
+                format!(
+                    "degrade: query-serialization-style at /paths/~1optional/post/{content}/{multipart}/schema/properties/grid"
+                ),
+                format!(
+                    "degrade: query-serialization-style at /paths/~1required/post/{content}/{urlencoded}"
+                ),
+                format!(
+                    "degrade: query-serialization-style at /paths/~1required/post/{content}/{multipart}"
+                ),
+                "degrade: query-serialization-style at /paths/~1required/post".to_owned(),
             ]
         );
+    }
+
+    /// A field one form leaves out is a finding of its own, so accepting one leaves the other's
+    /// for review.
+    #[test_util::test]
+    fn each_field_a_form_leaves_out_is_accepted_on_its_own() {
+        let field = |name: &str| json!({"name": name, "in": "formData", "type": "array", "items": {"type": "string"}});
+        let document = with_paths(&json!({"/notes": {"post": {
+            "operationId": "addNote",
+            "consumes": ["multipart/form-data"],
+            "parameters": [field("tags"), field("labels")],
+            "responses": {"204": {"description": "done"}},
+        }}}));
+        let property = |name: &str| {
+            JsonPointer::root()
+                .child("paths")
+                .child("/notes")
+                .child("post")
+                .child("requestBody")
+                .child("content")
+                .child("multipart/form-data")
+                .child("schema")
+                .child("properties")
+                .child(name)
+        };
+        let config = Config {
+            deny: Deny {
+                accept: vec![Accept {
+                    class: BreakageClass::QuerySerializationStyle,
+                    action: Action::Degrade,
+                    at: property("tags"),
+                    reason: None,
+                }],
+                ..Deny::default()
+            },
+            ..Config::default()
+        };
+        let output = generate(&serde_json::to_vec(&document)?, &config)?;
+        let accepted = |name: &str| {
+            output
+                .diagnostics
+                .iter()
+                .find(|found| found.location() == &property(name))
+                .map(Diagnostic::accepted)
+        };
+        assert_eq!(accepted("tags"), Some(true));
+        assert_eq!(accepted("labels"), Some(false));
     }
 
     #[test_util::test]
@@ -1680,14 +1914,23 @@ mod tests {
         };
         assert_eq!(media_types("/text"), ["application/x-www-form-urlencoded"]);
         assert_eq!(media_types("/file"), ["multipart/form-data"]);
-        // The declared JSON is named as what the form is not sent in.
+        // The declared JSON is named, in the one finding, as what the form is not sent in.
         assert_eq!(
             found(&diagnostics),
             [
                 "degrade: undeclared-media-type at /paths/~1file/post/requestBody/content",
                 "degrade: undeclared-media-type at /paths/~1text/post/requestBody/content",
-                "degrade: undeclared-media-type at /paths/~1text/post/requestBody/content",
             ]
+        );
+        assert!(
+            diagnostics[1]
+                .detail()
+                .contains("consumes `application/json`, which cannot carry")
+                && diagnostics[1]
+                    .detail()
+                    .contains("sent as `application/x-www-form-urlencoded`"),
+            "{}",
+            diagnostics[1].detail()
         );
     }
 
@@ -1730,6 +1973,7 @@ mod tests {
                         "headers": {
                             "X-Ids": {"type": "array", "items": {"type": "integer"}},
                             "X-Tabs": {"type": "array", "items": {"type": "string"}, "collectionFormat": "tsv"},
+                            "content-type": {"type": "string", "enum": ["text/plain"]},
                         },
                         "examples": {"application/json": "a", "application/xml": "<a/>"},
                     },
@@ -1752,6 +1996,7 @@ mod tests {
                 "headers": {
                     "X-Ids": {"style": "simple", "explode": false, "schema": {"type": "array", "items": {"type": "integer"}}},
                     "X-Tabs": {"style": "collectionFormat-tsv", "schema": {"type": "array", "items": {"type": "string"}}},
+                    "content-type": {"schema": {"type": "string", "enum": ["text/plain"]}},
                 },
                 "content": {
                     "application/json": {"schema": {"type": "string"}, "example": "a"},
@@ -1761,6 +2006,7 @@ mod tests {
         );
         // A response without a schema has no content, whatever is produced, and a copy of a
         // top-level response is reported at each place it is copied to.
+        // A `Content-Type` header, which OpenAPI 3 does not read, is kept and said to be unread.
         assert_eq!(
             item["put"]["responses"]["404"],
             json!({"description": "gone"})
@@ -1768,6 +2014,7 @@ mod tests {
         assert_eq!(
             found(&diagnostics),
             [
+                "warn: untyped-response-header at /paths/~1a/get/responses/200/headers/content-type",
                 "warn: invalid-example at /paths/~1a/get/responses/200/content",
                 "warn: invalid-example at /paths/~1a/get/responses/404, /paths/~1a/put/responses/404",
             ]
@@ -1931,18 +2178,14 @@ mod tests {
         let output = generate(&serde_json::to_vec(&document)?, &Config::default())?;
         let types = &output.files[Utf8Path::new("src/types.rs")];
 
-        // Two descendants are a union whose variants they are, and a `Pet` payload has no arm but
-        // the open one.
+        // Two descendants are the mapping's variants, and the base is not one of them.
         let pet = declaration(types, "pub enum Pet")?;
         assert!(
-            pet.contains("Cat(")
-                && pet.contains("Dog(")
-                && pet.contains("Unknown(")
-                && !pet.contains("Pet("),
+            pet.contains("Cat(") && pet.contains("Dog(") && !pet.contains("Pet("),
             "{pet}"
         );
-        // One descendant is no union: `Shape` is the struct it declares, and nothing types the
-        // member `Circle` adds.
+        // One descendant makes no union, and the member it adds is part of no type generated
+        // for the base.
         assert!(!types.contains("pub enum Shape"), "{types}");
         let shape = declaration(types, "pub struct Shape")?;
         assert!(!shape.contains("radius"), "{shape}");
@@ -1955,13 +2198,13 @@ mod tests {
             .collect();
         assert_eq!(edges.len(), 2, "{edges:?}");
         assert!(
-            edges.iter().any(|detail| detail.contains("open arm")),
+            edges
+                .iter()
+                .any(|detail| detail.contains("not one of the mapping's variants")),
             "{edges:?}"
         );
         assert!(
-            edges
-                .iter()
-                .any(|detail| detail.contains("undeclared ones")),
+            edges.iter().any(|detail| detail.contains("no union")),
             "{edges:?}"
         );
     }

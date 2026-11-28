@@ -839,6 +839,14 @@ impl Ctx {
         &self.path
     }
 
+    /// Read the node at `at` instead of the one being read, restoring the location afterwards.
+    pub(crate) fn at<T>(&mut self, at: &JsonPointer, read: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.path, at.clone());
+        let out = read(self);
+        self.path = outer;
+        out
+    }
+
     /// Read a child node with the location extended by `token`.
     pub(crate) fn scoped<T>(&mut self, token: &str, f: impl FnOnce(&mut Self) -> T) -> T {
         self.path.push(token);
@@ -892,16 +900,11 @@ impl Ctx {
     /// Record that `key` held a value progeny could not interpret. The caller keeps the
     /// member verbatim among the node's uninterpreted members.
     pub(crate) fn malformed(&mut self, key: &str, expected: &str) {
-        let parent = self.path.clone();
-        self.malformed_at(&parent, key, expected);
-    }
-
-    /// The same, for a member of the node at `parent` rather than of the node being read.
-    pub(crate) fn malformed_at(&mut self, parent: &JsonPointer, key: &str, expected: &str) {
+        let location = self.child(key);
         self.report(Diagnostic::new(
             BreakageClass::MalformedMember,
             Action::Degrade,
-            parent.child(key),
+            location,
             format!(
                 "`{key}` should be {expected}; kept the member verbatim and ignored it for generation"
             ),

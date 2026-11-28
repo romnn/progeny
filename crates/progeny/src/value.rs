@@ -25,12 +25,7 @@ impl Members {
         Self { map }
     }
 
-    /// Interpret `key`, or leave it among the leftovers.
-    ///
-    /// `convert` runs with the diagnostic location extended by `key`, and returns the value
-    /// back through `Err` when it cannot interpret it. That is the single place where a
-    /// mismatch is turned into both a preserved member and its diagnostic, so the two cannot
-    /// come apart.
+    /// Interpret `key`, or leave it among the leftovers, as [`typed`] says.
     pub(crate) fn typed<T>(
         &mut self,
         key: &str,
@@ -38,15 +33,7 @@ impl Members {
         expected: &str,
         convert: impl FnOnce(Value, &mut Ctx) -> Result<T, Value>,
     ) -> Option<T> {
-        let value = self.map.remove(key)?;
-        match ctx.scoped(key, |ctx| convert(value, ctx)) {
-            Ok(interpreted) => Some(interpreted),
-            Err(original) => {
-                self.map.insert(key.to_owned(), original);
-                ctx.malformed(key, expected);
-                None
-            }
-        }
+        typed(&mut self.map, key, ctx, expected, convert)
     }
 
     /// Take `key` whatever it holds, including an explicit `null`.
@@ -254,6 +241,30 @@ impl Members {
     /// model, and members whose values did not typecheck.
     pub(crate) fn rest(self) -> BTreeMap<String, Value> {
         self.map.into_iter().collect()
+    }
+}
+
+/// Interpret the member `key` of the node being read, or leave it in `map`.
+///
+/// `convert` runs with the diagnostic location extended by `key`, and returns the value back
+/// through `Err` when it cannot interpret it.
+/// That is the single place where a mismatch is turned into both a preserved member and its
+/// diagnostic, so the two cannot come apart.
+pub(crate) fn typed<T>(
+    map: &mut Map<String, Value>,
+    key: &str,
+    ctx: &mut Ctx,
+    expected: &str,
+    convert: impl FnOnce(Value, &mut Ctx) -> Result<T, Value>,
+) -> Option<T> {
+    let value = map.remove(key)?;
+    match ctx.scoped(key, |ctx| convert(value, ctx)) {
+        Ok(interpreted) => Some(interpreted),
+        Err(original) => {
+            map.insert(key.to_owned(), original);
+            ctx.malformed(key, expected);
+            None
+        }
     }
 }
 

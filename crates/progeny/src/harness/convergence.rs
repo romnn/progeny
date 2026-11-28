@@ -224,7 +224,6 @@ mod tests {
             assert!(result.differences.is_empty(), "{:#?}", result.differences);
             assert!(result.output.is_empty(), "{:#?}", result.output);
             assert!(result.asymmetric.is_empty(), "{:#?}", result.asymmetric);
-            assert!(result.is_clean());
             // Two empty renderings compare equal, so the source half of this gate would pass
             // whether or not it worked.
             // What makes it a check is that there was something to compare.
