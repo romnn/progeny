@@ -366,6 +366,82 @@ mod tests {
         assert_eq!(report.action(), Action::Degrade);
     }
 
+    /// A list's last declaration of a (name, in) is the one read; each earlier one is reported
+    /// once, where the list is written, however many operations share the list, and an operation
+    /// overriding its path item's parameter is the specification's own rule and says nothing.
+    #[test_util::test]
+    fn a_parameter_a_list_repeats_is_read_from_its_last_declaration() {
+        let ok = json!({"200": {"description": "ok"}});
+        let mut document = with_paths(json!({
+            "/pets": {
+                "parameters": [
+                    {"name": "trace", "in": "header", "schema": {"type": "integer"}},
+                    {"name": "trace", "in": "header", "schema": {"type": "boolean"}},
+                    {"name": "trace", "in": "header", "schema": {"type": "string"}},
+                    {"name": "tenant", "in": "header", "schema": {"type": "string"}},
+                ],
+                "get": {
+                    "operationId": "listPets",
+                    "parameters": [
+                        {"name": "tenant", "in": "header", "schema": {"type": "boolean"}},
+                    ],
+                    "responses": ok,
+                },
+                "post": {"operationId": "addPet", "responses": ok},
+            },
+            "/owners": {"$ref": "#/components/pathItems/Owners"},
+        }));
+        document["components"] = json!({"pathItems": {"Owners": {
+            "get": {
+                "operationId": "listOwners",
+                "parameters": [
+                    {"name": "limit", "in": "query", "schema": {"type": "integer"}},
+                    {"name": "limit", "in": "query", "schema": {"type": "string"}},
+                ],
+                "responses": ok,
+            },
+        }}});
+        let (model, diagnostics) = model_of(document)?;
+        let ty = |operation: &str, name: &str| {
+            model
+                .operations()
+                .iter()
+                .find(|found| found.rust_name.as_str() == operation)
+                .and_then(|found| found.params.iter().find(|param| param.wire_name == name))
+                .map(|param| param.ty.clone())
+        };
+        // Each list's last declaration is read, and the operation's own `tenant` wins.
+        assert_eq!(ty("list_pets", "trace"), Some(TypeRef::String));
+        assert_eq!(ty("add_pet", "trace"), Some(TypeRef::String));
+        assert_eq!(ty("list_pets", "tenant"), Some(TypeRef::Bool));
+        assert_eq!(ty("list_owners", "limit"), Some(TypeRef::String));
+
+        let repeated: Vec<(String, u32)> = diagnostics
+            .iter()
+            .filter(|found| found.class() == crate::BreakageClass::RepeatedParameter)
+            .map(|found| (found.location().to_string(), found.occurrences().get()))
+            .collect();
+        assert_eq!(
+            repeated,
+            [
+                ("/paths/~1pets/parameters/0".to_owned(), 1),
+                ("/paths/~1pets/parameters/1".to_owned(), 1),
+                (
+                    "/components/pathItems/Owners/get/parameters/0".to_owned(),
+                    1
+                ),
+            ]
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .filter(|found| found.class() == crate::BreakageClass::RepeatedParameter)
+                .take(2)
+                .all(|found| found.detail().contains("at `/paths/~1pets/parameters/2`")),
+            "{diagnostics:?}"
+        );
+    }
+
     #[test_util::test]
     fn a_path_parameter_is_required_even_when_the_document_omits_the_flag() {
         // OpenAPI obliges a path parameter to say `required: true`; a document that forgets still
