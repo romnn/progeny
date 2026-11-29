@@ -36,13 +36,13 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-      # Go, Hugo, illumine and pagefind come from mise.
+      # Go, Hugo and illumine come from mise.
       - uses: jdx/mise-action@v5
         with:
           install: false
           cache: true
           env: false
-      - run: mise install task go hugo "github:romnn/illumine" "github:CloudCannon/pagefind"
+      - run: mise install task go hugo "github:romnn/illumine"
       - name: Configure Pages
         id: pages
         uses: actions/configure-pages@v6

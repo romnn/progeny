@@ -72,29 +72,6 @@ version = "0.13.2"
 backend = "cargo:cargo-fuzz"
 specifiers = ["latest"]
 
-[[tools."github:CloudCannon/pagefind"]]
-version = "1.6.0"
-backend = "github:CloudCannon/pagefind"
-specifiers = ["latest"]
-
-[tools."github:CloudCannon/pagefind"."platforms.linux-x64"]
-checksum = "sha256:004d40c9a644c995dadc42b8031196c6f17e7a6dacf9a6c15c63286dd6ead5f2"
-checksum_source = "mise-versions"
-url = "https://github.com/CloudCannon/pagefind/releases/download/v1.6.0/pagefind-v1.6.0-x86_64-unknown-linux-musl.tar.gz"
-url_api = "https://api.github.com/repos/CloudCannon/pagefind/releases/assets/698133503"
-
-[tools."github:CloudCannon/pagefind"."platforms.macos-arm64"]
-checksum = "sha256:43f17bec7ad55947f06c8f9689a1ac2c5d1ea7c96294bceaa3cc4e7152c1cf55"
-checksum_source = "mise-versions"
-url = "https://github.com/CloudCannon/pagefind/releases/download/v1.6.0/pagefind-v1.6.0-aarch64-apple-darwin.tar.gz"
-url_api = "https://api.github.com/repos/CloudCannon/pagefind/releases/assets/698133508"
-
-[tools."github:CloudCannon/pagefind"."platforms.windows-x64"]
-checksum = "sha256:11fc76e8efec23bae11b7100fbf596438b59cc6da2097cf63f3a8ced3802f270"
-checksum_source = "mise-versions"
-url = "https://github.com/CloudCannon/pagefind/releases/download/v1.6.0/pagefind-v1.6.0-x86_64-pc-windows-msvc.tar.gz"
-url_api = "https://api.github.com/repos/CloudCannon/pagefind/releases/assets/698133507"
-
 [[tools."github:est31/cargo-udeps"]]
 version = "0.1.61"
 backend = "github:est31/cargo-udeps"
