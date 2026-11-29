@@ -1,5 +1,6 @@
 ---
 title: Conformance corpus
+description: The published API descriptions every change is measured against.
 weight: 5
 ---
 
@@ -26,7 +27,7 @@ Beside the corpus, `corpus/convergence/` describes one API by hand in both the 3
 
 ### Diagnostics snapshots
 
-`corpus/snapshots/<document>.jsonl` holds one JSON line per [diagnostic]({{< relref "diagnostics.md" >}}), with its keys in a fixed order, so a snapshot diff reads as a behaviour change rather than as churn. `task corpus:snapshots` re-records them after a deliberate change.
+`corpus/snapshots/<document>.jsonl` holds one JSON line per [diagnostic]({{< ref "diagnostics.md" >}}), with its keys in a fixed order, so a snapshot diff reads as a behaviour change rather than as churn. `task corpus:snapshots` re-records them after a deliberate change.
 
 ## The quick tier
 
@@ -59,7 +60,7 @@ Nightly, the full corpus is compiled and linted (`task corpus:compile:all`) and 
 
 ## Benchmarks
 
-The compile cost of a generated crate is a measured property. On every commit to `main`, the bench workflow generates three documents from the quick tier — `petstore-31`, `oxide` and `okta`, the vendor ones pinned to fixed upstream commits — and measures compiling each at one compiler job. The [benchmark dashboard]({{< relref "/_index.md" >}}bench/) charts that history.
+The compile cost of a generated crate is a measured property. On every commit to `main`, the bench workflow generates three documents from the quick tier — `petstore-31`, `oxide` and `okta`, the vendor ones pinned to fixed upstream commits — and measures compiling each at one compiler job. The [benchmark dashboard]({{< ref "/_index.md" >}}bench/) charts that history.
 
 The hosted runners are a pool of different processors, whose times differ by up to a factor of two on one commit, so the headline figures come from valgrind, which runs the compiler on a synthetic processor of its own and gives the same figures on every runner:
 

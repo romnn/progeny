@@ -1,5 +1,6 @@
 ---
 title: Quick start
+description: Install the CLI, generate a crate, or call the library from a build script.
 weight: 2
 ---
 
@@ -11,12 +12,19 @@ There are two ways to run progeny: the CLI, which writes generated source you ch
 
 Install `progeny-cli` with Cargo, or as a precompiled binary from [GitHub Releases](https://github.com/romnn/progeny/releases) for Linux, macOS, and Windows. Homebrew installs either command independently:
 
+{{< tabs group="install" >}}
+{{< tab name="cargo" label="Cargo" >}}
 ```sh
 cargo install progeny-cli
-
+```
+{{< /tab >}}
+{{< tab name="homebrew" label="Homebrew" >}}
+```sh
 brew install --cask romnn/tap/progeny
 brew install --cask romnn/tap/cargo-progeny
 ```
+{{< /tab >}}
+{{< /tabs >}}
 
 The package ships the same shell under two names, `progeny` and `cargo progeny`. Point it at a description and a directory to write to:
 
@@ -39,7 +47,7 @@ generated/
     └── support.rs
 ```
 
-Every diagnostic is printed, followed by a summary line counting what was repaired, what was degraded, and what is worth a look. A [`progeny.toml`]({{< relref "reference/configuration.md" >}}) changes what is generated and which diagnostics fail the run; the [CLI reference]({{< relref "reference/cli.md" >}}) lists every argument.
+Every diagnostic is printed, followed by a summary line counting what was repaired, what was degraded, and what is worth a look. A [`progeny.toml`]({{< ref "reference/configuration.md" >}}) changes what is generated and which diagnostics fail the run; the [CLI reference]({{< ref "reference/cli.md" >}}) lists every argument.
 
 `progeny --version` reports the version of the *library* that would generate the output, not of the front end, because that is the number a reviewer of a generated diff needs.
 
@@ -47,15 +55,14 @@ Every diagnostic is printed, followed by a summary line counting what was repair
 
 `progeny` takes bytes and a `Config` and returns rendered source as a map of path to string. It performs no I/O, so a build script decides where the files go.
 
-```toml
+```toml {title="Cargo.toml"}
 [build-dependencies]
 progeny = "0.2.0"
 ```
 
 `packaging = "module"` renders the whole interface as one file, `progeny.rs`, to `include!`:
 
-```rust
-// build.rs
+```rust {title="build.rs"}
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -80,8 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-```rust
-// src/lib.rs
+```rust {title="src/lib.rs"}
 include!(concat!(env!("OUT_DIR"), "/progeny.rs"));
 ```
 

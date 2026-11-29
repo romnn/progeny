@@ -30,23 +30,25 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      # The site as main holds it now, whichever run asked for the deploy.
+      # The site as main holds it now, whichever run asked for the deploy, with the full history
+      # that gives each page its "Last updated" date.
       - uses: actions/checkout@v7
         with:
           ref: main
-      # Go and the extended Hugo build come from mise.
+          fetch-depth: 0
+      # Go, Hugo and illumine come from mise.
       - uses: jdx/mise-action@v5
         with:
           install: false
           cache: true
           env: false
-      - run: mise install task go "asdf:NeoHsu/asdf-hugo"
+      - run: mise install task go hugo "github:romnn/illumine"
       - name: Configure Pages
         id: pages
         uses: actions/configure-pages@v6
       # The same `task docs:build` used locally.
       - name: Build docs
-        run: task docs:build -- --baseURL "${{ steps.pages.outputs.base_url }}/"
+        run: task docs:build BASE_URL="${{ steps.pages.outputs.base_url }}/"
       # The benchmark dashboard beside the documentation, at /bench/, with the history the bench
       # workflow records on `gh-pages` (read through the API, no checkout).
       # Installed after the Hugo build, which may clean docs/public.
