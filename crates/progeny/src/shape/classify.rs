@@ -251,6 +251,7 @@ fn inheritance_union(
     // A union flattened beside its schema's members is that schema's union again, and the schema
     // has reported what its mapping says already.
     let report = !key.is_branches();
+    let unmapped_count = unmapped.len();
     for target in unmapped.into_iter().filter(|_| report) {
         degrade(
             reports,
@@ -262,9 +263,10 @@ fn inheritance_union(
             ),
         );
     }
-    // Fewer than two variants is not a union, and the literal reading — the base as it is written —
-    // loses nothing that a one-armed enum would keep.
     if branches.len() < 2 {
+        if report {
+            report_declined(resolved, view, key, branches.len(), unmapped_count, reports);
+        }
         return;
     }
     if !report {
@@ -1210,6 +1212,63 @@ fn subtypes<'a>(resolved: &ResolvedDocument, view: &'a View, key: &ShapeKey) -> 
         }
     }
     Subtypes { branches, unmapped }
+}
+
+/// A discriminator mapping its declaring schema does not read as a union, reported at that
+/// schema, since a variant's payload read there has no typed field for what the variant adds.
+///
+/// Silent where this key does not own the mapping: a subtype merges its base into its own key, so
+/// its view carries the base's discriminator, which dispatches at the base and not here. The owner
+/// is the part read in full that declares a mapping and whose own closure is this key, which a
+/// subtype adding constraints of its own never is. A mapping whose every target names no schema
+/// has been reported target by target already.
+fn report_declined(
+    resolved: &ResolvedDocument,
+    view: &View,
+    key: &ShapeKey,
+    branches: usize,
+    unmapped: usize,
+    reports: &mut Vec<Diagnostic>,
+) {
+    if view.union.is_some() {
+        return;
+    }
+    let mut owners = key.parts().iter().filter(|part| {
+        part.dispatches()
+            && matches!(
+                resolved.schema(part.id()),
+                Schema::Object(object) if object
+                    .discriminator
+                    .as_ref()
+                    .and_then(|declared| declared.mapping.as_ref())
+                    .is_some_and(|mapping| !mapping.is_empty())
+            )
+            && merge::key_of(resolved, part.id()) == *key
+    });
+    let (Some(owner), None) = (owners.next(), owners.next()) else {
+        return;
+    };
+    let why = if key.parts().len() != 1 {
+        "this schema also composes others through `allOf`, and only a schema that composes none \
+         is read as the union its mapping names"
+    } else if branches == 1 {
+        "the mapping names one schema other than this one, and one variant makes no union"
+    } else if unmapped == 0 {
+        "the mapping names no schema that reads differently from this one, so it has no \
+         variant to dispatch to"
+    } else {
+        return;
+    };
+    degrade(
+        reports,
+        resolved.schemas().address(owner.id()),
+        BreakageClass::DiscriminatorEdgeCase,
+        &format!(
+            "this schema's `discriminator` has a `mapping`, but {why}; a payload here is read as \
+             this schema whatever its tag names, and the members a variant adds have no typed \
+             fields"
+        ),
+    );
 }
 
 /// What [`subtypes`] reads from a discriminator mapping.

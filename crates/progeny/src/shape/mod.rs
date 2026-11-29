@@ -3040,6 +3040,74 @@ mod tests {
         );
     }
 
+    /// A mapping its declaring schema does not read as a union is reported once, at that schema:
+    /// a base that also composes others through `allOf`, a mapping naming one variant, and one
+    /// naming only the schema itself. The variants, which carry their base's discriminator in their
+    /// own keys, say nothing.
+    #[test_util::test]
+    fn a_mapping_not_read_as_a_union_is_reported_at_its_schema() {
+        let variant = |base: &str, member: &str| {
+            json!({"allOf": [
+                {"$ref": format!("#/components/schemas/{base}")},
+                {"type": "object", "properties": {member: {"type": "string"}}},
+            ]})
+        };
+        let mapping = |entries: &[(&str, &str)]| {
+            entries
+                .iter()
+                .map(|(tag, target)| {
+                    (
+                        (*tag).to_owned(),
+                        json!(format!("#/components/schemas/{target}")),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>()
+        };
+        let (_, diagnostics) = shapes_of(with_schemas(json!({
+            "Common": {"type": "object", "properties": {"id": {"type": "string"}}},
+            "Pet": {
+                "allOf": [
+                    {"$ref": "#/components/schemas/Common"},
+                    {"type": "object", "required": ["kind"], "properties": {"kind": {"type": "string"}}},
+                ],
+                "discriminator": {"propertyName": "kind", "mapping": mapping(&[("cat", "Cat"), ("dog", "Dog")])},
+            },
+            "Cat": variant("Pet", "lives"),
+            "Dog": variant("Pet", "barks"),
+            "Shape": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": {"kind": {"type": "string"}},
+                "discriminator": {"propertyName": "kind", "mapping": mapping(&[("circle", "Circle")])},
+            },
+            "Circle": variant("Shape", "radius"),
+            "Alone": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": {"kind": {"type": "string"}},
+                "discriminator": {"propertyName": "kind", "mapping": mapping(&[("alone", "Alone")])},
+            },
+        })))?;
+        let mut declined: Vec<String> = diagnostics
+            .iter()
+            .filter(|d| {
+                d.class() == BreakageClass::DiscriminatorEdgeCase
+                    && d.detail().contains("have no typed fields")
+            })
+            .map(|d| d.location().to_string())
+            .collect();
+        declined.sort();
+        assert_eq!(
+            declined,
+            [
+                "/components/schemas/Alone",
+                "/components/schemas/Pet",
+                "/components/schemas/Shape",
+            ],
+            "{diagnostics:?}"
+        );
+    }
+
     /// A mapping that names one branch under two values reads both as that branch, writes back
     /// the one it read, and so leaves the tag on the variant.
     #[test_util::test]

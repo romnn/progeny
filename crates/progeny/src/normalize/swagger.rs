@@ -2272,18 +2272,33 @@ mod tests {
             "{pet}"
         );
 
-        // Each base says that much, with one descendant as with two.
-        let edges: Vec<&str> = output
+        // Each base says that much, with one descendant as with two; that one descendant makes
+        // no union is the classifier's finding, made where it decides.
+        let edges: Vec<String> = output
             .diagnostics
             .iter()
             .filter(|found| found.class() == BreakageClass::DiscriminatorEdgeCase)
-            .map(Diagnostic::detail)
+            .map(|found| found.location().to_string())
             .collect();
-        assert_eq!(edges.len(), 2, "{edges:?}");
-        assert!(
-            edges
+        let named = |claim: &str| {
+            output
+                .diagnostics
                 .iter()
-                .all(|detail| detail.contains("not one of the mapping's variants")),
+                .filter(|found| found.detail().contains(claim))
+                .map(|found| found.location().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            named("not one of the mapping's variants"),
+            [
+                "/components/schemas/Pet/discriminator",
+                "/components/schemas/Shape/discriminator"
+            ],
+            "{edges:?}"
+        );
+        assert_eq!(
+            named("one variant makes no union"),
+            ["/components/schemas/Shape"],
             "{edges:?}"
         );
     }
