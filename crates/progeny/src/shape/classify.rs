@@ -1245,10 +1245,11 @@ fn report_declined(
             .filter(|mapping| !mapping.is_empty()),
         Schema::Bool(_) => None,
     };
+    // The closure is built last, for the few parts that declare a mapping at all.
     let mut owners = key.parts().iter().filter_map(|part| {
+        let targets = mapping(part)?.len();
         (part.dispatches() && merge::key_of(resolved, part.id()) == *key)
-            .then(|| mapping(part).map(|mapping| (*part, mapping.len())))
-            .flatten()
+            .then_some((*part, targets))
     });
     let (Some((owner, targets)), None) = (owners.next(), owners.next()) else {
         return;
