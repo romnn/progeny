@@ -14,8 +14,8 @@
   last declaration is still the one read, and each earlier one is now a `repeated-parameter`
   finding at its own position, once per list. `BreakageClass` gains `RepeatedParameter`.
 - **A discriminator mapping that is not read as a union is reported.** A `discriminator-edge-case`
-  finding at the declaring schema names why: the schema also composes others through `allOf`, its
-  mapping names one variant, or none that reads differently from it.
+  finding at the declaring schema names why: the schema merges constraints from other schemas,
+  or its mapping resolves to one distinct variant or to none that reads differently from it.
 
 ## v0.1.0
 

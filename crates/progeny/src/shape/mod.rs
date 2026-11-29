@@ -932,7 +932,7 @@ mod tests {
         Union, classify,
     };
     use crate::config::IntegerWidth;
-    use crate::diag::{BreakageClass, Ctx, Diagnostic};
+    use crate::diag::{Action, BreakageClass, Ctx, Diagnostic};
     use crate::doc::parse as doc_parse;
     use crate::resolve::ResolvedDocument;
     use crate::{normalize, resolve};
@@ -3088,24 +3088,40 @@ mod tests {
                 "discriminator": {"propertyName": "kind", "mapping": mapping(&[("alone", "Alone")])},
             },
         })))?;
-        let mut declined: Vec<String> = diagnostics
+        let declined: Vec<(String, Action, &str)> = diagnostics
             .iter()
-            .filter(|d| {
-                d.class() == BreakageClass::DiscriminatorEdgeCase
-                    && d.detail().contains("have no typed fields")
+            .filter(|d| d.class() == BreakageClass::DiscriminatorEdgeCase)
+            .map(|d| {
+                let reason = [
+                    "merges constraints",
+                    "one distinct schema",
+                    "no target it resolves",
+                ]
+                .into_iter()
+                .find(|reason| d.detail().contains(reason))
+                .unwrap_or(d.detail());
+                (d.location().to_string(), d.action(), reason)
             })
-            .map(|d| d.location().to_string())
             .collect();
-        declined.sort();
-        assert_eq!(
-            declined,
-            [
-                "/components/schemas/Alone",
-                "/components/schemas/Pet",
-                "/components/schemas/Shape",
-            ],
-            "{diagnostics:?}"
-        );
+        let expected: Vec<(String, Action, &str)> = [
+            ("Shape", "one distinct schema"),
+            ("Pet", "merges constraints"),
+            ("Alone", "no target it resolves"),
+        ]
+        .into_iter()
+        .map(|(name, reason)| {
+            (
+                format!("/components/schemas/{name}"),
+                Action::Degrade,
+                reason,
+            )
+        })
+        .collect();
+        let mut sorted = declined.clone();
+        sorted.sort();
+        let mut wanted = expected;
+        wanted.sort();
+        assert_eq!(sorted, wanted, "{diagnostics:?}");
     }
 
     /// A mapping that names one branch under two values reads both as that branch, writes back

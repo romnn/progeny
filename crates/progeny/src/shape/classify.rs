@@ -1215,13 +1215,14 @@ fn subtypes<'a>(resolved: &ResolvedDocument, view: &'a View, key: &ShapeKey) -> 
 }
 
 /// A discriminator mapping its declaring schema does not read as a union, reported at that
-/// schema, since a variant's payload read there has no typed field for what the variant adds.
+/// schema, since a payload read there is read as the schema whatever its tag names.
 ///
 /// Silent where this key does not own the mapping: a subtype merges its base into its own key, so
-/// its view carries the base's discriminator, which dispatches at the base and not here. The owner
-/// is the part read in full that declares a mapping and whose own closure is this key, which a
-/// subtype adding constraints of its own never is. A mapping whose every target names no schema
-/// has been reported target by target already.
+/// its view carries the base's discriminator, which dispatches at the base and not here.
+/// The owner is the part read in full that declares a mapping and a property to read the tag
+/// from, and whose own closure is this key, which a subtype adding constraints of its own never
+/// is.
+/// A mapping whose every target names no schema has been reported target by target already.
 fn report_declined(
     resolved: &ResolvedDocument,
     view: &View,
@@ -1233,30 +1234,36 @@ fn report_declined(
     if view.union.is_some() {
         return;
     }
-    let mut owners = key.parts().iter().filter(|part| {
-        part.dispatches()
-            && matches!(
-                resolved.schema(part.id()),
-                Schema::Object(object) if object
-                    .discriminator
-                    .as_ref()
-                    .and_then(|declared| declared.mapping.as_ref())
-                    .is_some_and(|mapping| !mapping.is_empty())
-            )
-            && merge::key_of(resolved, part.id()) == *key
+    // The mapping each part declares, where the part could dispatch by it: read in full, with a
+    // property to read the tag from, and not empty.
+    let mapping = |part: &super::Part| match resolved.schema(part.id()) {
+        Schema::Object(object) => object
+            .discriminator
+            .as_ref()
+            .filter(|declared| declared.property_name.is_some())
+            .and_then(|declared| declared.mapping.as_ref())
+            .filter(|mapping| !mapping.is_empty()),
+        Schema::Bool(_) => None,
+    };
+    let mut owners = key.parts().iter().filter_map(|part| {
+        (part.dispatches() && merge::key_of(resolved, part.id()) == *key)
+            .then(|| mapping(part).map(|mapping| (*part, mapping.len())))
+            .flatten()
     });
-    let (Some(owner), None) = (owners.next(), owners.next()) else {
+    let (Some((owner, targets)), None) = (owners.next(), owners.next()) else {
         return;
     };
     let why = if key.parts().len() != 1 {
-        "this schema also composes others through `allOf`, and only a schema that composes none \
-         is read as the union its mapping names"
+        "this schema merges constraints from other schemas, and only a schema that merges none is \
+         read as the union its mapping names"
     } else if branches == 1 {
-        "the mapping names one schema other than this one, and one variant makes no union"
-    } else if unmapped == 0 {
-        "the mapping names no schema that reads differently from this one, so it has no \
-         variant to dispatch to"
+        "its targets read as one distinct schema other than this one, and one variant makes no \
+         union"
+    } else if unmapped < targets {
+        "no target it resolves reads differently from this schema, so it has no variant to \
+         dispatch to"
     } else {
+        // Every target names no schema, which is reported target by target already.
         return;
     };
     degrade(
@@ -1265,8 +1272,8 @@ fn report_declined(
         BreakageClass::DiscriminatorEdgeCase,
         &format!(
             "this schema's `discriminator` has a `mapping`, but {why}; a payload here is read as \
-             this schema whatever its tag names, and the members a variant adds have no typed \
-             fields"
+             this schema whatever its tag names, and whatever members a variant adds beyond this \
+             schema's have no typed fields"
         ),
     );
 }
