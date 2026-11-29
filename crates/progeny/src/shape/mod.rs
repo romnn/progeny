@@ -932,7 +932,7 @@ mod tests {
         Union, classify,
     };
     use crate::config::IntegerWidth;
-    use crate::diag::{BreakageClass, Ctx, Diagnostic};
+    use crate::diag::{Action, BreakageClass, Ctx, Diagnostic};
     use crate::doc::parse as doc_parse;
     use crate::resolve::ResolvedDocument;
     use crate::{normalize, resolve};
@@ -3038,6 +3038,90 @@ mod tests {
             "{:?}",
             shape_of(&shapes, "Base")?
         );
+    }
+
+    /// A mapping its declaring schema does not read as a union is reported once, at that schema:
+    /// a base that also composes others through `allOf`, a mapping naming one variant, and one
+    /// naming only the schema itself. The variants, which carry their base's discriminator in their
+    /// own keys, say nothing.
+    #[test_util::test]
+    fn a_mapping_not_read_as_a_union_is_reported_at_its_schema() {
+        let variant = |base: &str, member: &str| {
+            json!({"allOf": [
+                {"$ref": format!("#/components/schemas/{base}")},
+                {"type": "object", "properties": {member: {"type": "string"}}},
+            ]})
+        };
+        let mapping = |entries: &[(&str, &str)]| {
+            entries
+                .iter()
+                .map(|(tag, target)| {
+                    (
+                        (*tag).to_owned(),
+                        json!(format!("#/components/schemas/{target}")),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>()
+        };
+        let (_, diagnostics) = shapes_of(with_schemas(json!({
+            "Common": {"type": "object", "properties": {"id": {"type": "string"}}},
+            "Pet": {
+                "allOf": [
+                    {"$ref": "#/components/schemas/Common"},
+                    {"type": "object", "required": ["kind"], "properties": {"kind": {"type": "string"}}},
+                ],
+                "discriminator": {"propertyName": "kind", "mapping": mapping(&[("cat", "Cat"), ("dog", "Dog")])},
+            },
+            "Cat": variant("Pet", "lives"),
+            "Dog": variant("Pet", "barks"),
+            "Shape": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": {"kind": {"type": "string"}},
+                "discriminator": {"propertyName": "kind", "mapping": mapping(&[("circle", "Circle")])},
+            },
+            "Circle": variant("Shape", "radius"),
+            "Alone": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": {"kind": {"type": "string"}},
+                "discriminator": {"propertyName": "kind", "mapping": mapping(&[("alone", "Alone")])},
+            },
+        })))?;
+        let declined: Vec<(String, Action, &str)> = diagnostics
+            .iter()
+            .filter(|d| d.class() == BreakageClass::DiscriminatorEdgeCase)
+            .map(|d| {
+                let reason = [
+                    "merges constraints",
+                    "one distinct schema",
+                    "no target it resolves",
+                ]
+                .into_iter()
+                .find(|reason| d.detail().contains(reason))
+                .unwrap_or(d.detail());
+                (d.location().to_string(), d.action(), reason)
+            })
+            .collect();
+        let expected: Vec<(String, Action, &str)> = [
+            ("Shape", "one distinct schema"),
+            ("Pet", "merges constraints"),
+            ("Alone", "no target it resolves"),
+        ]
+        .into_iter()
+        .map(|(name, reason)| {
+            (
+                format!("/components/schemas/{name}"),
+                Action::Degrade,
+                reason,
+            )
+        })
+        .collect();
+        let mut sorted = declined.clone();
+        sorted.sort();
+        let mut wanted = expected;
+        wanted.sort();
+        assert_eq!(sorted, wanted, "{diagnostics:?}");
     }
 
     /// A mapping that names one branch under two values reads both as that branch, writes back

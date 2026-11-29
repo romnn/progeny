@@ -2272,19 +2272,29 @@ mod tests {
             "{pet}"
         );
 
-        // Each base says that much, with one descendant as with two.
-        let edges: Vec<&str> = output
+        // Each base says that much, with one descendant as with two; that one descendant makes
+        // no union is the classifier's finding, made at the schema where it decides.
+        let edges: Vec<(String, Action)> = output
             .diagnostics
             .iter()
             .filter(|found| found.class() == BreakageClass::DiscriminatorEdgeCase)
-            .map(Diagnostic::detail)
+            .map(|found| (found.location().to_string(), found.action()))
             .collect();
-        assert_eq!(edges.len(), 2, "{edges:?}");
-        assert!(
-            edges
-                .iter()
-                .all(|detail| detail.contains("not one of the mapping's variants")),
-            "{edges:?}"
+        assert_eq!(
+            edges,
+            [
+                (
+                    "/components/schemas/Pet/discriminator".to_owned(),
+                    Action::Degrade
+                ),
+                (
+                    "/components/schemas/Shape/discriminator".to_owned(),
+                    Action::Degrade
+                ),
+                ("/components/schemas/Shape".to_owned(), Action::Degrade),
+            ],
+            "{:?}",
+            output.diagnostics
         );
     }
 
