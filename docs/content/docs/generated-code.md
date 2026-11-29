@@ -1,5 +1,6 @@
 ---
 title: Generated code
+description: Packaging, the generated modules, reading responses, and the soundness rule.
 weight: 3
 ---
 
@@ -12,7 +13,7 @@ What progeny emits, how it is laid out, and the rule that decides what happens w
 Every construct real documents use is classified into one closed set of shapes. What is *not* in that set has no general fallback: it becomes `serde_json::Value` with a diagnostic, which is the designed behaviour rather than a gap. Two rules keep that honest:
 
 - **Degrade outward, never inward.** A keyword progeny does not turn into a type — `not`, `if`/`then`, `contains` — makes the generated type accept a *superset* of what the document allows. Accepting a payload the vendor would reject is a tolerance decision; rejecting one they would accept would be a bug in the generated client.
-- **Nothing degrades quietly.** Every place that gives up says so with a [diagnostic]({{< relref "diagnostics.md" >}}).
+- **Nothing degrades quietly.** Every place that gives up says so with a [diagnostic]({{< ref "diagnostics.md" >}}).
 
 The same rule runs through the rest of the generated surface. Every generated enum is open, so a value the description does not list lands in the type's `Unknown` arm with its bytes intact rather than failing the payload. An optional property that is also nullable collapses onto one `Option` by default, and the collapse is reported as `presence-collapse`; `preserve-optional-nullable` keeps all three states instead.
 
@@ -57,7 +58,10 @@ A vendor's description is a promise the vendor does not always keep, so the gene
 ```rust
 let page = client.list_users().send().await?;
 if page.is_degraded() {
-    tracing::warn!(drift = %page.degradations(), "the vendor's response drifted from its description");
+    tracing::warn!(
+        drift = %page.degradations(),
+        "the vendor's response drifted from its description"
+    );
 }
 for user in page.into_value() {
     let Some(id) = user.id else { continue };
@@ -71,7 +75,7 @@ A type only a response yields is written in its read form. One a request sends a
 
 ### Integers
 
-A schema whose values are whole numbers becomes a Rust integer, sized as `integers` in the [configuration]({{< relref "reference/configuration.md" >}}) says: `type: integer`, an `enum` of whole numbers, or the same constants split across a union's branches. JSON Schema compares numbers by value, so `1.0` and `1e0` are integers too, but a Rust integer reads only `1`. Send whole numbers to a generated server, and expect them from a vendor, as `1`, without a fraction or an exponent. A response member written `1.0` reads as `None` and is reported among the response's degradations; strict decoding fails the response, and a generated server rejects such a request.
+A schema whose values are whole numbers becomes a Rust integer, sized as `integers` in the [configuration]({{< ref "reference/configuration.md" >}}) says: `type: integer`, an `enum` of whole numbers, or the same constants split across a union's branches. JSON Schema compares numbers by value, so `1.0` and `1e0` are integers too, but a Rust integer reads only `1`. Send whole numbers to a generated server, and expect them from a vendor, as `1`, without a fraction or an exponent. A response member written `1.0` reads as `None` and is reported among the response's degradations; strict decoding fails the response, and a generated server rejects such a request.
 
 ## The client
 
@@ -81,7 +85,7 @@ Each operation is a method taking a params struct, returning a request whose `se
 - **Body limits.** `response_body_limit` bounds the body a client reads, on the client or on one request. A body past the limit is `Error::BodyTooLarge`.
 - **Raw bodies.** `keep_raw_body()` keeps the bytes the server sent beside the decoded value.
 - **Observers.** `observe` hands every degraded response, with its operation, status and report, to one place in the application. progeny itself logs nothing.
-- **Pagination.** An operation declared under [`pagination`]({{< relref "reference/configuration.md#pagination" >}}) gains a `stream()` beside its `send()`.
+- **Pagination.** An operation declared under [`pagination`]({{< ref "reference/configuration.md#pagination" >}}) gains a `stream()` beside its `send()`.
 - **Response headers.** An arm that declares a header with a typed field decodes to a payload of its own, `{Operation}{Arm} { body, headers }` (`{ headers }` without content), whose `{Operation}{Arm}Headers` holds the typed fields only; both are numbered, as `FooBadRequest2` and `FooBadRequest2Headers`, where the name is another generated type's, such as `fooBad`'s `FooBadRequest`. Several such arms ride the success or error enum's variants, and every header stays raw on `ResponseValue::headers()`. A header is read from every field of its name in its declared `simple` style or JSON `content`, a scalar is never split on its commas, and a single value that arrives in more than one field is malformed. Leniently, every field is an `Option`, and a malformed header or a missing required one is `None` and reported with the body's drift; strictly, a required header is a plain field and either fails the call with `Error::HeaderDecode`.
 
 The client has no callback or hook system: supply a preconfigured `reqwest::Client` for transport-wide authentication, retry, and tracing. A service on a Unix socket takes a client built with `no_proxy()` and `unix_socket(path)`, on a Unix target, and an `http` base URL with a host the service accepts and, as its path, whatever prefix comes before the description's operation paths, such as `http://localhost/api`.

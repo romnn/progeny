@@ -1,10 +1,11 @@
 ---
 title: Reference
+description: The CLI and every progeny.toml key.
 weight: 6
-bookCollapseSection: true
+collapsed: true
 ---
 
 # Reference
 
-- **[CLI]({{< relref "cli.md" >}})** — the arguments of `progeny` and `cargo progeny`, and their exit status.
-- **[Configuration]({{< relref "configuration.md" >}})** — every `progeny.toml` key, its values, and its default.
+- **[CLI]({{< ref "cli.md" >}})** — the arguments of `progeny` and `cargo progeny`, and their exit status.
+- **[Configuration]({{< ref "configuration.md" >}})** — every `progeny.toml` key, its values, and its default.

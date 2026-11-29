@@ -1,5 +1,6 @@
 ---
 title: Configuration
+description: Every progeny.toml key, its values, and its default.
 weight: 2
 ---
 
@@ -11,13 +12,13 @@ The CLI reads it with `--config`. A library caller deserializes the same TOML in
 
 ## Addressing the document
 
-Every key that names something in the document uses one grammar. A key starting with `/` is a JSON Pointer to where the thing is written, such as `/components/schemas/Pet` or `/paths/~1pets/get`. Anything else is a name in the thing's own namespace: the `components.schemas` name for a type, the generated method name for an operation. A key that names nothing is an error. In a Swagger 2.0 document, a pointer names a position of the [OpenAPI 3 document it is read as]({{< relref "../introduction.md#swagger-20" >}}).
+Every key that names something in the document uses one grammar. A key starting with `/` is a JSON Pointer to where the thing is written, such as `/components/schemas/Pet` or `/paths/~1pets/get`. Anything else is a name in the thing's own namespace: the `components.schemas` name for a type, the generated method name for an operation. A key that names nothing is an error. In a Swagger 2.0 document, a pointer names a position of the [OpenAPI 3 document it is read as]({{< ref "../introduction.md#swagger-20" >}}).
 
 ## Output
 
 ### `packaging`
 
-Whether to emit a crate, a workspace, or a module. See [packaging]({{< relref "../generated-code.md#packaging" >}}).
+Whether to emit a crate, a workspace, or a module. See [packaging]({{< ref "../generated-code.md#packaging" >}}).
 
 | Value | Output |
 | --- | --- |
@@ -61,7 +62,7 @@ Which `Serialize`/`Deserialize` implementation strategy to use.
 
 ### `decoding`
 
-How a generated client reads responses. `"lenient"`, the default, decodes as far as the payload allows into read forms and reports what did not match. `"strict"` decodes into the strict types and fails the response on a deviation such as a missing required member or a value of the wrong type; it leaves out `types::read`, so the response types change with it. String enums and unions stay open under either setting, keeping a value the description does not list in their fallback variant, and undeclared members follow [`unknown-fields`](#unknown-fields-and-type-unknown-fields). The CLI's `--decoding` overrides this key. See [reading responses]({{< relref "../generated-code.md#reading-responses" >}}).
+How a generated client reads responses. `"lenient"`, the default, decodes as far as the payload allows into read forms and reports what did not match. `"strict"` decodes into the strict types and fails the response on a deviation such as a missing required member or a value of the wrong type; it leaves out `types::read`, so the response types change with it. String enums and unions stay open under either setting, keeping a value the description does not list in their fallback variant, and undeclared members follow [`unknown-fields`](#unknown-fields-and-type-unknown-fields). The CLI's `--decoding` overrides this key. See [reading responses]({{< ref "../generated-code.md#reading-responses" >}}).
 
 ### `unknown-fields` and `type-unknown-fields`
 
@@ -215,12 +216,12 @@ nested = true                  # the default; false derives on the selected type
 
 ### `deny`
 
-Which [diagnostics]({{< relref "../diagnostics.md" >}}) fail the build, by action, by breakage class, or both, with reviewed findings let through by `[[deny.accept]]`.
+Which [diagnostics]({{< ref "../diagnostics.md" >}}) fail the build, by action, by breakage class, or both, with reviewed findings let through by `[[deny.accept]]`.
 
 | Key | Meaning |
 | --- | --- |
 | `actions` | Refuse any diagnostic taking one of these actions: `"repair"`, `"degrade"`, `"warn"`. |
-| `classes` | Refuse any diagnostic of one of these [breakage classes]({{< relref "../diagnostics.md#breakage-classes" >}}). |
+| `classes` | Refuse any diagnostic of one of these [breakage classes]({{< ref "../diagnostics.md#breakage-classes" >}}). |
 | `accept` | Reviewed findings: each a `class`, an `action`, the exact pointer `at` (`""` is the document root), and an optional `reason`. |
 
 ```toml
