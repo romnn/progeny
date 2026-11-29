@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.2.0
+
 - **Breaking: Swagger 2.0 documents are read natively.** A `swagger: "2.0"` document is read as
   the OpenAPI 3.0 document it converts to, and diagnostics and configuration name that document's
   positions. `BreakageClass` gains `UndeclaredMediaType` and `ServerScheme`, which an exhaustive
