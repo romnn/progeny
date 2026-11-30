@@ -1,4 +1,12 @@
-# progeny
+<h1 align="center">progeny</h1>
+
+<p align="center">
+  <a href="https://github.com/romnn/progeny/actions/workflows/build.yaml"><img alt="build status" src="https://img.shields.io/github/actions/workflow/status/romnn/progeny/build.yaml?branch=main&label=build" /></a>
+  <a href="https://github.com/romnn/progeny/actions/workflows/test.yaml"><img alt="test status" src="https://img.shields.io/github/actions/workflow/status/romnn/progeny/test.yaml?branch=main&label=test" /></a>
+  <a href="https://deps.rs/repo/github/romnn/progeny"><img alt="dependency status" src="https://deps.rs/repo/github/romnn/progeny/status.svg" /></a>
+  <a href="https://docs.rs/progeny"><img alt="docs.rs" src="https://img.shields.io/docsrs/progeny/latest?label=docs.rs" /></a>
+  <a href="https://crates.io/crates/progeny"><img alt="crates.io" src="https://img.shields.io/crates/v/progeny" /></a>
+</p>
 
 Generate a Rust client and server from an OpenAPI description — faithfully, even when the
 description is imperfect, and saying out loud exactly what could not be represented.
@@ -82,19 +90,23 @@ The `exact-numbers` feature keeps every literal as the document wrote it; the CL
 `progeny-cli` is the front end for the checked-in-output workflow, and the only part that touches
 the filesystem. It ships the same shell under two names: `progeny`, and `cargo progeny` for the
 consumers who would rather not remember a second one.
-
-```sh
-cargo install progeny-cli
-progeny openapi.yaml --config progeny.toml --out-dir generated/
-cargo progeny openapi.yaml --out-dir generated/
-```
-
 Precompiled binaries are available from [GitHub Releases](https://github.com/romnn/progeny/releases)
-for Linux, macOS, and Windows. Homebrew installs either command independently:
+for Linux, macOS, and Windows. Pick one:
 
-```sh
+```bash
+# With Homebrew, which installs either command independently
 brew install --cask romnn/tap/progeny
 brew install --cask romnn/tap/cargo-progeny
+
+# From source, which compiles both commands and takes a few minutes
+cargo install --locked progeny-cli
+```
+
+Then point either command at a description:
+
+```sh
+progeny openapi.yaml --config progeny.toml --out-dir generated/
+cargo progeny openapi.yaml --out-dir generated/
 ```
 
 `progeny --version` reports the version of the *library* that would generate the output, not of the

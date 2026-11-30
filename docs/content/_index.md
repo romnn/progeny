@@ -43,7 +43,7 @@ Install the CLI:
 {{< tabs group="install" >}}
 {{< tab name="cargo" label="Cargo" >}}
 ```sh
-cargo install progeny-cli
+cargo install --locked progeny-cli
 ```
 {{< /tab >}}
 {{< tab name="homebrew" label="Homebrew" >}}
