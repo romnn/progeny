@@ -58,3 +58,13 @@ key, and for a change in behavior impactful enough that users have to adapt to
 it, such as a new default, a request the server now refuses, or a response the
 client now reads differently.
 Mark either kind's changelog entry **Breaking:**. Major versions are not used.
+
+## Design decisions
+
+`adr/` records progeny's lasting design decisions, one file each, with the
+reasons and the alternatives that lost. Read the ADRs that govern an area
+before changing it: the document model, the type and API models, rendering
+and the serde strategy, diagnostics, configuration, the corpus gates, CI and
+releases. A change that alters a recorded decision adds a new ADR that
+supersedes the old one, and marks the old one `superseded by`; an accepted
+ADR's decision is never edited in place.
