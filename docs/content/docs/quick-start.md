@@ -15,7 +15,7 @@ Install `progeny-cli` with Cargo, or as a precompiled binary from [GitHub Releas
 {{< tabs group="install" >}}
 {{< tab name="cargo" label="Cargo" >}}
 ```sh
-cargo install progeny-cli
+cargo install --locked progeny-cli
 ```
 {{< /tab >}}
 {{< tab name="homebrew" label="Homebrew" >}}

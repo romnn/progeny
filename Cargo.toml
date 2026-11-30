@@ -6,6 +6,7 @@ members = ["crates/*", "xtask"]
 version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+readme = "README.md"
 repository = "https://github.com/romnn/progeny"
 authors = ["romnn <contact@romnn.com>"]
 keywords = ["openapi", "codegen", "reqwest", "axum", "serde"]
@@ -125,3 +126,5 @@ sha2 = "0.11.0"
 nix = { version = "0.31", features = ["resource"] }
 # The corpus gates check documents on a pool of a few threads, and hand results back in order.
 rayon = "1"
+# The global allocator of the CLI's musl release binaries.
+mimalloc = "0"

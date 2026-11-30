@@ -1,11 +1,11 @@
 .DS_Store
-/target
+/target/
 **/*.rs.bk
 
 /plan
 
 # taskfile
-/.task
+/.task/
 
 # cooldown
 .cooldown.lock

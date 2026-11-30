@@ -1,10 +1,10 @@
 [package]
 name = "progeny"
 description = "Generate a Rust client and server from an OpenAPI description, faithfully and loudly"
-readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
