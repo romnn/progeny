@@ -2,4 +2,4 @@ module github.com/romnn/progeny/docs
 
 go 1.26.4
 
-require github.com/romnn/hugo-recto v0.0.0-20261129222651-0da35d84707b // indirect
+require github.com/romnn/hugo-recto v0.0.0-20261130040952-9f37b0e7488c // indirect
