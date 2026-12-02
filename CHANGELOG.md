@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Generated conversions for deprecated unions compile without deprecation warnings.**
+
 ## v0.2.0
 
 - **Breaking: Swagger 2.0 documents are read natively.** A `swagger: "2.0"` document is read as

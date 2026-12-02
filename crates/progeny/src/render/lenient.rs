@@ -639,6 +639,7 @@ fn from_strict(
     let Some(strict) = contracts.get(strict) else {
         return TokenStream::new();
     };
+    let deprecated = contract.docs().deprecated;
     let body = match (contract.kind(), strict.kind()) {
         (
             ContractKind::Struct { fields },
@@ -647,9 +648,7 @@ fn from_strict(
             },
         ) => struct_conversion(contract, fields, strict_fields, contracts),
         (
-            ContractKind::Enum {
-                variants, fallback, ..
-            },
+            ContractKind::Enum { variants, fallback },
             ContractKind::Enum {
                 variants: strict_variants,
                 ..
@@ -658,8 +657,8 @@ fn from_strict(
             let pairs = variants
                 .iter()
                 .zip(strict_variants)
-                .map(|(variant, source)| (&variant.rust_name, &source.ty));
-            variant_conversions(pairs, fallback, &strict_name, contracts)
+                .map(|(variant, source)| (&variant.rust_name, Some(&source.ty)));
+            variant_conversions(pairs, fallback, &strict_name, contracts, deprecated)
         }
         (
             ContractKind::TaggedEnum {
@@ -673,8 +672,8 @@ fn from_strict(
             let pairs = variants
                 .iter()
                 .zip(strict_variants)
-                .map(|(variant, source)| (&variant.rust_name, &source.ty));
-            variant_conversions(pairs, fallback, &strict_name, contracts)
+                .map(|(variant, source)| (&variant.rust_name, Some(&source.ty)));
+            variant_conversions(pairs, fallback, &strict_name, contracts, deprecated)
         }
         (
             ContractKind::CarriedTagEnum {
@@ -692,14 +691,14 @@ fn from_strict(
             let pairs = variants
                 .iter()
                 .zip(strict_variants)
-                .map(|(variant, source)| (&variant.rust_name, &source.ty))
+                .map(|(variant, source)| (&variant.rust_name, Some(&source.ty)))
                 .chain(
                     kinds
                         .iter()
                         .zip(strict_kinds)
-                        .map(|(kind, source)| (&kind.rust_name, &source.ty)),
+                        .map(|(kind, source)| (&kind.rust_name, Some(&source.ty))),
                 );
-            variant_conversions(pairs, fallback, &strict_name, contracts)
+            variant_conversions(pairs, fallback, &strict_name, contracts, deprecated)
         }
         (
             ContractKind::KeyedEnum { variants, fallback },
@@ -707,7 +706,13 @@ fn from_strict(
                 variants: strict_variants,
                 ..
             },
-        ) => keyed_conversion(variants, strict_variants, fallback, &strict_name, contracts),
+        ) => {
+            let pairs = variants
+                .iter()
+                .zip(strict_variants)
+                .map(|(variant, source)| (&variant.rust_name, source.payload.as_ref()));
+            variant_conversions(pairs, fallback, &strict_name, contracts, deprecated)
+        }
         (ContractKind::Newtype { .. }, ContractKind::Newtype { inner }) => {
             let converted = convert(quote! { value.0 }, inner, contracts);
             quote! { Self(#converted) }
@@ -790,56 +795,39 @@ fn struct_conversion(
     quote! { Self { #(#members)* } }
 }
 
-/// A union's conversion: each variant's payload converted where its type twins, and the open
-/// arm carried over as it is.
+/// Converts twinned payloads and carries unit variants and the open arm over unchanged.
 ///
-/// Every variant holds a payload: a tag-only branch any response reaches keeps its empty struct
-/// rather than becoming a unit variant, and a twinned union is one a response reaches.
+/// Only a keyed union can have unit variants here. A tag-only branch reached by a response
+/// keeps its empty struct as a payload.
 fn variant_conversions<'a>(
-    pairs: impl Iterator<Item = (&'a RustIdent, &'a TypeRef)>,
+    pairs: impl Iterator<Item = (&'a RustIdent, Option<&'a TypeRef>)>,
     fallback: &RustIdent,
     strict_name: &TokenStream,
     contracts: &Contracts,
+    deprecated: bool,
 ) -> TokenStream {
+    let deprecated = deprecated.then(|| {
+        quote! {
+            #[expect(
+                deprecated,
+                reason = "converting a deprecated union must match and rebuild its variants"
+            )]
+        }
+    });
     let arms = pairs.map(|(name, strict)| {
         let name = ident(name);
-        let converted = convert(quote! { value }, strict, contracts);
-        quote! { #strict_name::#name(value) => Self::#name(#converted), }
+        if let Some(strict) = strict {
+            let converted = convert(quote! { value }, strict, contracts);
+            quote! { #deprecated #strict_name::#name(value) => Self::#name(#converted), }
+        } else {
+            quote! { #deprecated #strict_name::#name => Self::#name, }
+        }
     });
     let fallback = ident(fallback);
     quote! {
         match value {
             #(#arms)*
-            #strict_name::#fallback(value) => Self::#fallback(value),
-        }
-    }
-}
-
-/// The strict keyed value as a read one: a unit variant as it is, a payload converted if its type
-/// twins, and the open arm unchanged.
-fn keyed_conversion(
-    variants: &[crate::contract::KeyedVariant],
-    strict_variants: &[crate::contract::KeyedVariant],
-    fallback: &RustIdent,
-    strict_name: &TokenStream,
-    contracts: &Contracts,
-) -> TokenStream {
-    let arms = variants
-        .iter()
-        .zip(strict_variants)
-        .map(|(variant, source)| {
-            let name = ident(&variant.rust_name);
-            if let Some(strict) = &source.payload {
-                let converted = convert(quote! { value }, strict, contracts);
-                quote! { #strict_name::#name(value) => Self::#name(#converted), }
-            } else {
-                quote! { #strict_name::#name => Self::#name, }
-            }
-        });
-    let fallback = ident(fallback);
-    quote! {
-        match value {
-            #(#arms)*
+            #deprecated
             #strict_name::#fallback(value) => Self::#fallback(value),
         }
     }

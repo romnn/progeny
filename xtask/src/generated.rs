@@ -406,6 +406,94 @@ pub fn require_cargo() -> eyre::Result<()> {
 }
 
 #[cfg(test)]
+mod integration_tests {
+    use color_eyre::eyre;
+
+    #[test_util::test]
+    fn deprecated_union_conversions_compile_and_public_uses_warn() {
+        let document = indoc::indoc! {r##"
+            openapi: "3.1.0"
+            info: {title: Deprecated union, version: "1.0"}
+            paths:
+              /events:
+                post:
+                  operationId: postEvent
+                  requestBody:
+                    content:
+                      application/json:
+                        schema: {$ref: "#/components/schemas/Event"}
+                  responses:
+                    "200":
+                      description: Accepted
+                      content:
+                        application/json:
+                          schema: {$ref: "#/components/schemas/Event"}
+            components:
+              schemas:
+                Event:
+                  deprecated: true
+                  discriminator: {propertyName: kind}
+                  oneOf:
+                    - $ref: "#/components/schemas/Started"
+                    - $ref: "#/components/schemas/Stopped"
+                Started:
+                  type: object
+                  required: [kind, id]
+                  properties:
+                    kind: {type: string, const: Started}
+                    id: {type: integer}
+                Stopped:
+                  type: object
+                  required: [kind]
+                  properties:
+                    kind: {type: string, const: Stopped}
+        "##};
+        let mut config = progeny::Config::default();
+        config.package.name = "deprecated-union".to_owned();
+        config.emit.client = false;
+        config.emit.server = false;
+        let output = progeny::generate(document.as_bytes(), &config)?;
+        let directory = super::write("deprecated-union", &output)?;
+        let check = |target: &[&str]| -> eyre::Result<()> {
+            let checked = super::cargo(&directory)
+                .args(["check", "--quiet"])
+                .args(target)
+                .env_remove("CARGO_ENCODED_RUSTFLAGS")
+                .env(
+                    "RUSTFLAGS",
+                    "-D deprecated -D unfulfilled_lint_expectations",
+                )
+                .output()?;
+            assert!(
+                checked.status.success(),
+                "cargo check {target:?}: {}",
+                String::from_utf8_lossy(&checked.stderr)
+            );
+            Ok(())
+        };
+        check(&["--lib"])?;
+
+        // Each expectation fails compilation if its public use stops triggering a warning.
+        let consumer = indoc::indoc! {r#"
+            fn main() {
+                #[expect(deprecated, reason = "check the public strict type")]
+                let _: Option<deprecated_union::types::Event> = None;
+                #[expect(deprecated, reason = "check the public strict variant")]
+                let _ = deprecated_union::types::Event::Unknown;
+                #[expect(deprecated, reason = "check the public read type")]
+                let _: Option<deprecated_union::types::read::Event> = None;
+                #[expect(deprecated, reason = "check the public read variant")]
+                let _ = deprecated_union::types::read::Event::Unknown;
+            }
+        "#};
+        let binaries = directory.join("src/bin");
+        std::fs::create_dir_all(&binaries)?;
+        std::fs::write(binaries.join("downstream.rs"), consumer)?;
+        check(&["--bin", "downstream"])?;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use camino::Utf8Path;
     use color_eyre::eyre;
