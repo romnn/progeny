@@ -629,7 +629,7 @@ fn carried_tag_enum(
         let ty = reference(&variant.ty, contracts, config, scope);
         quote! { #variant_ident(#ty), }
     });
-    // The variants holding a value of another kind than an object
+    // The variants no tag names
     let kinds = kinds.iter().map(|kind| {
         let variant_ident = ident(&kind.rust_name);
         let ty = reference(&kind.ty, contracts, config, scope);

@@ -413,8 +413,9 @@ pub(crate) enum ContractKind {
         /// The member of every payload that carries its variant's name.
         tag: String,
         variants: Vec<TaggedVariant>,
-        /// The variants holding a value that is not an object, each tried in order for such a
-        /// payload, before the tag of an object is read.
+        /// The variants no tag names: values that are not objects, and closed objects that never
+        /// carry the tag, each tried in order for a payload without the tag member, before the
+        /// tag is read.
         kinds: Vec<VariantContract>,
         /// The variants a payload is when its tag member is missing or `null`.
         routes: TagRoutes,

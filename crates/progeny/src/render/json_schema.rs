@@ -337,7 +337,7 @@ impl Writer<'_> {
     ///
     /// Beside the variant's schema rather than inside it, because the variant declares the tag
     /// member itself, so even one that forbids undeclared members accepts it.
-    /// A value of another kind than an object is one of `kinds`.
+    /// A value without the tag member is one of `kinds`, never one with it.
     fn carried(
         &self,
         tag: &str,
@@ -361,7 +361,14 @@ impl Writer<'_> {
                 )])
             })
             .collect();
-        arms.extend(kinds.iter().map(|kind| self.reference(&kind.ty)));
+        // `required` holds for any value that is not an object, so the negation names the object.
+        let untagged = serde_json::json!({"not": {"type": "object", "required": [tag]}});
+        arms.extend(kinds.iter().map(|kind| {
+            Node::object([(
+                "allOf",
+                Node::Array(vec![Node::json(untagged.clone()), self.reference(&kind.ty)]),
+            )])
+        }));
         arms.push(fallback("names no variant in its tag"));
         Node::object([("anyOf", Node::Array(arms))])
     }

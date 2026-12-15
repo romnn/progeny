@@ -3,6 +3,10 @@
 ## Unreleased
 
 - **Generated conversions for deprecated unions compile without deprecation warnings.**
+- **Breaking: a union of objects that name themselves beside closed objects without the tag is
+  typed.** A payload with the tag is the variant it names, and one without it is the closed object
+  whose required member it holds. The union's generated type is an enum where it was
+  `serde_json::Value`.
 
 ## v0.2.0
 

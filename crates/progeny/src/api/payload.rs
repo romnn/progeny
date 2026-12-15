@@ -516,16 +516,21 @@ impl Collect<'_> {
         trail: &mut Trail,
         leaves: &mut Leaves,
     ) -> Option<Value> {
-        // A payload of another kind is read by the branches of that kind in order, the first
-        // whose schema accepts it standing in for the first whose type reads it.
-        // One no branch accepts is kept whole in the open arm, so it comes back as it went in.
-        let Value::Object(members) = value else {
-            return match tag.kinds.iter().find(|kind| self.accepts(value, kind)) {
-                Some(kind) => self.follow(value, kind, None, lenient, trail, leaves),
-                None => Some(value.clone()),
-            };
-        };
-        let member = members.get(&tag.property);
+        // A payload without the tag member is read by the branches no tag names in order, the
+        // first whose schema accepts it standing in for the first whose type reads it.
+        let member = value
+            .as_object()
+            .and_then(|members| members.get(&tag.property));
+        if member.is_none()
+            && let Some(kind) = tag.kinds.iter().find(|kind| self.accepts(value, kind))
+        {
+            return self.follow(value, kind, None, lenient, trail, leaves);
+        }
+        // One of another kind no branch accepts is kept whole in the open arm, so it comes back as
+        // it went in.
+        if !value.is_object() {
+            return Some(value.clone());
+        }
         // Variants that list one spelling are tried in order, and the first whose schema accepts
         // the payload stands in for the first whose type reads it, as for an untagged union.
         let position = match union.tagged_positions(member).as_slice() {

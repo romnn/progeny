@@ -343,11 +343,22 @@ impl Plan<'_> {
             Some(ContractKind::Enum { variants, .. }) => {
                 (variants.iter().map(|variant| &variant.ty).collect(), None)
             }
-            Some(
-                ContractKind::TaggedEnum { tag, variants, .. }
-                | ContractKind::CarriedTagEnum { tag, variants, .. },
-            ) => (
+            Some(ContractKind::TaggedEnum { tag, variants, .. }) => (
                 variants.iter().map(|variant| &variant.ty).collect(),
+                Some(tag.as_str()),
+            ),
+            // A payload without the tag is one of the branches no tag names.
+            Some(ContractKind::CarriedTagEnum {
+                tag,
+                variants,
+                kinds,
+                ..
+            }) => (
+                variants
+                    .iter()
+                    .map(|variant| &variant.ty)
+                    .chain(kinds.iter().map(|kind| &kind.ty))
+                    .collect(),
                 Some(tag.as_str()),
             ),
             Some(ContractKind::Alias { target: inner } | ContractKind::Newtype { inner }) => {

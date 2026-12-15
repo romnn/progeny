@@ -315,9 +315,20 @@ impl<'a> Fit<'a> {
     /// needs every branch checked rather than any one of them.
     fn union(&self, value: &Value, union: &Union, trail: &mut Trail) -> Option<String> {
         match &union.tag {
-            // A value that is not an object is read by the branches of other kinds alone.
-            Some(tag) if !tag.kinds.is_empty() && !value.is_object() => {
-                self.any(value, &tag.kinds, trail)
+            // A value without the tag member is read by the branches no tag names, and an object
+            // none of them accepts by the branch a missing tag names.
+            Some(tag)
+                if !tag.kinds.is_empty()
+                    && !value
+                        .as_object()
+                        .is_some_and(|members| members.contains_key(&tag.property)) =>
+            {
+                let untagged = self.any(value, &tag.kinds, trail)?;
+                if !value.is_object() {
+                    return Some(untagged);
+                }
+                self.tagged(value, union, tag, trail)
+                    .map(|tagged| format!("{untagged}; {tagged}"))
             }
             Some(tag) => self.tagged(value, union, tag, trail),
             None => self.any(

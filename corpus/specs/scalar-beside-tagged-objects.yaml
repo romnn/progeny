@@ -35,6 +35,22 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Shape"
+  /requirements:
+    post:
+      operationId: require
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Requirement"
+      responses:
+        "200":
+          description: The requirement
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Requirement"
 components:
   schemas:
     # A string beside objects that each keep `provider`, which the union carries.
@@ -88,3 +104,65 @@ components:
           enum: [line]
         label:
           type: string
+    # Requirements that name themselves in `kind` beside two closed ones without it, each with a
+    # required member of its own: a payload without `kind` is the first closed branch that reads it.
+    # The two that hold nothing but `kind` read each other's payloads by shape, through the open
+    # enum generated for it.
+    Requirement:
+      oneOf:
+        - $ref: "#/components/schemas/BuiltinReference"
+        - $ref: "#/components/schemas/InstructionRequirement"
+        - $ref: "#/components/schemas/MaxAgeRequirement"
+        - $ref: "#/components/schemas/TextRequirement"
+        - $ref: "#/components/schemas/NotExpiredRequirement"
+        - $ref: "#/components/schemas/SignedRequirement"
+    BuiltinReference:
+      type: object
+      additionalProperties: false
+      required: [builtin]
+      properties:
+        builtin:
+          type: string
+    InstructionRequirement:
+      type: object
+      additionalProperties: false
+      required: [instruction]
+      properties:
+        instruction:
+          type: string
+    MaxAgeRequirement:
+      type: object
+      additionalProperties: false
+      required: [kind, months]
+      properties:
+        kind:
+          type: string
+          enum: [max_age]
+        months:
+          type: integer
+    TextRequirement:
+      type: object
+      additionalProperties: false
+      required: [kind, instruction]
+      properties:
+        kind:
+          type: string
+          enum: [text]
+        instruction:
+          type: string
+    NotExpiredRequirement:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [not_expired]
+    SignedRequirement:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [signed]
