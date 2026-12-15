@@ -7,6 +7,10 @@
   typed.** A payload with the tag is the variant it names, and one without it is the closed object
   whose required member it holds. The union's generated type is an enum where it was
   `serde_json::Value`.
+- **A required member that arrives `null` reads as strict decoding reads it.** A member of any
+  JSON value keeps the `null` instead of reporting drift and writing it back as absent, so a union
+  no longer reads the object holding it as `Unknown`; a required `type: null` member's absence is
+  drift that refuses the object, as it is under strict decoding.
 
 ## v0.2.0
 

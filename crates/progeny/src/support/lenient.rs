@@ -45,7 +45,7 @@ pub type Problem = de::value::Error;
 /// allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Declared {
-    /// Always there, never `null`.
+    /// Always there, and read by the member's type, which says whether a `null` is a value.
     Required,
     /// May be absent; `null` is not allowed.
     Optional,
@@ -234,15 +234,19 @@ impl<'de> Members<'de> {
     /// Read one declared member, or `None` with the reason recorded.
     ///
     /// The member's own site names it, and is what the report keys the drift at.
-    /// An absent member is `None`, reported when the description requires it; a `null` is
-    /// `None`, reported when the description does not allow it; a value that does not
-    /// read as `T` is `None`, reported with the reason.
+    /// An absent member is `None`, reported when the description requires it; a value that does
+    /// not read as `T` is `None`, reported with the reason.
     ///
-    /// Only a member declared always-there-and-never-`null` is a plain `T` in the strict form;
-    /// every other declaration is an `Option<T>` there, which reads both an absent member and a
-    /// `null` as `None`.
-    /// So absence and `null` are drift from the description either way, but they refuse a
-    /// strict decode — and disqualify an untagged variant — only for that one declaration.
+    /// Only a member declared required is a plain `T` in the strict form; every other declaration
+    /// is an `Option<T>` there, which reads both an absent member and a `null` as `None`.
+    /// So absence is drift from the description either way, but it refuses a strict decode — and
+    /// disqualifies an untagged variant — only for that one declaration.
+    /// A `null` follows the same split.
+    /// For a plain `T` it is `T`'s to read, value and report alike, as the strict form reads it:
+    /// arbitrary JSON keeps it as a value, an open union keeps it in its open arm and reports
+    /// that, and a type that refuses it is `None`, reported as a `null` the description does not
+    /// allow.
+    /// For any other declaration it is `None`, reported when the description does not allow it.
     pub(crate) fn take<T>(
         &mut self,
         member: MemberSite,
@@ -260,6 +264,14 @@ impl<'de> Members<'de> {
                     report.record(site, DegradationKind::RequiredAbsent, None, strict_refuses);
                 }
                 None
+            }
+            Ok(Slot::Null) if declared == Declared::Required => {
+                if let Ok(value) = T::lenient(Content::Unit, site, report) {
+                    Some(value)
+                } else {
+                    report.record(site, DegradationKind::NullNotAllowed, None, true);
+                    None
+                }
             }
             Ok(Slot::Null) => {
                 if !declared.allows_null() {
@@ -910,6 +922,32 @@ mod tests {
         let entry = only(&report, Employment::SITE_KIND)?;
         assert_eq!(entry.kind, DegradationKind::NullNotAllowed);
         assert_eq!(entry.count, 1);
+        assert!(report.strict_refuses());
+    }
+
+    /// A required member whose type holds `null`, such as arbitrary JSON, reads a `null` as its
+    /// value, as the strict form does, with nothing reported; leaving it out is still drift that
+    /// refuses a strict decode.
+    #[test_util::test]
+    fn a_required_null_is_the_value_of_a_type_that_holds_null() {
+        const VALUE: MemberSite =
+            MemberSite::new("Setting", "/components/schemas/Setting", "value");
+        let read = |json: &'static str| -> eyre::Result<(Option<serde_json::Value>, Degradations)> {
+            let content: Content<'_> =
+                serde::Deserialize::deserialize(&mut serde_json::Deserializer::from_str(json))?;
+            let mut report = Degradations::new();
+            let value =
+                Members::of(content, "Setting")?.take(VALUE, Declared::Required, &mut report);
+            Ok((value, report))
+        };
+
+        let (value, report) = read(r#"{"value":null}"#)?;
+        assert_eq!(value, Some(serde_json::Value::Null));
+        assert!(report.is_empty(), "{report}");
+
+        let (value, report) = read("{}")?;
+        assert_eq!(value, None);
+        assert_eq!(only(&report, VALUE)?.kind, DegradationKind::RequiredAbsent);
         assert!(report.strict_refuses());
     }
 

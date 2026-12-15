@@ -1161,3 +1161,67 @@ fn closed_branches_without_the_tag_read_the_payloads_that_leave_it_out() {
         assert_eq!(clean, listed, "{payload}");
     }
 }
+
+/// A required member of any JSON value reads `null` as its value, so the union reads a closed
+/// branch holding it as that branch under strict and lenient decoding alike, and writes it back as
+/// it came; leaving the member out is still drift the read form reports.
+#[test_util::test]
+fn a_required_member_of_any_value_reads_null_as_its_value() {
+    let payload = r#"{"builtin":null}"#;
+    // The branch it is, under both strategies, strictly and in the read form.
+    assert!(matches!(
+        serde_json::from_str::<derived::types::Requirement>(payload)?,
+        derived::types::Requirement::BuiltinReference(_)
+    ));
+    assert!(matches!(
+        serde_json::from_str::<hand::types::Requirement>(payload)?,
+        hand::types::Requirement::BuiltinReference(_)
+    ));
+    let read = derived::types::Decoded::<derived::types::read::Requirement>::from_json(payload)?;
+    assert!(
+        matches!(
+            read.value,
+            derived::types::read::Requirement::BuiltinReference(_)
+        ),
+        "{:?}",
+        read.value
+    );
+    let read = hand::types::Decoded::<hand::types::read::Requirement>::from_json(payload)?;
+    assert!(
+        matches!(
+            read.value,
+            hand::types::read::Requirement::BuiltinReference(_)
+        ),
+        "{:?}",
+        read.value
+    );
+
+    // The union and the object alone each read it without a report, and write it back as it came.
+    let (left, right) =
+        round_trip::<derived::types::Requirement, hand::types::Requirement>(payload)?;
+    assert_eq!((left.as_str(), right.as_str()), (payload, payload));
+    let (left, right, clean) = read_back!(
+        derived::types::read::Requirement,
+        hand::types::read::Requirement,
+        payload
+    );
+    assert_eq!(
+        (left.as_str(), right.as_str(), clean),
+        (payload, payload, true)
+    );
+    let (left, right, clean) = read_back!(
+        derived::types::read::BuiltinReference,
+        hand::types::read::BuiltinReference,
+        payload
+    );
+    assert_eq!(
+        (left.as_str(), right.as_str(), clean),
+        (payload, payload, true)
+    );
+
+    let absent =
+        derived::types::Decoded::<derived::types::read::BuiltinReference>::from_json("{}")?;
+    let reported: Vec<derived::types::DegradationKind> =
+        absent.degradations.iter().map(|entry| entry.kind).collect();
+    assert_eq!(reported, [derived::types::DegradationKind::RequiredAbsent]);
+}

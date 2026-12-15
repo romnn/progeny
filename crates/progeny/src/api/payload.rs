@@ -22,7 +22,10 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value};
 
 use super::{ApiModel, BodyContract};
-use crate::contract::{Capture, ContractKind, Contracts, FieldContract, SkipRule, TypeRef};
+use crate::contract::{
+    Capture, ContractKind, Contracts, FieldContract, Presence, SkipRule, TypeContract, TypeIndex,
+    TypeRef,
+};
 use crate::diag::JsonPointer;
 use crate::doc::{MaybeRef, MediaType};
 use crate::resolve::ResolvedDocument;
@@ -800,6 +803,9 @@ impl Collect<'_> {
     /// member is left out when `None`, which is the presence collapse.
     /// That is the fact the renderer acts on, so the expectation and the emitted type agree,
     /// under `preserve-optional-nullable` and `nullability-overrides` as much as by default.
+    /// A required member's read form is the exception: it is an `Option` left out when `None`,
+    /// but the `null` is its type's to read, as strictly, so it survives where that type reads it
+    /// ([`Collect::reads_null`]).
     ///
     /// Without one, strictly, a required member is always written; leniently, only a required
     /// member the description lets be `null` — everything else is an `Option` left out when
@@ -811,7 +817,15 @@ impl Collect<'_> {
         lenient: bool,
     ) -> bool {
         if let Some(contract) = contract {
-            return contract.skip_serializing_if != SkipRule::WhenNone;
+            if contract.skip_serializing_if != SkipRule::WhenNone {
+                return true;
+            }
+            return lenient
+                && contract.presence == Presence::Required
+                && match &contract.ty {
+                    TypeRef::Option(read) => self.reads_null(read, &mut BTreeSet::new()),
+                    _ => false,
+                };
         }
         if !field.required {
             return false;
@@ -825,6 +839,31 @@ impl Collect<'_> {
                 .get(key)
                 .is_some_and(|shape| matches!(shape, Shape::Optional(_))),
             ShapeRef::Inline(shape) => matches!(**shape, Shape::Optional(_)),
+        }
+    }
+
+    /// Whether a frozen type reads a `null` as a value of its own.
+    ///
+    /// Arbitrary JSON, `()` and an `Option` hold it, every union holds it in its open arm, and a
+    /// box or newtype holds it where what it wraps does; every other type refuses it.
+    /// A newtype that wraps itself holds no value at all, so it refuses it too.
+    fn reads_null(&self, ty: &TypeRef, seen: &mut BTreeSet<TypeIndex>) -> bool {
+        match self.contracts.unaliased(ty) {
+            TypeRef::Value | TypeRef::Unit | TypeRef::Option(_) | TypeRef::Presence(_) => true,
+            TypeRef::Boxed(inner) => self.reads_null(inner, seen),
+            TypeRef::Named(index) => match self.contracts.get(*index).map(TypeContract::kind) {
+                Some(
+                    ContractKind::Enum { .. }
+                    | ContractKind::TaggedEnum { .. }
+                    | ContractKind::CarriedTagEnum { .. }
+                    | ContractKind::KeyedEnum { .. },
+                ) => true,
+                Some(ContractKind::Newtype { inner }) if seen.insert(*index) => {
+                    self.reads_null(inner, seen)
+                }
+                _ => false,
+            },
+            _ => false,
         }
     }
 }
@@ -1440,6 +1479,25 @@ mod tests {
         assert_eq!(found[0].expected, example);
         let found = payloads_of(requesting(&nested, &example))?;
         assert_eq!(found[0].expected, json!({"child": {}}));
+    }
+
+    /// A response reads a required member's `null` the way its type does: arbitrary JSON keeps
+    /// it, a union keeps it in its open arm, and both write it back, while a string refuses it, so
+    /// it comes back absent.
+    #[test_util::test]
+    fn a_required_null_comes_back_where_its_type_reads_it() {
+        let schema = json!({
+            "type": "object",
+            "required": ["anything", "either", "note"],
+            "properties": {
+                "anything": {},
+                "either": {"oneOf": [{"type": "object"}, {"type": "array"}]},
+                "note": {"type": "string"},
+            },
+        });
+        let example = json!({"anything": null, "either": null, "note": null});
+        let found = payloads_of(responding(&schema, &example))?;
+        assert_eq!(found[0].expected, json!({"anything": null, "either": null}));
     }
 
     #[test_util::test]

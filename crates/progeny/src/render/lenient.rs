@@ -122,7 +122,7 @@ fn decoder(
     let support = scope.support();
     let name = implementation_type(contract);
     let body = match contract.kind() {
-        ContractKind::Struct { fields } => struct_body(contract, fields, contracts, scope),
+        ContractKind::Struct { fields } => struct_body(contract, fields, scope),
         // A value the description allows is no drift, so an enum that admits any other string
         // reads the way its strict form does.
         ContractKind::StringEnum {
@@ -215,12 +215,7 @@ fn decoder(
 ///
 /// Every struct a response decodes into has one: a struct without one of its own differs from its
 /// read form, so twinning gives it a read form that does.
-fn struct_body(
-    contract: &TypeContract,
-    fields: &[FieldContract],
-    contracts: &Contracts,
-    scope: Scope,
-) -> TokenStream {
+fn struct_body(contract: &TypeContract, fields: &[FieldContract], scope: Scope) -> TokenStream {
     let support = scope.support();
     let literal_name = contract.rust_name().as_str();
     let denied = contract.unknown_fields() == UnknownFields::Deny;
@@ -245,22 +240,13 @@ fn struct_body(
         if field.skip_serializing_if == SkipRule::WhenOmitted {
             return quote! { #deprecated #member: members.take_presence(#at, report), };
         }
-        // A member declared `type: null` is `null` on every well-formed response, so `null` is
-        // what it allows whatever else the description says about it.
-        // An alias names what it names, so one of `()` is read as `()` is.
-        let only_null = match contracts.unaliased(&field.ty) {
-            TypeRef::Unit => true,
-            TypeRef::Option(inner) => contracts.unaliased(inner) == &TypeRef::Unit,
-            _ => false,
-        };
-        let declared = match (field.presence, only_null) {
-            (Presence::Required, false) => quote! { Required },
-            (Presence::Optional, false) => quote! { Optional },
-            (Presence::Required | Presence::Nullable, true) | (Presence::Nullable, false) => {
-                quote! { Nullable }
-            }
-            (Presence::Optional | Presence::OptionalNullable, true)
-            | (Presence::OptionalNullable, false) => quote! { OptionalNullable },
+        // A required member's type reads a `null` itself, as its strict form does, so one that
+        // holds `null`, such as a `type: null` member's `()`, keeps it.
+        let declared = match field.presence {
+            Presence::Required => quote! { Required },
+            Presence::Optional => quote! { Optional },
+            Presence::Nullable => quote! { Nullable },
+            Presence::OptionalNullable => quote! { OptionalNullable },
         };
         quote! {
             #deprecated

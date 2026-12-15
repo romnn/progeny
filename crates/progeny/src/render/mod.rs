@@ -6004,8 +6004,8 @@ mod tests {
     }
 
     /// A twinned type inside a presence-preserving member converts through `Presence::map`,
-    /// which the shipped support module defines beside `Option`'s, and a member declared
-    /// `type: null` is read as one that allows `null` whatever else it declares.
+    /// which the shipped support module defines beside `Option`'s, and a required member declared
+    /// `type: null` is read as required, its `()` reading the `null` itself.
     #[test_util::test]
     fn a_presence_member_converts_and_a_null_member_allows_null() {
         let document = json!({
@@ -6045,13 +6045,14 @@ mod tests {
         let after = &types[nothing..];
         let declared = after.find("Declared::").ok_or_eyre("its declaration")?;
         assert!(
-            after[declared..].starts_with("Declared::Nullable"),
+            after[declared..].starts_with("Declared::Required"),
             "{after}"
         );
     }
 
-    /// A member typed by a `type: null` component, or by an alias of one, allows `null` the way
-    /// a member declared `type: null` in place does, because an alias is read as what it names.
+    /// A required member typed by a `type: null` component, or by an alias of one, is read the
+    /// way a member declared `type: null` in place is, because an alias is read as what it names:
+    /// as required, its `()` reading the `null` itself.
     #[test_util::test]
     fn a_member_typed_by_an_alias_of_null_allows_null() {
         let document = json!({
@@ -6081,7 +6082,7 @@ mod tests {
             let after = &types[at..];
             let declared = after.find("Declared::").ok_or_eyre("its declaration")?;
             assert!(
-                after[declared..].starts_with("Declared::Nullable"),
+                after[declared..].starts_with("Declared::Required"),
                 "{site}: {after}"
             );
         }
