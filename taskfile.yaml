@@ -423,6 +423,11 @@ tasks:
     cmds:
       - typos
 
+  cooldown:check:
+    desc: "fail if any resolved dependency is younger than the cooldown"
+    cmds:
+      - cooldown check --sync {{.CLI_ARGS}}
+
   outdated:
     desc: "list outdated deps (incl. new majors): adoptable now vs still in cooldown"
     cmds:

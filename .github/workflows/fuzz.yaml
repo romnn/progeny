@@ -21,6 +21,10 @@ env:
   # retries are spent within about three; twelve keep retrying for about two minutes.
   MISE_HTTP_RETRIES: "12"
 
+concurrency:
+  group: fuzz-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   fuzz:
     runs-on: ubuntu-24.04
@@ -29,6 +33,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5
         with:
+          auto_update: true
           install: false
           cache: true
           env: false

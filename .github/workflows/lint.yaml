@@ -11,6 +11,10 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
 
+concurrency:
+  group: lint-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 env:
   MISE_GITHUB_TOKEN: ${{ github.token }}
   MISE_AUTO_INSTALL: "0"
@@ -26,6 +30,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5
         with:
+          auto_update: true
           install: false
           cache: true
           env: false
@@ -62,6 +67,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5
         with:
+          auto_update: true
           install: false
           cache: true
           env: false
@@ -74,3 +80,27 @@ jobs:
         run: task format:check
       - name: Spellcheck
         run: task spellcheck
+
+  cooldown:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          auto_update: true
+          install: false
+          cache: true
+          env: false
+      - run: mise install task github:romnn/cooldown
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      # cooldown reads the graph with `cargo metadata --locked --offline`, which needs the
+      # registry index and crates a fresh runner lacks. fuzz/ is a workspace of its own, which
+      # cooldown checks as well.
+      - name: Fetch dependencies
+        run: |
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path fuzz/Cargo.toml
+      - name: Check dependency ages
+        run: task cooldown:check -- --no-progress
