@@ -61,8 +61,9 @@ jobs:
           cargo run -p xtask --release -- bench-compile petstore-31 oxide okta
           --hand-written --reps 3 --max-wait 5 --valgrind valgrind --json target/bench-compile.json
       # No threshold alert: github-action-benchmark compares each run with the previous one,
-      # whatever processor each ran on. benchtrail's change detection, which compares a CPU time
-      # only with earlier ones from the same processor model, marks regressions on the dashboard.
+      # whatever processor each ran on.
+      # benchtrail marks regressions on the dashboard from the figures valgrind counts, which
+      # repeat from run to run, and charts the timed ones for reference.
       # The history is committed to `bench/data.js` on `gh-pages`, which must exist.
       - name: Record the history
         uses: benchmark-action/github-action-benchmark@v1
