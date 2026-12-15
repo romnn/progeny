@@ -1188,7 +1188,10 @@ fn a_required_member_of_any_value_reads_null_as_its_value() {
     );
     let read = hand::types::Decoded::<hand::types::read::Requirement>::from_json(payload)?;
     assert!(
-        matches!(read.value, hand::types::read::Requirement::BuiltinReference(_)),
+        matches!(
+            read.value,
+            hand::types::read::Requirement::BuiltinReference(_)
+        ),
         "{:?}",
         read.value
     );
@@ -1202,13 +1205,19 @@ fn a_required_member_of_any_value_reads_null_as_its_value() {
         hand::types::read::Requirement,
         payload
     );
-    assert_eq!((left.as_str(), right.as_str(), clean), (payload, payload, true));
+    assert_eq!(
+        (left.as_str(), right.as_str(), clean),
+        (payload, payload, true)
+    );
     let (left, right, clean) = read_back!(
         derived::types::read::BuiltinReference,
         hand::types::read::BuiltinReference,
         payload
     );
-    assert_eq!((left.as_str(), right.as_str(), clean), (payload, payload, true));
+    assert_eq!(
+        (left.as_str(), right.as_str(), clean),
+        (payload, payload, true)
+    );
 
     let absent =
         derived::types::Decoded::<derived::types::read::BuiltinReference>::from_json("{}")?;
