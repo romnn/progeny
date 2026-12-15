@@ -752,13 +752,14 @@ components:
         - $ref: "#/components/schemas/TextRequirement"
         - $ref: "#/components/schemas/NotExpiredRequirement"
         - $ref: "#/components/schemas/SignedRequirement"
+    # Any JSON value, so `null` is a built-in reference too, read as one by strict and lenient
+    # decoding alike.
     BuiltinReference:
       type: object
       additionalProperties: false
       required: [builtin]
       properties:
-        builtin:
-          type: string
+        builtin: {}
     InstructionRequirement:
       type: object
       additionalProperties: false
