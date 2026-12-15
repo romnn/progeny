@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.3.0
+
 - **Generated conversions for deprecated unions compile without deprecation warnings.**
 - **Breaking: a union of objects that name themselves beside closed objects without the tag is
   typed.** A payload with the tag is the variant it names, and one without it is the closed object

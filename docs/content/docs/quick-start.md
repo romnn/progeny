@@ -57,7 +57,7 @@ Every diagnostic is printed, followed by a summary line counting what was repair
 
 ```toml {title="Cargo.toml"}
 [build-dependencies]
-progeny = "0.2.0"
+progeny = "0.3.0"
 ```
 
 `packaging = "module"` renders the whole interface as one file, `progeny.rs`, to `include!`:
