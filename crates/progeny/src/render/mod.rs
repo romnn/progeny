@@ -770,7 +770,8 @@ mod tests {
     }
 
     /// The schema of a union that reads a string beside objects named by their tag admits the
-    /// string as the string branch's own schema, beside each tagged object.
+    /// string as the string branch's own schema, beside each tagged object, where the value is no
+    /// object carrying the tag.
     #[test_util::test]
     fn a_json_schema_admits_the_branch_of_another_kind_beside_the_tagged_objects() {
         let object = |kind: &str| {
@@ -798,6 +799,13 @@ mod tests {
         let flat = squeezed(&rendered);
         assert!(flat.contains("Off(Box<Off>),"), "{rendered}");
         assert!(flat.contains("subschema_for::<Off>()"), "{rendered}");
+        // The string arm admits every value but an object with the tag, which a string never is.
+        assert!(
+            flat.contains(
+                r#"(::std::string::String::from("not"),::serde_json::Value::Object(::serde_json::Map::from_iter([(::std::string::String::from("required"),::serde_json::Value::Array(::std::vec::Vec::from([::serde_json::Value::from("provider"),]),),),(::std::string::String::from("type"),::serde_json::Value::from("object"),),]),),),]),),::serde_json::Value::from(generator.subschema_for::<Off>()),"#
+            ),
+            "{rendered}"
+        );
     }
 
     /// A read form's schema requires nothing and admits the undeclared members it keeps in

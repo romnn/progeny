@@ -386,15 +386,22 @@ fn tagged_body(
                     .map(#construct),
             }
         });
-    // A value that is not an object is the first variant of its kind that reads it, and one none
+    // A value without the tag member is the first variant no tag names that reads it, and one none
     // reads goes on to the tag lookup, which finds no tag in it.
     // The test goes in each condition rather than in an `if` around them, which is a collapsible
-    // `if` in the consumer's build where the union has one variant of another kind.
-    let not_object = quote! { !matches!(content, #support::Content::Map(_)) && };
-    let kinds: Vec<TokenStream> = kinds
+    // `if` in the consumer's build where the union has one such variant.
+    let guard = quote! { untagged && };
+    let mut kinds: Vec<TokenStream> = kinds
         .iter()
-        .map(|kind| probe(contract, kind, &not_object, contracts, config, scope))
+        .map(|kind| probe(contract, kind, &guard, contracts, config, scope))
         .collect();
+    // Whether the payload leaves the tag out, asked once for all of them.
+    if !kinds.is_empty() {
+        kinds.insert(
+            0,
+            quote! { let untagged = !#support::has_member(&content, TAG); },
+        );
+    }
     let unknown = unknown_arm(contract, fallback);
     let fallback = quote! {
         _ => {

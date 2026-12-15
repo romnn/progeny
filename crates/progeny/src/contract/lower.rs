@@ -1137,7 +1137,7 @@ impl Lower<'_> {
                 ContractKind::Enum { variants, fallback }
             }
             Some(tag) => {
-                // Branches of other kinds are only ever admitted beside a carried tag.
+                // Branches no tag names are only ever admitted beside a carried tag.
                 let named = tagged_variants(variants)
                     .filter(|_| tag.style == TagStyle::Carried || tag.kinds.is_empty());
                 if let Some((mut variants, fallback)) = named {
@@ -1194,8 +1194,8 @@ impl Lower<'_> {
         }
     }
 
-    /// Name the variants of a tagged union that hold values of other kinds after their types, as
-    /// an untagged union's are, apart from the names its tagged variants took.
+    /// Name the variants of a tagged union that no tag names after their types, as an untagged
+    /// union's are, apart from the names its tagged variants took.
     fn kind_variants(&self, types: Vec<TypeRef>, tagged: &[TaggedVariant]) -> Vec<VariantContract> {
         let mut used = Namer::default();
         for variant in tagged {

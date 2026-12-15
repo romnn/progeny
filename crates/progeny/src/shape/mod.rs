@@ -544,14 +544,16 @@ pub(crate) struct Tag {
     /// fallback where none does, which is sound only where [`classify`] has shown that no earlier
     /// such variant reads a later one's payloads.
     pub(crate) shared: bool,
-    /// The branches that are not objects, which a payload of their kind is before any tag is read.
+    /// The branches no tag names, which a payload without the tag member is before any tag is
+    /// read: those that are not objects, and closed objects that never carry the tag.
     ///
-    /// Empty for a union of objects alone.
-    /// A payload that is not an object is the first of these whose type reads it, and an object is
-    /// the variant its tag names.
+    /// Empty for a union whose objects all name themselves.
+    /// A payload without the tag member is the first of these whose type reads it, and one with it
+    /// is the variant its tag names.
     /// [`classify`] keeps these only where the generated type of each reads one kind of value no
-    /// object does, and no earlier one takes the payloads of a later one of its kind, and
-    /// [`admit`] types such a union only with a carried tag and scalar data in these.
+    /// tagged object does, no earlier one takes the payloads of a later one of its kind, and no two
+    /// of the objects read one payload, and [`admit`] types such a union only with a carried tag,
+    /// scalar data in these and intact structs among them.
     pub(crate) kinds: Vec<ShapeRef>,
 }
 
@@ -6871,6 +6873,227 @@ mod tests {
         for name in ["Overlapping", "Numbers", "Nothing"] {
             assert_eq!(shape_of(&shapes, name)?, &Shape::Any, "{name}");
         }
+    }
+
+    /// A closed object with one required member and no tag, as a requirement written as a
+    /// built-in reference or a bare instruction is.
+    fn tagless_object(member: &str, others: &[&str]) -> Value {
+        let mut properties = serde_json::Map::new();
+        for name in std::iter::once(member).chain(others.iter().copied()) {
+            properties.insert(name.to_owned(), json!({"type": "string"}));
+        }
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [member],
+            "properties": properties,
+        })
+    }
+
+    /// Requirements that name themselves in `kind` beside two closed ones without it, told apart
+    /// by a required member of their own: a payload with a tag is the branch it names, and one
+    /// without is tried against the closed branches, which are read first, in order.
+    #[test_util::test]
+    fn closed_objects_without_the_tag_beside_objects_that_name_themselves_are_read_first() {
+        let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+        let (shapes, diagnostics) = shapes_of(with_schemas(json!({
+            "Builtin": tagless_object("builtin", &[]),
+            "Instruction": tagless_object("instruction", &[]),
+            "MaxAge": named_object("kind", &["max_age"]),
+            "Text": named_object("kind", &["text"]),
+            "Signed": named_object("kind", &["signed"]),
+            "Requirement": {"oneOf": [
+                reference("Builtin"),
+                reference("Instruction"),
+                reference("MaxAge"),
+                reference("Text"),
+                reference("Signed"),
+            ]},
+        })))?;
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let Shape::Union(union) = shape_of(&shapes, "Requirement")? else {
+            eyre::bail!("`Requirement` is a union");
+        };
+        let (tagged, untagged) = tagged_and_kinds(union);
+
+        // One arm per object that names itself, named by its own value of `kind`.
+        let mut expected = Vec::new();
+        for (name, tag) in [
+            ("MaxAge", "max_age"),
+            ("Text", "text"),
+            ("Signed", "signed"),
+        ] {
+            expected.push((component_key(&shapes, name)?, Some(tag.to_owned())));
+        }
+        assert_eq!(tagged, expected);
+        // The closed objects without the tag are tried in the order the document lists them.
+        assert_eq!(
+            untagged,
+            [
+                component_key(&shapes, "Builtin")?,
+                component_key(&shapes, "Instruction")?,
+            ]
+        );
+        // Only this union reads the objects, so they keep their tag and the union carries it.
+        let tag = union.tag.as_ref().ok_or_eyre("the union is tagged")?;
+        assert_eq!(
+            (tag.property.as_str(), tag.style, tag.absent, tag.null),
+            ("kind", TagStyle::Carried, None, None)
+        );
+    }
+
+    /// Closed branches without the tag have to be told apart by a member one of them insists on
+    /// and the other refuses, and every object that names itself has to require the one property
+    /// that can name it, or the union degrades.
+    ///
+    /// Without such a member a value of one closed branch may write a payload the other reads,
+    /// in whichever order the two are listed.
+    /// A branch that is open, or declares the tag without listing its value, may read a payload
+    /// with a tag.
+    /// An object that leaves its tag out is a payload without one too, and where two properties
+    /// would name the objects, nothing says which one does.
+    #[test_util::test]
+    fn branches_without_the_tag_that_could_read_one_payload_still_degrade() {
+        let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+        let requirement = |first: &str, second: &str| {
+            json!({"oneOf": [
+                reference(first),
+                reference(second),
+                reference("MaxAge"),
+                reference("Text"),
+            ]})
+        };
+        let with = |mut schema: Value, edit: &dyn Fn(&mut serde_json::Map<String, Value>)| {
+            if let Some(object) = schema.as_object_mut() {
+                edit(object);
+            }
+            schema
+        };
+        let nullable = |member: &str| {
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": [member],
+                "properties": {member: {"type": ["string", "null"]}},
+            })
+        };
+        let coded = |kind: &str, code: &str| {
+            json!({
+                "type": "object",
+                "required": ["kind", "code"],
+                "properties": {
+                    "kind": {"type": "string", "enum": [kind]},
+                    "code": {"type": "string", "enum": [code]},
+                },
+            })
+        };
+        let (shapes, diagnostics) = shapes_of(with_schemas(json!({
+            "Builtin": tagless_object("builtin", &["note"]),
+            "Instruction": tagless_object("instruction", &[]),
+            // Every payload of this one is a payload of the built-in reference too
+            "Narrower": tagless_object("builtin", &[]),
+            "Open": with(tagless_object("instruction", &[]), &|object| {
+                object.remove("additionalProperties");
+            }),
+            "Declaring": tagless_object("instruction", &["kind"]),
+            "NullableA": nullable("a"),
+            "NullableB": nullable("b"),
+            "MaxAge": named_object("kind", &["max_age"]),
+            "Text": named_object("kind", &["text"]),
+            "OptionalText": with(named_object("kind", &["text"]), &|object| {
+                object.insert("required".to_owned(), json!([]));
+            }),
+            "CodedA": coded("a", "x"),
+            "CodedB": coded("b", "y"),
+            // The control, typed
+            "Typed": requirement("Builtin", "Instruction"),
+            "Overlapping": requirement("Builtin", "Narrower"),
+            "Reversed": requirement("Narrower", "Builtin"),
+            "Admitting": requirement("Builtin", "Open"),
+            "Untagged": requirement("Builtin", "Declaring"),
+            "Nullable": requirement("NullableA", "NullableB"),
+            "Optional": {"oneOf": [
+                reference("Instruction"),
+                reference("MaxAge"),
+                reference("OptionalText"),
+            ]},
+            "TwoTags": {"oneOf": [
+                reference("Instruction"),
+                reference("CodedA"),
+                reference("CodedB"),
+            ]},
+        })))?;
+        assert!(matches!(shape_of(&shapes, "Typed")?, Shape::Union(_)));
+        let degraded = [
+            "Admitting",
+            "Nullable",
+            "Optional",
+            "Overlapping",
+            "Reversed",
+            "TwoTags",
+            "Untagged",
+        ];
+        for name in degraded {
+            assert_eq!(shape_of(&shapes, name)?, &Shape::Any, "{name}");
+        }
+        // Each is reported as a wild union, in one diagnostic that lists only the first few.
+        let [wild] = diagnostics.as_slice() else {
+            eyre::bail!("one diagnostic: {diagnostics:?}");
+        };
+        assert_eq!(wild.class(), BreakageClass::WildUnion);
+        assert_eq!(
+            wild.occurrences().get(),
+            u32::try_from(degraded.len())?,
+            "{wild:?}"
+        );
+    }
+
+    /// A union flattened into an object that another union consumes its tag from stays arbitrary
+    /// JSON, because that union settled on taking the tag without knowing this one reads it.
+    #[test_util::test]
+    fn a_union_beside_closed_objects_flattened_where_its_tag_is_taken_degrades() {
+        let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+        let (shapes, _) = shapes_admitting(with_schemas(json!({
+            "Builtin": tagless_object("builtin", &[]),
+            "MaxAge": named_object("kind", &["max_age"]),
+            "Text": named_object("kind", &["text"]),
+            "Envelope": {
+                "type": "object",
+                "properties": {"meta": {"type": "string"}},
+                "oneOf": [reference("Builtin"), reference("MaxAge"), reference("Text")],
+            },
+            "Other": {
+                "type": "object",
+                "required": ["other"],
+                "properties": {"other": {"type": "string"}},
+            },
+            "Outer": {
+                "oneOf": [reference("Envelope"), reference("Other")],
+                "discriminator": {
+                    "propertyName": "kind",
+                    "mapping": {
+                        "a": "#/components/schemas/Envelope",
+                        "b": "#/components/schemas/Other",
+                    },
+                },
+            },
+        })))?;
+        // The outer union takes `kind` before the envelope's union could read it.
+        let Shape::Union(outer) = shape_of(&shapes, "Outer")? else {
+            eyre::bail!("`Outer` is a union");
+        };
+        let tag = outer.tag.as_ref().ok_or_eyre("the outer union is tagged")?;
+        assert_eq!(
+            (tag.property.as_str(), tag.style),
+            ("kind", TagStyle::Consumed)
+        );
+        let Shape::Struct(envelope) = shape_of(&shapes, "Envelope")? else {
+            eyre::bail!("`Envelope` is a struct");
+        };
+        let Some(ShapeRef::Key(flattened)) = &envelope.flattened else {
+            eyre::bail!("the envelope's union is flattened: {envelope:?}");
+        };
+        assert_eq!(shapes.get(flattened), Some(&Shape::Any));
     }
 
     /// The reading by kind and then tag only steps in where shape and every other reading gave

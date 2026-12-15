@@ -459,8 +459,9 @@ fn fieldless(
 /// payload's own tag wherever that already names it.
 /// The match the resolver runs binds its last variant with a `_` arm, sound because the support
 /// `dispatch` hands back only positions inside `VARIANTS`.
-/// A payload that is not an object is first tried against the variants of other kinds, in order,
-/// and one none of them reads goes on to `dispatch`, which keeps it in the open arm.
+/// A payload without the tag member is first tried against the variants no tag names, in order,
+/// and one none of them reads goes on to `dispatch`, which reads it as the variant a missing tag
+/// names or keeps it in the open arm.
 fn carried(
     contract: &TypeContract,
     tag: &str,
@@ -679,14 +680,14 @@ fn positions(bodies: Vec<TokenStream>) -> TokenStream {
     quote! { #(#arms)* }
 }
 
-/// The reads a carried-tag union tries before its tag, one per variant of another kind than an
-/// object: a payload that is not an object is the first of them whose type reads it.
+/// The reads a carried-tag union tries before its tag, one per variant no tag names: a payload
+/// without the tag member is the first of them whose type reads it.
 fn kind_reads(
     contract: &TypeContract,
     kinds: &[crate::contract::VariantContract],
     support: &TokenStream,
 ) -> Vec<TokenStream> {
-    kinds
+    let mut reads: Vec<TokenStream> = kinds
         .iter()
         .map(|kind| {
             let member = ident(&kind.rust_name);
@@ -703,9 +704,9 @@ fn kind_reads(
                 quote! { return Ok(Self::#member(value)); }
             };
             // One condition rather than an `if` around the reads, which is a collapsible `if` in
-            // the consumer's build where the union has one variant of another kind.
+            // the consumer's build where the union has one variant no tag names.
             quote! {
-                if !matches!(payload, #support::Content::Map(_))
+                if untagged
                     && let Ok(value) = serde::Deserialize::deserialize(
                         #support::ContentDeserializer::<'de, D::Error>::new(payload.clone()),
                     )
@@ -714,11 +715,18 @@ fn kind_reads(
                 }
             }
         })
-        .collect()
+        .collect();
+    // Whether the payload leaves the tag out, asked once for all of them.
+    if !reads.is_empty() {
+        reads.insert(
+            0,
+            quote! { let untagged = !#support::has_member(&payload, TAG); },
+        );
+    }
+    reads
 }
 
-/// One `Serialize` arm per variant of another kind than an object, which writes its value as it
-/// is.
+/// One `Serialize` arm per variant no tag names, which writes its value as it is.
 fn kind_writes<'a>(
     contract: &'a TypeContract,
     kinds: &'a [crate::contract::VariantContract],

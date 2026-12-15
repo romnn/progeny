@@ -5,7 +5,8 @@
 //! they would be without it.
 //! A union is then admitted only where reading it so changes none of them: settling never read a
 //! tag's declaration through it, its objects are structs the settled graph already holds, intact
-//! and with their tag, and its other branches hold scalar data, which no tag decision reads.
+//! and, where a tag names them, with their tag, and its other branches hold scalar data, which no
+//! tag decision reads.
 //! Every union is judged against the same settled graph, so which are admitted does not depend on
 //! the order they are judged in.
 
@@ -13,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::classify::{self, Known};
 use super::discriminate::{Settlement, with_union};
-use super::{Discovered, Shape, ShapeKey, ShapeRef, Shapes, Union};
+use super::{Discovered, Shape, ShapeKey, ShapeRef, Shapes, Struct, Union};
 use crate::config::IntegerWidth;
 use crate::diag::Diagnostic;
 use crate::resolve::ResolvedDocument;
@@ -43,8 +44,8 @@ pub(super) struct Classified {
 /// for.
 ///
 /// A union is admitted where settling never followed it to read how a variant declares its tag,
-/// each object branch is a struct the settled graph holds intact ([`intact_objects`]), and each
-/// other branch is scalar data ([`Probe::scalar_data`]), which no tag is settled by.
+/// each object branch is a struct the settled graph holds intact ([`intact_objects`], [`intact`]),
+/// and each other branch is scalar data ([`Probe::scalar_data`]), which no tag is settled by.
 pub(super) fn admit(
     resolved: &ResolvedDocument,
     discovered: &Discovered,
@@ -69,12 +70,11 @@ pub(super) fn admit(
             continue;
         }
         let mut data = BTreeSet::new();
-        let scalar = union
-            .tag
-            .iter()
-            .flat_map(|tag| &tag.kinds)
-            .all(|kind| probe.scalar_data(kind, 0, &mut data));
-        if !scalar {
+        let untagged = union.tag.iter().flat_map(|tag| &tag.kinds).all(|kind| {
+            intact(probe.shapes, kind, settlement).is_some()
+                || probe.scalar_data(kind, 0, &mut data)
+        });
+        if !untagged {
             continue;
         }
         // The union is arbitrary JSON inside every `Option` it was classified in.
@@ -96,19 +96,28 @@ fn intact_objects(shapes: &Shapes, union: &Union, settlement: &Settlement) -> bo
         return false;
     };
     union.variants.iter().all(|variant| {
-        let ShapeRef::Key(key) = &variant.shape else {
-            return false;
-        };
-        let Some(Shape::Struct(structure)) = shapes.get(key) else {
-            return false;
-        };
-        structure.flattened.is_none()
-            && !settlement.strips(key)
-            && structure
+        intact(shapes, &variant.shape, settlement).is_some_and(|structure| {
+            structure
                 .fields
                 .iter()
                 .any(|field| field.wire == tag.property)
+        })
     })
+}
+
+/// The plain struct of the settled graph a branch is, where it kept every property.
+fn intact<'a>(
+    shapes: &'a Shapes,
+    reference: &ShapeRef,
+    settlement: &Settlement,
+) -> Option<&'a Struct> {
+    let ShapeRef::Key(key) = reference else {
+        return None;
+    };
+    let Some(Shape::Struct(structure)) = shapes.get(key) else {
+        return None;
+    };
+    (structure.flattened.is_none() && !settlement.strips(key)).then_some(structure)
 }
 
 /// The settled graph, and the shapes classified for branches it does not hold.

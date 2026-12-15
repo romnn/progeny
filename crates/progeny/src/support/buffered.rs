@@ -921,6 +921,14 @@ pub(crate) fn sharing(variants: &[&str], choice: usize) -> Vec<usize> {
         .collect()
 }
 
+/// Whether a payload is an object with a member named `name`.
+///
+/// A carried-tag union tries a payload without its tag member against the variants no tag names
+/// before it reads the tag.
+pub(crate) fn has_member(payload: &Content<'_>, name: &str) -> bool {
+    matches!(payload, Content::Map(members) if members.iter().any(|(key, _)| key.as_str() == Some(name)))
+}
+
 /// Which variant a payload names in its tag member, or `None` when it names none.
 ///
 /// A missing member is the variant at `absent` and a `null` one the variant at `null`, as

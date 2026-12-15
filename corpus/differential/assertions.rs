@@ -1093,3 +1093,71 @@ fn a_tuple_past_sixteen_positions_keeps_any_json() {
         assert_eq!(read_tuples!(hand, &text), (payload, true));
     }
 }
+
+/// Requirements that name themselves in `kind` beside two closed ones without it read a payload
+/// with a tag as the branch it names, and one without as the closed branch that reads it, and
+/// write each back as it came, under both strategies and in the read form.
+#[test_util::test]
+fn closed_branches_without_the_tag_read_the_payloads_that_leave_it_out() {
+    use derived::types::Requirement;
+
+    let read = |payload: &str| serde_json::from_str::<Requirement>(payload);
+    // Each payload with a tag is the branch it names, although the not-expired branch would read
+    // the signed payload by shape.
+    assert!(matches!(
+        read(r#"{"kind":"signed"}"#)?,
+        Requirement::Signed(_)
+    ));
+    assert!(matches!(
+        read(r#"{"kind":"not_expired"}"#)?,
+        Requirement::NotExpired(_)
+    ));
+    assert!(matches!(
+        read(r#"{"instruction":"i","kind":"text"}"#)?,
+        Requirement::Text(_)
+    ));
+    // A payload without one is the closed branch whose member it holds.
+    assert!(matches!(
+        read(r#"{"builtin":"b"}"#)?,
+        Requirement::BuiltinReference(_)
+    ));
+    assert!(matches!(
+        read(r#"{"instruction":"i"}"#)?,
+        Requirement::InstructionRequirement(_)
+    ));
+    // An unlisted tag, an object without one that no closed branch reads, and a value of another
+    // kind are kept whole.
+    for payload in [
+        r#"{"kind":"other"}"#,
+        r#"{"builtin":"b","kind":"other"}"#,
+        r#"{"other":"o"}"#,
+        "7",
+    ] {
+        assert!(
+            matches!(read(payload)?, Requirement::Unknown(_)),
+            "{payload}"
+        );
+    }
+
+    // Every payload comes back as it went in, and the read form reports only the ones the
+    // description does not list.
+    for (payload, listed) in [
+        (r#"{"kind":"signed"}"#, true),
+        (r#"{"kind":"max_age","months":6}"#, true),
+        (r#"{"builtin":"b"}"#, true),
+        (r#"{"instruction":"i"}"#, true),
+        (r#"{"kind":"other"}"#, false),
+        (r#"{"other":"o"}"#, false),
+    ] {
+        let (left, right) =
+            round_trip::<derived::types::Requirement, hand::types::Requirement>(payload)?;
+        assert_eq!((left.as_str(), right.as_str()), (payload, payload));
+        let (left, right, clean) = read_back!(
+            derived::types::read::Requirement,
+            hand::types::read::Requirement,
+            payload
+        );
+        assert_eq!((left.as_str(), right.as_str()), (payload, payload));
+        assert_eq!(clean, listed, "{payload}");
+    }
+}

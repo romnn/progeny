@@ -1476,11 +1476,14 @@ fn dropped_beside(resolved: &ResolvedDocument, view: &View, shape: &Shape) -> BT
     };
     let (variants, tag): (Vec<&ShapeKey>, Option<&str>) = match inner {
         Shape::Alias(ShapeRef::Key(key)) => (vec![key], None),
+        // Every variant, and every branch no tag names, which a payload without the tag is.
         Shape::Union(union) => (
             union
                 .variants
                 .iter()
-                .filter_map(|variant| match &variant.shape {
+                .map(|variant| &variant.shape)
+                .chain(union.tag.iter().flat_map(|tag| &tag.kinds))
+                .filter_map(|shape| match shape {
                     ShapeRef::Key(key) => Some(key),
                     ShapeRef::Inline(_) => None,
                 })
@@ -1777,6 +1780,9 @@ fn wild(
 /// compares any branches, and the objects are read by the constants [`constant_discriminator`]
 /// finds, which may list several spellings per branch.
 ///
+/// Where not every object names itself, closed ones that never carry the tag may stand beside
+/// those that do ([`partly_named`]), and a payload without the tag is tried against them.
+///
 /// Every branch has to show the one kind its generated type reads ([`read_kind`]).
 /// A branch that says nothing about its kind, or a union of its own, whose open arm reads every
 /// kind, leaves the union to degrade.
@@ -1793,17 +1799,105 @@ fn kind_tagged(resolved: &ResolvedDocument, branches: &[ShapeKey]) -> Option<Uni
             Kind::Null => return None,
         }
     }
-    // A union of objects alone was read by its constants already, in [`told_apart`].
-    if others.is_empty() || ambiguity(resolved, &others).is_some() {
+    if ambiguity(resolved, &others).is_some() {
         return None;
     }
-    let named = constant_discriminator(resolved, &objects, None)?;
+    let (named, tagless) = match constant_discriminator(resolved, &objects, None) {
+        Some(named) => (named, Vec::new()),
+        None => partly_named(resolved, &objects)?,
+    };
+    others.extend(tagless);
+    // A union of objects alone that all name themselves was read by its constants already, in
+    // [`told_apart`].
+    if others.is_empty() {
+        return None;
+    }
     let mut union = self_named(named, others);
     // Admitted only over variants that keep their tag, so the variants carry it.
     if let Some(tag) = union.tag.as_mut() {
         tag.style = TagStyle::Carried;
     }
     Some(union)
+}
+
+/// Objects that name themselves by a property every one of them requires, beside closed objects
+/// that never carry it, as the self-named union and the closed objects, in order.
+///
+/// `{builtin}` and `{instruction}`, both closed, beside objects that each require `kind` with a
+/// value of their own: a payload with `kind` is the object it names, and one without it is the
+/// closed object whose member it holds.
+/// That needs no two closed objects to read one payload ([`disjoint`]), and at least two objects
+/// to name themselves, as [`constant_discriminator`] needs of a union that declares no tag.
+///
+/// Where two properties would read the objects so, nothing says which one names them, and the
+/// union is not read this way.
+fn partly_named(
+    resolved: &ResolvedDocument,
+    objects: &[ShapeKey],
+) -> Option<(SelfNamed, Vec<ShapeKey>)> {
+    let views: Vec<(&ShapeKey, View)> = objects
+        .iter()
+        .map(|object| (object, merge::view(resolved, object)))
+        .collect();
+    let mut properties: Vec<&String> = Vec::new();
+    for (_, view) in &views {
+        for name in view.properties.keys() {
+            if !properties.contains(&name) {
+                properties.push(name);
+            }
+        }
+    }
+    let mut readings = properties.into_iter().filter_map(|name| {
+        let mut named = Vec::new();
+        let mut tagless = Vec::new();
+        for (key, view) in &views {
+            if !view.properties.contains_key(name) {
+                // Closed, so none of its payloads carries the tag.
+                plain_closed(resolved, key)?;
+                tagless.push((*key, view));
+            } else if view.required.contains(name) {
+                named.push((*key).clone());
+            } else {
+                return None;
+            }
+        }
+        if named.len() < 2 || tagless.is_empty() {
+            return None;
+        }
+        let reading = constant_discriminator(resolved, &named, Some(name))?;
+        let closed: Vec<&View> = tagless.iter().map(|(_, view)| *view).collect();
+        disjoint(resolved, &closed).then(|| {
+            let tagless = tagless.into_iter().map(|(key, _)| key.clone()).collect();
+            (reading, tagless)
+        })
+    });
+    let reading = readings.next()?;
+    readings.next().is_none().then_some(reading)
+}
+
+/// Whether no payload of one of these closed objects is read by another.
+///
+/// Each pair has a member one of them requires and insists on, and the other does not declare,
+/// so a payload of the first carries a member the closed second refuses, and a payload of the
+/// second lacks a member the first insists on.
+/// A required member that may be `null` is an `Option`, which reads a missing member as `None`, so
+/// it is no such member.
+fn disjoint(resolved: &ResolvedDocument, closed: &[&View]) -> bool {
+    let insists_on_one_missing_from = |own: &View, other: &View| {
+        own.required.iter().any(|name| {
+            !other.properties.contains_key(name)
+                && own
+                    .properties
+                    .get(name)
+                    .is_some_and(|key| !generates_option(resolved, key, 0))
+        })
+    };
+    closed.iter().enumerate().all(|(index, earlier)| {
+        closed.iter().skip(index + 1).all(|later| {
+            insists_on_one_missing_from(earlier, later)
+                || insists_on_one_missing_from(later, earlier)
+        })
+    })
 }
 
 /// The one kind of value the type generated for a branch reads, when it reads one.
@@ -1967,7 +2061,7 @@ fn constant_discriminator(
 }
 
 /// A union whose branches name themselves, read by the constants they name themselves with, beside
-/// the branches of other kinds in `kinds`.
+/// the branches no tag names in `kinds`.
 fn self_named(named: SelfNamed, kinds: Vec<ShapeKey>) -> Union {
     Union {
         variants: named

@@ -761,7 +761,7 @@ name = "scalar-beside-tagged-objects"
 version = "3.1"
 file = "scalar-beside-tagged-objects.yaml"
 local = true
-notes = "Hermetic fixture: a string and a list beside self-tagged objects, which carry their tag (#190)."
+notes = "Hermetic fixture: a string, a list and closed tagless objects beside self-tagged objects, which carry their tag (#190, #233)."
 
 [[spec]]
 name = "sentry"

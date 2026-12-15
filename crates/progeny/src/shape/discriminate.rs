@@ -40,8 +40,8 @@ pub(super) struct Settlement {
     outcome: Round,
     /// Why each demoted union was, from the round it flipped in.
     reasons: BTreeMap<ShapeKey, String>,
-    /// Every key settling followed to read how a variant declares its tag, in any round
-    /// ([`tag_shaped`]).
+    /// Every key settling followed to read how a variant declares its tag, or whether a union
+    /// flattened into it reads the tag, in any round ([`tag_shaped`], [`flattened_reads`]).
     pub(super) tag_reads: BTreeSet<ShapeKey>,
 }
 
@@ -412,7 +412,12 @@ fn refuse_outright(
         };
         // The union reads its tag before the variant does, so a union flattened into the variant
         // would never see it.
-        if flattened_reads(shapes, variant, property, &mut BTreeSet::new()) {
+        // Every flattened union asked is a key settling read, which a union admitted later must not
+        // be.
+        let mut seen = BTreeSet::new();
+        let reads = flattened_reads(shapes, variant, property, &mut seen);
+        tag_reads.append(&mut seen);
+        if reads {
             return Some(format!(
                 "one of its variants reads `{property}` in a union flattened into it, which would \
                  never see the tag once this union had read it"
@@ -574,6 +579,8 @@ fn read_below(
 
 /// Whether a union flattened into a variant, at any depth, reads `property`: a branch declares it,
 /// the union dispatches on it, or a keyed union takes it for a variant's name.
+///
+/// Each flattened key followed is added to `seen`.
 fn flattened_reads(
     shapes: &Shapes,
     variant: &ShapeKey,
