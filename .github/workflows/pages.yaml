@@ -14,21 +14,21 @@ env:
   # retries are spent within about three; twelve keep retrying for about two minutes.
   MISE_HTTP_RETRIES: "12"
 
-# Allow the GITHUB_TOKEN to deploy to GitHub Pages.
-permissions:
-  contents: read
-  pages: write
-  id-token: write
-
-# Allow only one concurrent deployment; don't cancel an in-progress production deploy.
-concurrency:
-  group: pages
-  cancel-in-progress: false
-
 jobs:
-  build:
+  deploy:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # One deploy at a time, from checkout to publication, so an older run never publishes last.
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url || steps.retry-deploy.outputs.page_url }}
     steps:
       # The site as main holds it now, whichever run asked for the deploy, with the full history
       # that gives each page its "Last updated" date.
@@ -39,6 +39,7 @@ jobs:
       # Go, Hugo and illumine come from mise.
       - uses: jdx/mise-action@v5
         with:
+          auto_update: true
           install: false
           cache: true
           env: false
@@ -55,10 +56,13 @@ jobs:
       # Before the first benchmark run there is no history yet, and the documentation still deploys.
       # The settings split each benchmark name into its document, strategy, and metric, and each CPU
       # time into one series per processor model, which its environment records.
+      # Only valgrind's counts repeat from run to run, so the instructions and the peak heap alone
+      # decide the regressions, improvements and movers; CPU time, peak RSS and the average heap
+      # are charted for reference.
       # Lines are colored by processor, because there are more models than dash styles.
       # Each typed point names its metric's label and direction; the settings only order the charts.
       - name: Install the benchmark dashboard
-        uses: romnn/benchtrail@v0.5.1
+        uses: romnn/benchtrail@v0.5.5
         with:
           path: docs/public/bench
           benchmark-data-dir-path: bench
@@ -72,9 +76,9 @@ jobs:
               "metrics": {
                 "instructions": { "order": 0 },
                 "peak heap": { "order": 1 },
-                "average heap": { "order": 2 },
-                "cpu": { "order": 3 },
-                "peak rss": { "order": 4 }
+                "average heap": { "order": 2, "stable": false },
+                "cpu": { "order": 3, "stable": false },
+                "peak rss": { "order": 4, "stable": false }
               },
               "dimensions": {
                 "document": { "label": "Document" },
@@ -85,19 +89,25 @@ jobs:
               "colorBy": "cpu",
               "dashBy": "document"
             }
+      # Named per attempt, so a failed deploy can be re-run.
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v5
         with:
           path: docs/public
-
-  deploy:
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
+          name: github-pages-${{ github.run_attempt }}
+      # The artifact service can list a fresh upload a few seconds late, so a deploy that finds no
+      # artifact waits and tries once more.
       - name: Deploy to GitHub Pages
-        id: deployment
+        id: deploy
+        continue-on-error: true
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
+      - if: steps.deploy.outcome == 'failure'
+        run: sleep 30
+      - name: Retry the deploy
+        id: retry-deploy
+        if: steps.deploy.outcome == 'failure'
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
