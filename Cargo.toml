@@ -123,7 +123,7 @@ flate2 = "1"
 # Snapshots are keyed by the hash of the document they were taken from, which is what tells
 # "upstream republished" apart from "we regressed" for documents that are fetched, not committed.
 sha2 = "0.11.0"
-nix = { version = "0.31", features = ["resource"] }
+nix = { version = "0.32.0", features = ["resource"] }
 # The corpus gates check documents on a pool of a few threads, and hand results back in order.
 rayon = "1"
 # The global allocator of the CLI's musl release binaries.
