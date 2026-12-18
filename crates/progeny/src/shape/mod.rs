@@ -5056,7 +5056,7 @@ mod tests {
 
     /// airflow's restricted string branch, which admits strings the enum does not list.
     fn custom_warning() -> Value {
-        json!({"type": "string", "maxLength": 50, "pattern": "^[a-z][a-z0-9_]*:[a-z0-9_.\\-]+$"})
+        json!({"type": "string", "maxLength": 50, "pattern": r"^[a-z][a-z0-9_]*:[a-z0-9_.\-]+$"})
     }
 
     /// Known strings beside strings a branch restricts read as one plain string, as airflow's

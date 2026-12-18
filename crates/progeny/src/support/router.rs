@@ -807,7 +807,9 @@ mod tests {
     fn a_typed_header_that_cannot_be_written_answers_without_the_arm_headers() {
         let cases = [
             (
-                serde_json::json!("line\nbreak"),
+                serde_json::json!(indoc::indoc! {"
+                    line
+                    break"}),
                 "not text an HTTP field can carry",
             ),
             (serde_json::json!({"k": "v"}), "is an object"),
@@ -867,7 +869,13 @@ mod tests {
         );
         raw.insert("x-count", ::axum::http::HeaderValue::from_static("many"));
         let mut headers = super::ResponseHeaders::new(raw);
-        headers.typed("Location", false, Ok(serde_json::json!("bad\nvalue")));
+        headers.typed(
+            "Location",
+            false,
+            Ok(serde_json::json!(indoc::indoc! {"
+                bad
+                value"})),
+        );
         headers.typed("X-Count", false, Err(serde::ser::Error::custom("refused")));
         headers.typed("X-Kept", false, Ok(serde_json::json!("typed")));
         let response = super::respond_empty(201, headers);

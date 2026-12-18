@@ -317,7 +317,7 @@ fn with_response_headers(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
             description: Anything at all, which travels as its text.
             schema: {}
     "};
-    const NAMED: &str = indoc::indoc! {"
+    const NAMED: &str = indoc::indoc! {r#"
         /names/{kind}:
           get:
             operationId: namedArms
@@ -328,9 +328,9 @@ fn with_response_headers(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
                 required: true
                 schema: {type: string}
             responses:
-              \"204\":
+              "204":
                 description: Nothing refused
-              \"400\":
+              "400":
                 description: Refused
                 headers:
                   X-Reason:
@@ -340,9 +340,9 @@ fn with_response_headers(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
             operationId: namedArmsBad
             summary: The operation whose request builder the refusal would be named like
             responses:
-              \"204\":
+              "204":
                 description: Done
-    "};
+    "#};
     const NOTE: &str = indoc::indoc! {"
         headers:
           X-Pet-Note:
@@ -399,7 +399,7 @@ fn with_response_headers(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
 /// `4XX` for any other `4xx`, and `default` for anything else.
 /// `rangeArms` declares the two error classes and `default` alone.
 fn with_problem_arms(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
-    const PROBLEMS: &str = indoc::indoc! {"
+    const PROBLEMS: &str = indoc::indoc! {r##"
         /problems/{status}:
           get:
             operationId: problemArms
@@ -410,36 +410,36 @@ fn with_problem_arms(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
                 required: true
                 schema: {type: integer, format: int32}
             responses:
-              \"204\":
+              "204":
                 description: No problem
-              \"400\":
+              "400":
                 description: Bad request
                 content:
                   application/json:
-                    schema: {$ref: \"#/components/schemas/Error\"}
-              \"404\":
+                    schema: {$ref: "#/components/schemas/Error"}
+              "404":
                 description: Missing
                 headers:
                   X-Problem:
                     schema: {type: string}
                 content:
                   application/json:
-                    schema: {$ref: \"#/components/schemas/Error\"}
-              \"4XX\":
+                    schema: {$ref: "#/components/schemas/Error"}
+              "4XX":
                 description: Any other client error
                 content:
                   application/json:
-                    schema: {$ref: \"#/components/schemas/Error\"}
-              \"503\":
+                    schema: {$ref: "#/components/schemas/Error"}
+              "503":
                 description: Unavailable
                 content:
                   application/json:
-                    schema: {$ref: \"#/components/schemas/Error\"}
+                    schema: {$ref: "#/components/schemas/Error"}
               default:
                 description: Anything else
                 content:
                   application/json:
-                    schema: {$ref: \"#/components/schemas/Error\"}
+                    schema: {$ref: "#/components/schemas/Error"}
         /ranges/{status}:
           get:
             operationId: rangeArms
@@ -450,22 +450,22 @@ fn with_problem_arms(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
                 required: true
                 schema: {type: integer, format: int32}
             responses:
-              \"4XX\":
+              "4XX":
                 description: A client error
                 content:
                   application/json:
-                    schema: {$ref: \"#/components/schemas/Error\"}
-              \"5XX\":
+                    schema: {$ref: "#/components/schemas/Error"}
+              "5XX":
                 description: A server error
                 content:
                   application/json:
-                    schema: {$ref: \"#/components/schemas/Error\"}
+                    schema: {$ref: "#/components/schemas/Error"}
               default:
                 description: Anything else
                 content:
                   application/json:
-                    schema: {$ref: \"#/components/schemas/Error\"}
-    "};
+                    schema: {$ref: "#/components/schemas/Error"}
+    "##};
     spliced(
         bytes,
         &[Insertion {
@@ -481,7 +481,7 @@ fn with_problem_arms(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
 /// `streamBytes` answers the body its path names: `whole`, bytes held in memory, `chunks`, a
 /// stream of three chunks, and `broken`, a stream that fails after its first chunk.
 fn with_streamed_bytes(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
-    const STREAM: &str = indoc::indoc! {"
+    const STREAM: &str = indoc::indoc! {r#"
         /stream/{mode}:
           get:
             operationId: streamBytes
@@ -492,7 +492,7 @@ fn with_streamed_bytes(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
                 required: true
                 schema: {type: string}
             responses:
-              \"200\":
+              "200":
                 description: The bytes
                 headers:
                   X-Chunks:
@@ -500,7 +500,7 @@ fn with_streamed_bytes(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
                 content:
                   application/octet-stream:
                     schema: {type: string, format: binary}
-    "};
+    "#};
     spliced(
         bytes,
         &[Insertion {
@@ -587,7 +587,7 @@ fn with_json_declared_member(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
 /// The multipart body sends a form of the schema whose file member is an upload, and the JSON
 /// body the schema's own type, whose file member is the caller's string.
 fn with_shared_attachment(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
-    const OPERATIONS: &str = indoc::indoc! {"
+    const OPERATIONS: &str = indoc::indoc! {r#"
         /attachments/form:
           post:
             operationId: attachForm
@@ -598,7 +598,7 @@ fn with_shared_attachment(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
                 multipart/form-data:
                   schema: {$ref: '#/components/schemas/Attachment'}
             responses:
-              \"204\": {description: Attached}
+              "204": {description: Attached}
         /attachments/json:
           post:
             operationId: attachJson
@@ -609,8 +609,8 @@ fn with_shared_attachment(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
                 application/json:
                   schema: {$ref: '#/components/schemas/Attachment'}
             responses:
-              \"204\": {description: Attached}
-    "};
+              "204": {description: Attached}
+    "#};
     const SCHEMA: &str = indoc::indoc! {"
         Attachment:
           type: object
@@ -643,7 +643,7 @@ fn with_shared_attachment(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
 /// `purgeReply` writes a bare `?` on `deleteReply`'s path and method, which nothing on the wire
 /// tells apart, so only the client has it.
 fn with_fixed_query(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
-    const REPLIES: &str = indoc::indoc! {"
+    const REPLIES: &str = indoc::indoc! {r#"
         /replies/{replyId}:
           get:
             operationId: showReply
@@ -652,7 +652,7 @@ fn with_fixed_query(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
               - {name: replyId, in: path, required: true, schema: {type: string}}
               - {name: note, in: query, schema: {type: string}}
             responses:
-              \"200\":
+              "200":
                 description: The reply
                 content:
                   text/plain:
@@ -664,7 +664,7 @@ fn with_fixed_query(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
               - {name: replyId, in: path, required: true, schema: {type: string}}
               - {name: everything, in: query, schema: {type: boolean}}
             responses:
-              \"204\": {description: Deleted}
+              "204": {description: Deleted}
         /replies/{replyId}?beta=true:
           get:
             operationId: showBetaReply
@@ -674,7 +674,7 @@ fn with_fixed_query(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
               - {name: note, in: query, schema: {type: string}}
               - {name: at, in: query, allowReserved: true, schema: {type: string}}
             responses:
-              \"200\":
+              "200":
                 description: The reply
                 content:
                   text/plain:
@@ -685,7 +685,7 @@ fn with_fixed_query(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
             parameters:
               - {name: replyId, in: path, required: true, schema: {type: string}}
             responses:
-              \"204\": {description: It exists}
+              "204": {description: It exists}
         /replies/{replyId}?:
           delete:
             operationId: purgeReply
@@ -694,8 +694,8 @@ fn with_fixed_query(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
               - {name: replyId, in: path, required: true, schema: {type: string}}
               - {name: everything, in: query, schema: {type: boolean}}
             responses:
-              \"204\": {description: Purged}
-    "};
+              "204": {description: Purged}
+    "#};
     spliced(
         bytes,
         &[Insertion {

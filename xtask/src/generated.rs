@@ -197,6 +197,7 @@ pub fn write_wire_test(directory: &Utf8Path, file_name: &str, source: &str) -> e
             [dev-dependencies]
             color-eyre = "0.6"
             futures-util = "0.3"
+            indoc = "2"
             tempfile = "3"
             test-util = {{ path = "../../../crates/test-util" }}
             tokio = {{ version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }}
@@ -574,15 +575,18 @@ mod tests {
 
     #[test]
     fn an_emitted_workspace_is_not_given_a_second_workspace_table() {
-        let manifest = indoc::indoc! {"
+        let manifest = indoc::indoc! {r#"
             [workspace]
-            members = [\"types\"]
-        "};
+            members = ["types"]
+        "#};
         assert_eq!(super::detached_manifest(manifest), manifest);
         assert_eq!(
-            super::detached_manifest("[package]\nname = \"api\"\n")
-                .matches("[workspace]")
-                .count(),
+            super::detached_manifest(indoc::indoc! {r#"
+                [package]
+                name = "api"
+            "#})
+            .matches("[workspace]")
+            .count(),
             1
         );
     }

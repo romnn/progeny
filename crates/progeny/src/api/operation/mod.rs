@@ -324,7 +324,10 @@ impl Build<'_> {
                  also declares."
             );
             docs.description = Some(match docs.description.take() {
-                Some(original) => format!("{sent}\n\n{original}"),
+                Some(original) => indoc::formatdoc! {"
+                    {sent}
+
+                    {original}"},
                 None => sent,
             });
             let mut variant = primary.clone();

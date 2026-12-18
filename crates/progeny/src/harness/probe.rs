@@ -327,7 +327,7 @@ fn plan(operation: &OperationContract, contracts: &Contracts, config: &Config) -
                 planned.json = if matches!(operation.body, Some(BodyContract::Bytes { .. })) {
                     "[112,114,111,98,101]".to_owned()
                 } else {
-                    "\"probe\"".to_owned()
+                    r#""probe""#.to_owned()
                 };
             }
         }
@@ -864,9 +864,9 @@ mod tests {
         assert_eq!(
             inputs,
             [
-                ("feedback".to_owned(), Some("\"probe\"")),
-                ("filter".to_owned(), Some("{\"probe\":true}")),
-                ("kind".to_owned(), Some("\"probe\""))
+                ("feedback".to_owned(), Some(r#""probe""#)),
+                ("filter".to_owned(), Some(r#"{"probe":true}"#)),
+                ("kind".to_owned(), Some(r#""probe""#))
             ]
         );
     }

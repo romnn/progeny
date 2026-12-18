@@ -754,7 +754,12 @@ mod tests {
             .collect::<eyre::Result<_>>()?;
         assert_eq!(
             names,
-            ["\"get_x_y\"", "\"_2fa_verify\"", "\"self_\"", "\"string\""]
+            [
+                r#""get_x_y""#,
+                r#""_2fa_verify""#,
+                r#""self_""#,
+                r#""string""#
+            ]
         );
     }
 

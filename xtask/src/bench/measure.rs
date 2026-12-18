@@ -377,9 +377,6 @@ pub(super) fn measure_once(target: &Target, args: &Args) -> eyre::Result<Sample>
     let load_before = load_average()?;
     let started = std::time::Instant::now();
 
-    #[cfg(target_os = "linux")]
-    let runner = measuring_runner();
-    #[cfg(not(target_os = "linux"))]
     let runner = measuring_runner()?;
     // `--measure` takes the rest of the line, so the command follows it directly; a `--`
     // separator would be swallowed as its first value.
@@ -448,17 +445,21 @@ fn select_package(command: &mut Command, package: &str, manifest: &camino::Utf8P
         .arg(manifest);
 }
 
-#[cfg(target_os = "linux")]
-fn measuring_runner() -> std::path::PathBuf {
-    // Cargo replaces the on-disk executable during a rebuild. A benchmark may wait for hours
-    // before spawning its fresh measuring child, so the path returned by `current_exe` can vanish
-    // in the meantime. `/proc/self/exe` opens the still-running image instead.
-    std::path::PathBuf::from("/proc/self/exe")
-}
-
-#[cfg(not(target_os = "linux"))]
+#[cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "locating the executable can fail on every other platform"
+    )
+)]
 fn measuring_runner() -> eyre::Result<std::path::PathBuf> {
-    std::env::current_exe().wrap_err("locating this executable")
+    cfg_select! {
+        // Cargo replaces the on-disk executable during a rebuild. A benchmark may wait for hours
+        // before spawning its fresh measuring child, so the path returned by `current_exe` can
+        // vanish in the meantime. `/proc/self/exe` opens the still-running image instead.
+        target_os = "linux" => Ok(std::path::PathBuf::from("/proc/self/exe")),
+        _ => std::env::current_exe().wrap_err("locating this executable"),
+    }
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
@@ -498,30 +499,32 @@ pub(crate) fn load_average() -> eyre::Result<f64> {
 }
 
 /// The first word of what the kernel reports: `/proc/loadavg` where there is a procfs.
-#[cfg(not(target_os = "macos"))]
+///
+/// macOS has no procfs, and there `sysctl` prints the three averages as `{ 1.23 4.56 7.89 }`.
+/// A child process rather than `getloadavg`, because that is an FFI call and this workspace
+/// forbids unsafe code.
 fn load_average_word() -> eyre::Result<String> {
-    let text = std::fs::read_to_string("/proc/loadavg")
-        .wrap_err("reading /proc/loadavg; load gating needs it")?;
-    text.split_whitespace()
-        .next()
-        .map(str::to_owned)
-        .wrap_err("/proc/loadavg was empty")
-}
-
-/// The same on macOS, which has no procfs: `sysctl` prints the three averages as
-/// `{ 1.23 4.56 7.89 }`. A child process rather than `getloadavg`, because that is an FFI call
-/// and this workspace forbids unsafe code.
-#[cfg(target_os = "macos")]
-fn load_average_word() -> eyre::Result<String> {
-    let output = Command::new("sysctl")
-        .args(["-n", "vm.loadavg"])
-        .output()
-        .wrap_err("running `sysctl -n vm.loadavg`; load gating needs it")?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.split_whitespace()
-        .find(|word| *word != "{")
-        .map(str::to_owned)
-        .wrap_err("`vm.loadavg` was empty")
+    cfg_select! {
+        target_os = "macos" => {
+            let output = Command::new("sysctl")
+                .args(["-n", "vm.loadavg"])
+                .output()
+                .wrap_err("running `sysctl -n vm.loadavg`; load gating needs it")?;
+            let text = String::from_utf8_lossy(&output.stdout);
+            text.split_whitespace()
+                .find(|word| *word != "{")
+                .map(str::to_owned)
+                .wrap_err("`vm.loadavg` was empty")
+        }
+        _ => {
+            let text = std::fs::read_to_string("/proc/loadavg")
+                .wrap_err("reading /proc/loadavg; load gating needs it")?;
+            text.split_whitespace()
+                .next()
+                .map(str::to_owned)
+                .wrap_err("/proc/loadavg was empty")
+        }
+    }
 }
 
 /// Memory the kernel believes is available, in bytes.
@@ -542,45 +545,56 @@ pub(crate) fn available_memory() -> Option<u64> {
 /// This runs in its own process on purpose: `getrusage(RUSAGE_CHILDREN)` reports a high-water mark
 /// accumulated over the caller's whole life, so a runner that measured several repetitions itself
 /// would report the largest earlier one forever.
-#[cfg(unix)]
 pub(crate) fn measure_child(command: &[String]) -> eyre::Result<()> {
-    use nix::sys::resource::{UsageWho, getrusage};
+    cfg_select! {
+        unix => {
+            use nix::sys::resource::{UsageWho, getrusage};
 
-    // Tolerate a `--` separator so the flag can also be driven by hand.
-    let command = match command.split_first() {
-        Some((first, rest)) if first == "--" => rest,
-        _ => command,
-    };
-    let (program, arguments) = command
-        .split_first()
-        .wrap_err("--measure needs a command to run")?;
+            // Tolerate a `--` separator so the flag can also be driven by hand.
+            let command = match command.split_first() {
+                Some((first, rest)) if first == "--" => rest,
+                _ => command,
+            };
+            let (program, arguments) = command
+                .split_first()
+                .wrap_err("--measure needs a command to run")?;
 
-    let status = Command::new(program)
-        .args(arguments)
-        .status()
-        .wrap_err_with(|| format!("running {program}"))?;
+            let status = Command::new(program)
+                .args(arguments)
+                .status()
+                .wrap_err_with(|| format!("running {program}"))?;
 
-    let usage = getrusage(UsageWho::RUSAGE_CHILDREN).wrap_err("getrusage(RUSAGE_CHILDREN)")?;
-    let user = duration_of(usage.user_time());
-    let system = duration_of(usage.system_time());
-    // `ru_maxrss` is in kibibytes on Linux and in bytes on macOS.
-    let peak_kib = u64::try_from(usage.max_rss()).unwrap_or(0);
-    let peak_rss_bytes = if cfg!(target_os = "macos") {
-        peak_kib
-    } else {
-        peak_kib * 1024
-    };
+            let usage =
+                getrusage(UsageWho::RUSAGE_CHILDREN).wrap_err("getrusage(RUSAGE_CHILDREN)")?;
+            let user = duration_of(usage.user_time());
+            let system = duration_of(usage.system_time());
+            // `ru_maxrss` is in kibibytes on Linux and in bytes on macOS.
+            let peak_kib = u64::try_from(usage.max_rss()).unwrap_or(0);
+            let peak_rss_bytes = if cfg!(target_os = "macos") {
+                peak_kib
+            } else {
+                peak_kib * 1024
+            };
 
-    let measured = MeasuredCost {
-        cpu_seconds: user + system,
-        peak_rss_bytes,
-        ok: status.success(),
-    };
-    println!(
-        "{}",
-        serde_json::to_string(&measured).wrap_err("rendering the measurement")?
-    );
-    Ok(())
+            let measured = MeasuredCost {
+                cpu_seconds: user + system,
+                peak_rss_bytes,
+                ok: status.success(),
+            };
+            println!(
+                "{}",
+                serde_json::to_string(&measured).wrap_err("rendering the measurement")?
+            );
+            Ok(())
+        }
+        _ => {
+            let _ = command;
+            bail!(
+                "measuring CPU time and peak resident set size needs getrusage, which this \
+                 platform does not provide; run the benchmark on Linux or macOS"
+            )
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -592,15 +606,6 @@ fn duration_of(time: nix::sys::time::TimeVal) -> f64 {
     )]
     let micros = time.num_microseconds() as f64;
     micros / 1_000_000.0
-}
-
-#[cfg(not(unix))]
-pub(crate) fn measure_child(command: &[String]) -> eyre::Result<()> {
-    let _ = command;
-    bail!(
-        "measuring CPU time and peak resident set size needs getrusage, which this platform does \
-         not provide; run the benchmark on Linux or macOS"
-    )
 }
 
 #[cfg(test)]
@@ -637,10 +642,10 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
+    #[test_util::test]
     fn the_measurement_runner_survives_the_on_disk_binary_being_replaced() {
         assert_eq!(
-            super::measuring_runner(),
+            super::measuring_runner()?,
             std::path::Path::new("/proc/self/exe")
         );
     }

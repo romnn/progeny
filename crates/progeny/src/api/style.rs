@@ -52,6 +52,7 @@ impl Location {
 
 /// A serialization style OpenAPI names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(test, derive(strum::VariantArray))]
 pub(crate) enum Style {
     Form,
     Simple,

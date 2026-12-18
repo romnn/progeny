@@ -636,10 +636,11 @@ fn fetch_all(specs: &[Spec], refresh: bool) -> eyre::Result<()> {
     // A pinned document can always be fetched again, so one that could not be is a broken pin,
     // and the gates must not run without it.
     if !pinned_failed.is_empty() {
-        bail!(
-            "could not fetch pinned documents:\n  {}",
+        bail!(indoc::formatdoc! {"
+            could not fetch pinned documents:
+              {}",
             pinned_failed.join("\n  ")
-        );
+        });
     }
     Ok(())
 }

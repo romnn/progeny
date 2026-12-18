@@ -31,6 +31,16 @@ zig = "latest"
 # only builds, lints and briefly fuzzes them. No prebuilt backend publishes it.
 "cargo:cargo-fuzz" = "latest"
 
+# Source lints
+ast-grep = "latest"
+
+[tools."github:romnn/ast-grep-rules"]
+version = "latest"
+minimum_release_age = "0"
+# Copies the named packs into .ast-grep/shared on every `mise install` and `mise upgrade`.
+postinstall.when = "always"
+postinstall.run = 'sh "$MISE_TOOL_INSTALL_PATH/install" rust'
+
 [settings]
 lockfile = true
 lockfile_platforms = [

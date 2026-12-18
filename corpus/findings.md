@@ -1557,8 +1557,8 @@ layer's; the normalizer's subschema lists are compared outright against the mode
 every `support::…` path the renderers spell is resolved against the shipped module's actual
 items; the two `Style` enums are bridged by an exhaustive match instead of a string table, and
 the shipped table's wildcard arms are spelled out so a new style cannot silently encode as
-`form`; `BreakageClass::ALL` is grounded in serde's own variant list and the catalogue iterates
-it instead of parsing an error message; and the harness gates share one document-selection with
+`form`; the tests take `BreakageClass`'s variants from the derived `VARIANTS` list, which cannot
+miss one, and the catalogue iterates it instead of parsing an error message; and the harness gates share one document-selection with
 one refusal — the payloads gate could previously exit green having checked zero documents when
 the cache was missing.
 

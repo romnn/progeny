@@ -107,17 +107,17 @@ fn preserved_presence_distinguishes_omit_null_and_value_on_the_wire() {
     let (omitted_left, omitted_right) = both(r#"{"required":"a"}"#)?
         .map_err(|(left, right)| eyre::eyre!("both refused omission: {left} / {right}"))?;
     assert_eq!(omitted_left, omitted_right);
-    assert!(!omitted_left.contains("\"clearable\""), "{omitted_left}");
+    assert!(!omitted_left.contains(r#""clearable""#), "{omitted_left}");
 
     let (null_left, null_right) = both(r#"{"required":"a","clearable":null}"#)?
         .map_err(|(left, right)| eyre::eyre!("both refused null: {left} / {right}"))?;
     assert_eq!(null_left, null_right);
-    assert!(null_left.contains("\"clearable\":null"), "{null_left}");
+    assert!(null_left.contains(r#""clearable":null"#), "{null_left}");
 
     let (value_left, value_right) = both(r#"{"required":"a","clearable":"set"}"#)?
         .map_err(|(left, right)| eyre::eyre!("both refused a value: {left} / {right}"))?;
     assert_eq!(value_left, value_right);
-    assert!(value_left.contains("\"clearable\":\"set\""), "{value_left}");
+    assert!(value_left.contains(r#""clearable":"set""#), "{value_left}");
 }
 
 #[test_util::test]
@@ -129,8 +129,8 @@ fn a_declared_default_is_applied_by_neither() {
     // the way in means writing it on the way out, which turns "the caller said nothing" into "the
     // caller said 20" — a different request, sent silently. Both renderings decline, and the value
     // is stated in the member's documentation instead.
-    assert!(!left.contains("\"limit\""), "{left}");
-    assert!(!right.contains("\"limit\""), "{right}");
+    assert!(!left.contains(r#""limit""#), "{left}");
+    assert!(!right.contains(r#""limit""#), "{right}");
 }
 
 #[test_util::test]
@@ -138,7 +138,7 @@ fn a_member_written_under_its_wire_name_is_read_by_both() {
     let (left, right) = both(r#"{"required":"a","wireName":false}"#)?
         .map_err(|(left, right)| eyre::eyre!("both refused it: {left} / {right}"))?;
     assert_eq!(left, right);
-    assert!(left.contains("\"wireName\":false"), "{left}");
+    assert!(left.contains(r#""wireName":false"#), "{left}");
 }
 
 #[test_util::test]
@@ -318,8 +318,8 @@ fn every_combination_of_presence_agrees() {
             let state = (mask / divisor) % 3;
             divisor *= 3;
             match state {
-                0 => members.push(format!("\"{name}\":{}", values[0])),
-                1 => members.push(format!("\"{name}\":{}", values[1])),
+                0 => members.push(format!(r#""{name}":{}"#, values[0])),
+                1 => members.push(format!(r#""{name}":{}"#, values[1])),
                 _ => {}
             }
         }

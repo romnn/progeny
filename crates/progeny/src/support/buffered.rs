@@ -1793,6 +1793,9 @@ impl fmt::Display for NotText {
     }
 }
 
+// The derive would make a types crate that ships this file and has no error type of its own
+// declare `thiserror` for this one.
+// ast-grep-ignore: prefer-thiserror
 impl std::error::Error for NotText {}
 
 impl serde::ser::Error for NotText {
@@ -2298,7 +2301,7 @@ mod tests {
     #[test_util::test]
     fn a_float_survives_the_buffered_path_under_arbitrary_precision() {
         let captured: Content =
-            serde_json::from_str("{\"amount\": 1.5, \"count\": 3, \"big\": 18446744073709551615}")?;
+            serde_json::from_str(r#"{"amount": 1.5, "count": 3, "big": 18446744073709551615}"#)?;
         let Content::Map(members) = captured else {
             eyre::bail!("a JSON object captures as a map");
         };

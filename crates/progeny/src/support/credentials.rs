@@ -355,7 +355,7 @@ mod tests {
                 .map(HeaderValue::as_bytes),
             Some(&b"explicit"[..])
         );
-        assert!(!format!("{key_only:?}").contains("\"key\""));
+        assert!(!format!("{key_only:?}").contains(r#""key""#));
     }
 
     /// A query key joins the query string unless a parameter of its name is already there.

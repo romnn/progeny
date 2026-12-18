@@ -620,7 +620,7 @@ mod tests {
         let resolved: Vec<&str> = lockfile
             .lines()
             .zip(lockfile.lines().skip(1))
-            .filter(|(name, _)| *name == "name = \"matchit\"")
+            .filter(|(name, _)| *name == r#"name = "matchit""#)
             .map(|(_, version)| version)
             .collect();
         assert_eq!(
