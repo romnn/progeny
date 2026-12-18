@@ -63,11 +63,11 @@ impl Rejection {
     /// describe. Deliberately not `422` for the body cases — that status is a convention some APIs
     /// keep and others do not, and picking it here would be progeny choosing a house style for
     /// somebody else's service. Overriding `on_rejection` is how a service that wants `422` gets it.
-    #[must_use]
     // Every variant answers the same number today, which is the whole point of the doc comment
     // above: `422` is a house style and progeny does not have one. Kept as a method rather than the
     // associated function clippy suggests because it is public API in the generated crate, where
     // `rejection.status()` is what a service overriding `on_rejection` will reach for.
+    #[must_use]
     pub fn status(&self) -> u16 {
         match self {
             Self::MissingParameter { .. }
@@ -406,7 +406,7 @@ mod tests {
         struct Filter {
             key: String,
         }
-        let arrived = json!(["{\"key\":\"a\"}"]);
+        let arrived = json!([r#"{"key":"a"}"#]);
         let parsed: Vec<Filter> = typed(arrived, &Reading::Items(&Reading::Spelled))?;
         assert_eq!(
             parsed,
@@ -415,8 +415,8 @@ mod tests {
             }]
         );
 
-        let stays_text: String = typed(json!("{\"key\":\"a\"}"), &Reading::Keep)?;
-        assert_eq!(stays_text, "{\"key\":\"a\"}");
+        let stays_text: String = typed(json!(r#"{"key":"a"}"#), &Reading::Keep)?;
+        assert_eq!(stays_text, r#"{"key":"a"}"#);
     }
 
     #[test_util::test]
@@ -503,13 +503,13 @@ mod tests {
         // And a string that spells an object is a string. Re-reading it would invent a shape out
         // of the parameter's contents.
         let text: String = read(
-            Ok::<_, Infallible>(Some(json!("{\"a\":1}"))),
+            Ok::<_, Infallible>(Some(json!(r#"{"a":1}"#))),
             "filter",
             true,
             "listPets",
             &Reading::Keep,
         )?;
-        assert_eq!(text, "{\"a\":1}");
+        assert_eq!(text, r#"{"a":1}"#);
     }
 
     #[test_util::test]
@@ -615,7 +615,7 @@ mod tests {
         assert_eq!(pair, ("9".to_owned(), 4));
         // A tuple written as one JSON text is parsed once and not read any further.
         let pair: (String, i64) = typed(
-            json!("[\"9\",4]"),
+            json!(r#"["9",4]"#),
             &Reading::Tuple(&[Reading::Keep, Reading::Spelled]),
         )?;
         assert_eq!(pair, ("9".to_owned(), 4));

@@ -574,15 +574,18 @@ mod tests {
 
     #[test]
     fn an_emitted_workspace_is_not_given_a_second_workspace_table() {
-        let manifest = indoc::indoc! {"
+        let manifest = indoc::indoc! {r#"
             [workspace]
-            members = [\"types\"]
-        "};
+            members = ["types"]
+        "#};
         assert_eq!(super::detached_manifest(manifest), manifest);
         assert_eq!(
-            super::detached_manifest("[package]\nname = \"api\"\n")
-                .matches("[workspace]")
-                .count(),
+            super::detached_manifest(indoc::indoc! {r#"
+                [package]
+                name = "api"
+            "#})
+            .matches("[workspace]")
+            .count(),
             1
         );
     }

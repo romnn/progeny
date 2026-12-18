@@ -184,7 +184,12 @@ impl server::Api for Double {
                     );
                 }
                 server::ShowPetByIdOkHeaders {
-                    x_pet_note: Some("first line\nsecond line".to_owned()),
+                    x_pet_note: Some(
+                        indoc::indoc! {"
+                            first line
+                            second line"}
+                        .to_owned(),
+                    ),
                     raw,
                 }
             }
@@ -395,7 +400,12 @@ impl server::Api for Double {
     async fn download_text(&self, _context: ()) -> server::DownloadTextResponse {
         server::DownloadTextResponse::Ok {
             headers: Default::default(),
-            body: Box::new("plain text\nthat is not JSON".to_owned()),
+            body: Box::new(
+                indoc::indoc! {"
+                    plain text
+                    that is not JSON"}
+                .to_owned(),
+            ),
         }
     }
 
@@ -734,7 +744,9 @@ async fn raw_serving() -> eyre::Result<client::Client> {
             get(|| async {
                 (
                     [(CONTENT_TYPE, "text/plain")],
-                    "plain text\nthat is not JSON",
+                    indoc::indoc! {"
+                        plain text
+                        that is not JSON"},
                 )
             }),
         )
@@ -1123,7 +1135,7 @@ async fn a_multipart_body_survives_the_round_trip() {
     assert_eq!(seen.photo_file.as_deref(), Some("not really a png"));
     assert_eq!(seen.photo_note.as_deref(), Some("a note"));
     // A union of strings arrives as the string it was sent as, although its text spells a number.
-    assert_eq!(seen.photo_subject.as_deref(), Some("Text(\"123\")"));
+    assert_eq!(seen.photo_subject.as_deref(), Some(r#"Text("123")"#));
     // A string sent as the JSON its encoding declares arrives as the string, unquoted.
     assert_eq!(
         seen.photo_label,
@@ -1154,7 +1166,7 @@ async fn a_schema_also_sent_as_json_still_uploads_a_file() {
 
     // The JSON body keeps the schema's own type, and the caller's string arrives verbatim rather
     // than as an upload object.
-    let text = "a file id, not \"bytes\": file-123";
+    let text = r#"a file id, not "bytes": file-123"#;
     client
         .attach_json(client::AttachJsonParams {
             body: types::Attachment {
@@ -1222,7 +1234,7 @@ async fn a_string_is_sent_as_text_or_as_the_json_its_encoding_declares() {
         .note
         .ok_or_eyre("the raw server answers the body")?;
     let part = |name: &str| {
-        let marker = format!("name=\"{name}\"");
+        let marker = format!(r#"name="{name}""#);
         body.split("--")
             .find(|section| section.contains(&marker))
             .ok_or_eyre("the raw server saw the part")
@@ -1271,7 +1283,7 @@ async fn a_string_is_sent_as_text_or_as_the_json_its_encoding_declares() {
         .ok_or_eyre("the raw server answers the body")?;
     let label = body
         .split("--")
-        .find(|section| section.contains("name=\"label\""))
+        .find(|section| section.contains(r#"name="label""#))
         .ok_or_eyre("the raw server saw the null part")?;
     assert!(
         label
@@ -1316,7 +1328,12 @@ async fn the_client_reads_non_json_response_bodies_from_the_raw_wire() {
     assert_eq!(bytes, [0, 255, b'{', b'\n']);
 
     let text = client.download_text().send().await?.into_value();
-    assert_eq!(text, "plain text\nthat is not JSON");
+    assert_eq!(
+        text,
+        indoc::indoc! {"
+            plain text
+            that is not JSON"}
+    );
 }
 
 /// The Hypofy case: a payload the description no longer matches decodes as far as it allows,
@@ -1390,22 +1407,22 @@ async fn a_drifted_response_decodes_as_far_as_it_can_and_says_what_it_tolerated(
     assert!(matches!(error, client::Error::Decode(_)), "{error:?}");
 
     // The same read type through plain serde: the same value, without the report.
-    let parsed: types::read::Pet = serde_json::from_str("{\"id\": 4, \"extra\": true}")?;
+    let parsed: types::read::Pet = serde_json::from_str(r#"{"id": 4, "extra": true}"#)?;
     assert_eq!(parsed.id, Some(4));
     assert_eq!(parsed.name, None);
     assert_eq!(parsed.extra.get("extra"), Some(&serde_json::json!(true)));
     // And written back as it arrived: no invented `null` for what was missing.
-    assert_eq!(serde_json::to_string(&parsed)?, "{\"id\":4,\"extra\":true}");
+    assert_eq!(serde_json::to_string(&parsed)?, r#"{"id":4,"extra":true}"#);
 
     // And with the report kept, outside a client: keyed at the type the payload is.
-    let decoded = types::Decoded::<types::read::Pet>::from_json("{\"id\": 4, \"extra\": true}")?;
+    let decoded = types::Decoded::<types::read::Pet>::from_json(r#"{"id": 4, "extra": true}"#)?;
     assert_eq!(decoded.value.id, Some(4));
     assert_eq!(decoded.degradations.root(), types::read::Pet::SITE);
     assert!(decoded.is_degraded(), "an undeclared member is drift");
     assert!(decoded.degradations.touches(types::read::Pet::SITE));
     // A list of them is keyed at the element type, and a body that goes on after its value is
     // not a JSON document whichever way it is read.
-    let page = types::Decoded::<Vec<types::read::Pet>>::from_json("[{\"id\": 4}]")?;
+    let page = types::Decoded::<Vec<types::read::Pet>>::from_json(r#"[{"id": 4}]"#)?;
     assert_eq!(page.degradations.root(), types::read::Pet::SITE);
     assert!(types::Decoded::<types::read::Pet>::from_json("{} tail").is_err());
 }
@@ -1511,7 +1528,12 @@ async fn the_server_writes_declared_non_json_bodies_and_content_types() {
         text.headers().get(reqwest::header::CONTENT_TYPE),
         Some(&reqwest::header::HeaderValue::from_static("text/plain"))
     );
-    assert_eq!(text.text().await?, "plain text\nthat is not JSON");
+    assert_eq!(
+        text.text().await?,
+        indoc::indoc! {"
+            plain text
+            that is not JSON"}
+    );
 }
 
 /// A binary body streams: a stream of chunks arrives whole with the declared header and no
@@ -2391,7 +2413,7 @@ async fn truncating_serving(status: u16, body: &'static str) -> eyre::Result<cli
 #[test_util::test]
 async fn a_body_that_breaks_off_is_a_failed_read_rather_than_a_bad_payload() {
     // Read whole, with a query key the error must not carry.
-    let client = truncating_serving(200, "{\"id\": 7, \"name\": \"Rex\"}")
+    let client = truncating_serving(200, r#"{"id": 7, "name": "Rex"}"#)
         .await?
         .with_query_key("s3cret")
         .with_cookie_key("c");
@@ -2430,7 +2452,7 @@ async fn a_body_that_breaks_off_is_a_failed_read_rather_than_a_bad_payload() {
     assert!(matches!(error, client::Error::BodyRead(_)), "{error:?}");
 
     // A declared error status reads its body the same way, and keeps its own status.
-    let client = truncating_serving(409, "{\"code\": 409, \"message\": \"conflict\"}").await?;
+    let client = truncating_serving(409, r#"{"code": 409, "message": "conflict"}"#).await?;
     let error = client
         .typed_errors(client::TypedErrorsParams {
             kind: "conflict".to_owned(),
@@ -2484,7 +2506,7 @@ async fn no_error_names_the_url_it_requested() {
     assert_hidden(&error, &[secret]);
 
     // A body that breaks off after its status.
-    let client = truncating_serving(200, "{\"id\": 7, \"name\": \"Rex\"}").await?;
+    let client = truncating_serving(200, r#"{"id": 7, "name": "Rex"}"#).await?;
     let error = client
         .show_pet_by_id(client::ShowPetByIdParams {
             pet_id: secret.to_owned(),

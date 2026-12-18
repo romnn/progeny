@@ -888,8 +888,8 @@ mod tests {
         .to_string();
         assert!(both.contains("ResponseValue"), "{both}");
         assert!(both.contains("Rejection"), "{both}");
-        assert!(both.contains("cfg (feature = \"client\")"), "{both}");
-        assert!(both.contains("cfg (feature = \"server\")"), "{both}");
+        assert!(both.contains(r#"cfg (feature = "client")"#), "{both}");
+        assert!(both.contains(r#"cfg (feature = "server")"#), "{both}");
 
         let calling = super::tokens(
             true,

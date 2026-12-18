@@ -1387,397 +1387,396 @@ fn continued(line: &str, prefix: &str) -> String {
 }
 
 #[cfg(test)]
-mod doc_tests {
-    use super::wrap;
+mod tests {
+    mod doc {
+        use super::super::wrap;
 
-    fn normalized(text: &str) -> String {
-        wrap(text).join("\n")
-    }
+        fn normalized(text: &str) -> String {
+            wrap(text).join("\n")
+        }
 
-    #[test]
-    fn a_lazy_list_continuation_is_written_out() {
-        // `posthog`: a parenthesis wraps onto a line starting `+ `, which markdown reads as a list
-        // item — and every line after it as a lazy continuation of one.
-        let found = normalized(indoc::indoc! {"
-            ask the janitor to seal it (the janitor returns the sha
-            + the spec it derived), then stamp the
-            row. No rollback."
-        });
-        assert_eq!(
-            found,
-            indoc::indoc! {"
+        #[test]
+        fn a_lazy_list_continuation_is_written_out() {
+            // `posthog`: a parenthesis wraps onto a line starting `+ `, which markdown reads as a list
+            // item — and every line after it as a lazy continuation of one.
+            let found = normalized(indoc::indoc! {"
                 ask the janitor to seal it (the janitor returns the sha
                 + the spec it derived), then stamp the
-                  row. No rollback."
-            }
-        );
-    }
+                row. No rollback."
+            });
+            assert_eq!(
+                found,
+                indoc::indoc! {"
+                    ask the janitor to seal it (the janitor returns the sha
+                    + the spec it derived), then stamp the
+                      row. No rollback."
+                }
+            );
+        }
 
-    #[test]
-    fn an_overindented_list_continuation_is_pulled_back_to_its_content() {
-        // The same rule from the other side: the continuation belongs at the item's content
-        // column, whether the vendor wrote too little indentation or too much.
-        let found = normalized(indoc::indoc! {"
-            * If part index is included: the file matching the index (as ordered
-                by key) is downloaded."
-        });
-        assert_eq!(
-            found,
-            indoc::indoc! {"
+        #[test]
+        fn an_overindented_list_continuation_is_pulled_back_to_its_content() {
+            // The same rule from the other side: the continuation belongs at the item's content
+            // column, whether the vendor wrote too little indentation or too much.
+            let found = normalized(indoc::indoc! {"
                 * If part index is included: the file matching the index (as ordered
-                  by key) is downloaded."
-            }
-        );
-    }
+                    by key) is downloaded."
+            });
+            assert_eq!(
+                found,
+                indoc::indoc! {"
+                    * If part index is included: the file matching the index (as ordered
+                      by key) is downloaded."
+                }
+            );
+        }
 
-    #[test]
-    fn a_lazy_quote_continuation_gets_its_marker() {
-        // `okta` writes deprecation notices as blockquotes whose second line drops the `>`.
-        let found = normalized(indoc::indoc! {"
-            > **Note:** This property isn't supported.
-            See the deprecation notice."
-        });
-        assert_eq!(
-            found,
-            indoc::indoc! {"
+        #[test]
+        fn a_lazy_quote_continuation_gets_its_marker() {
+            // `okta` writes deprecation notices as blockquotes whose second line drops the `>`.
+            let found = normalized(indoc::indoc! {"
                 > **Note:** This property isn't supported.
-                > See the deprecation notice."
-            }
-        );
-    }
+                See the deprecation notice."
+            });
+            assert_eq!(
+                found,
+                indoc::indoc! {"
+                    > **Note:** This property isn't supported.
+                    > See the deprecation notice."
+                }
+            );
+        }
 
-    #[test]
-    fn a_blank_line_ends_the_block_rather_than_capturing_what_follows() {
-        // Lazy continuation is a within-paragraph rule. Indenting past a blank line would move a
-        // new paragraph *into* the list, which changes what the document says.
-        let found = normalized(indoc::indoc! {"
-            * an item
-
-            A new paragraph."
-        });
-        assert_eq!(
-            found,
-            indoc::indoc! {"
+        #[test]
+        fn a_blank_line_ends_the_block_rather_than_capturing_what_follows() {
+            // Lazy continuation is a within-paragraph rule. Indenting past a blank line would move a
+            // new paragraph *into* the list, which changes what the document says.
+            let found = normalized(indoc::indoc! {"
                 * an item
 
                 A new paragraph."
-            }
-        );
-    }
+            });
+            assert_eq!(
+                found,
+                indoc::indoc! {"
+                    * an item
 
-    #[test]
-    fn fenced_code_is_left_exactly_as_written() {
-        // Inside a fence, indentation is content.
-        let found = normalized(indoc::indoc! {"
-            * an item
-            ```
-            not   a continuation
-                indented on purpose
-            ```
-            tail"
-        });
-        assert_eq!(
-            found,
-            indoc::indoc! {"
+                    A new paragraph."
+                }
+            );
+        }
+
+        #[test]
+        fn fenced_code_is_left_exactly_as_written() {
+            // Inside a fence, indentation is content.
+            let found = normalized(indoc::indoc! {"
                 * an item
                 ```
                 not   a continuation
                     indented on purpose
                 ```
                 tail"
-            }
-        );
-    }
+            });
+            assert_eq!(
+                found,
+                indoc::indoc! {"
+                    * an item
+                    ```
+                    not   a continuation
+                        indented on purpose
+                    ```
+                    tail"
+                }
+            );
+        }
 
-    #[test]
-    fn tabs_become_spaces_because_rustdoc_does_not_define_their_width() {
-        assert_eq!(normalized("a\tb"), "a   b");
-        // Expanded before anything measures a column, so a tab-indented line is four columns in
-        // relative to its neighbours — and four columns in from a neighbour at zero, not from
-        // nothing, which is why this needs a second line to be a test of indentation at all.
-        assert_eq!(
-            normalized(indoc::indoc! {"
-                prose
+        #[test]
+        fn tabs_become_spaces_because_rustdoc_does_not_define_their_width() {
+            assert_eq!(normalized("a\tb"), "a   b");
+            // Expanded before anything measures a column, so a tab-indented line is four columns in
+            // relative to its neighbours — and four columns in from a neighbour at zero, not from
+            // nothing, which is why this needs a second line to be a test of indentation at all.
+            assert_eq!(
+                normalized(indoc::indoc! {"
+                    prose
 
-                \tindented"
-            }),
-            indoc::indoc! {"
-                prose
+                    \tindented"
+                }),
+                indoc::indoc! {"
+                    prose
 
-                    indented"
-            }
-        );
-    }
+                        indented"
+                }
+            );
+        }
 
-    #[test]
-    fn what_only_looks_like_a_list_is_left_alone() {
-        // Emphasis, a horizontal rule and a sentence that opens with a number all start with a
-        // list marker's first character and none of them is a list.
-        assert_eq!(
-            normalized(indoc::indoc! {"
-                *emphasis*
-                continues"
-            }),
-            indoc::indoc! {"
-                *emphasis*
-                continues"
-            }
-        );
-        assert_eq!(
-            normalized(indoc::indoc! {"
-                ---
-                continues"
-            }),
-            indoc::indoc! {"
-                ---
-                continues"
-            }
-        );
-        assert_eq!(
-            normalized(indoc::indoc! {"
-                2024 was the year
-                it changed"
-            }),
-            indoc::indoc! {"
-                2024 was the year
-                it changed"
-            }
-        );
-    }
+        #[test]
+        fn what_only_looks_like_a_list_is_left_alone() {
+            // Emphasis, a horizontal rule and a sentence that opens with a number all start with a
+            // list marker's first character and none of them is a list.
+            assert_eq!(
+                normalized(indoc::indoc! {"
+                    *emphasis*
+                    continues"
+                }),
+                indoc::indoc! {"
+                    *emphasis*
+                    continues"
+                }
+            );
+            assert_eq!(
+                normalized(indoc::indoc! {"
+                    ---
+                    continues"
+                }),
+                indoc::indoc! {"
+                    ---
+                    continues"
+                }
+            );
+            assert_eq!(
+                normalized(indoc::indoc! {"
+                    2024 was the year
+                    it changed"
+                }),
+                indoc::indoc! {"
+                    2024 was the year
+                    it changed"
+                }
+            );
+        }
 
-    #[test]
-    fn an_indented_code_block_under_a_list_item_keeps_its_indentation() {
-        // Four past the content column *and* after a blank line, which is what makes it code.
-        // Without the blank line it is a continuation of the item's paragraph, because an indented
-        // code block cannot interrupt one — see `paragraph_doc_tests`, and `langsmith`, where
-        // rustdoc says so out loud.
-        let found = normalized(indoc::indoc! {"
-            * an item
-
-                  code, four past the content column"
-        });
-        assert_eq!(
-            found,
-            indoc::indoc! {"
+        #[test]
+        fn an_indented_code_block_under_a_list_item_keeps_its_indentation() {
+            // Four past the content column *and* after a blank line, which is what makes it code.
+            // Without the blank line it is a continuation of the item's paragraph, because an indented
+            // code block cannot interrupt one — see `paragraph_doc`, and `langsmith`, where
+            // rustdoc says so out loud.
+            let found = normalized(indoc::indoc! {"
                 * an item
 
                       code, four past the content column"
-            }
-        );
+            });
+            assert_eq!(
+                found,
+                indoc::indoc! {"
+                    * an item
+
+                          code, four past the content column"
+                }
+            );
+        }
     }
-}
 
-#[cfg(test)]
-mod nested_doc_tests {
-    use super::wrap;
+    mod nested_doc {
+        use super::super::wrap;
 
-    #[test]
-    fn a_sub_item_is_read_against_its_parent_rather_than_column_zero() {
-        // `orb` writes a sub-item at column 4 under an item whose content starts at column 2.
-        // Read absolutely that is an indented code block; read against its parent it is a list.
-        // The first reading flattens the sub-item and strands its own continuation above it.
-        let found = wrap(indoc::indoc! {"
-            - outer item wrapping
-              its continuation:
-                - inner item wrapping
-                  its continuation."
-        })
-        .join("\n");
-        assert_eq!(
-            found,
-            indoc::indoc! {"
+        #[test]
+        fn a_sub_item_is_read_against_its_parent_rather_than_column_zero() {
+            // `orb` writes a sub-item at column 4 under an item whose content starts at column 2.
+            // Read absolutely that is an indented code block; read against its parent it is a list.
+            // The first reading flattens the sub-item and strands its own continuation above it.
+            let found = wrap(indoc::indoc! {"
                 - outer item wrapping
                   its continuation:
                     - inner item wrapping
                       its continuation."
-            }
-        );
-    }
+            })
+            .join("\n");
+            assert_eq!(
+                found,
+                indoc::indoc! {"
+                    - outer item wrapping
+                      its continuation:
+                        - inner item wrapping
+                          its continuation."
+                }
+            );
+        }
 
-    #[test]
-    fn a_lazy_line_under_a_sub_item_lines_up_with_the_sub_item() {
-        let found = wrap(indoc::indoc! {"
-            - outer
-                - inner item wrapping
-            its lazy continuation."
-        })
-        .join("\n");
-        assert_eq!(
-            found,
-            indoc::indoc! {"
+        #[test]
+        fn a_lazy_line_under_a_sub_item_lines_up_with_the_sub_item() {
+            let found = wrap(indoc::indoc! {"
                 - outer
                     - inner item wrapping
-                      its lazy continuation."
-            }
-        );
-    }
-}
-
-#[cfg(test)]
-mod unindent_doc_tests {
-    use super::wrap;
-
-    #[test]
-    fn a_description_indented_throughout_is_read_the_way_rustdoc_reads_it() {
-        // `sentry` writes descriptions indented twelve columns from end to end. Measured against
-        // column zero every line is an indented code block; rustdoc removes the shared indentation
-        // first and sees list items with a lazy continuation, and rustdoc is the one that warns.
-        let input = indoc::formatdoc! {"
-            {indent}- `comparisonDelta`: the comparison delta, in minutes.
-            {indent}For example, 3600 compares against data one hour ago.",
-            indent = "            "
-        };
-        let found = wrap(&input).join("\n");
-        assert_eq!(
-            found,
-            indoc::indoc! {"
-                - `comparisonDelta`: the comparison delta, in minutes.
-                  For example, 3600 compares against data one hour ago."
-            }
-        );
+                its lazy continuation."
+            })
+            .join("\n");
+            assert_eq!(
+                found,
+                indoc::indoc! {"
+                    - outer
+                        - inner item wrapping
+                          its lazy continuation."
+                }
+            );
+        }
     }
 
-    #[test]
-    fn removing_the_shared_indent_keeps_every_relative_indent() {
-        // Only what *every* line shares comes off, so a nested item stays nested and a genuine
-        // code block stays a code block.
-        let input = indoc::formatdoc! {"
-            {indent}Prose.
+    mod unindent_doc {
+        use super::super::wrap;
 
-            {indent}- an item
+        #[test]
+        fn a_description_indented_throughout_is_read_the_way_rustdoc_reads_it() {
+            // `sentry` writes descriptions indented twelve columns from end to end. Measured against
+            // column zero every line is an indented code block; rustdoc removes the shared indentation
+            // first and sees list items with a lazy continuation, and rustdoc is the one that warns.
+            let input = indoc::formatdoc! {"
+                {indent}- `comparisonDelta`: the comparison delta, in minutes.
+                {indent}For example, 3600 compares against data one hour ago.",
+                indent = "            "
+            };
+            let found = wrap(&input).join("\n");
+            assert_eq!(
+                found,
+                indoc::indoc! {"
+                    - `comparisonDelta`: the comparison delta, in minutes.
+                      For example, 3600 compares against data one hour ago."
+                }
+            );
+        }
 
-            {indent}    code under it
+        #[test]
+        fn removing_the_shared_indent_keeps_every_relative_indent() {
+            // Only what *every* line shares comes off, so a nested item stays nested and a genuine
+            // code block stays a code block.
+            let input = indoc::formatdoc! {"
+                {indent}Prose.
 
-            {indent}Back to prose.",
-            indent = "  "
-        };
-        let found = wrap(&input).join("\n");
-        assert_eq!(
-            found,
-            indoc::indoc! {"
-                Prose.
+                {indent}- an item
 
-                - an item
+                {indent}    code under it
 
-                    code under it
+                {indent}Back to prose.",
+                indent = "  "
+            };
+            let found = wrap(&input).join("\n");
+            assert_eq!(
+                found,
+                indoc::indoc! {"
+                    Prose.
 
-                Back to prose."
-            }
-        );
+                    - an item
+
+                        code under it
+
+                    Back to prose."
+                }
+            );
+        }
+
+        #[test]
+        fn a_blank_line_shorter_than_the_shared_indent_survives() {
+            // A truly empty line has no indentation to contribute and must not be counted, or the
+            // shared indent is always zero and nothing is ever unindented.
+            let input = indoc::formatdoc! {"
+                {indent}first
+
+                {indent}second",
+                indent = "    "
+            };
+            let found = wrap(&input).join("\n");
+            assert_eq!(
+                found,
+                indoc::indoc! {"
+                    first
+
+                    second"
+                }
+            );
+        }
     }
 
-    #[test]
-    fn a_blank_line_shorter_than_the_shared_indent_survives() {
-        // A truly empty line has no indentation to contribute and must not be counted, or the
-        // shared indent is always zero and nothing is ever unindented.
-        let input = indoc::formatdoc! {"
-            {indent}first
+    mod paragraph_doc {
+        use super::super::wrap;
 
-            {indent}second",
-            indent = "    "
-        };
-        let found = wrap(&input).join("\n");
-        assert_eq!(
-            found,
-            indoc::indoc! {"
-                first
+        #[test]
+        fn a_second_paragraph_inside_a_list_item_keeps_the_item_open() {
+            // `okta` writes a list item, a blank line, a second paragraph still inside the item, and
+            // then wraps that paragraph lazily back to column zero. Treating the blank line as closing
+            // the *item* rather than the paragraph loses the indent for everything after it.
+            let found = wrap(indoc::indoc! {"
+                  * An optional filter. This is a rule.
+                    See the guide.
 
-                second"
-            }
-        );
-    }
-}
+                    Additionally, you can specify a key
+                you must supply when calling.
+                Each call."
+            })
+            .join("\n");
+            let expected = indoc::formatdoc! {"
+                {indent}* An optional filter. This is a rule.
+                {indent}  See the guide.
 
-#[cfg(test)]
-mod paragraph_doc_tests {
-    use super::wrap;
+                {indent}  Additionally, you can specify a key
+                {indent}  you must supply when calling.
+                {indent}  Each call.",
+                indent = "  "
+            };
+            assert_eq!(found, expected);
+        }
 
-    #[test]
-    fn a_second_paragraph_inside_a_list_item_keeps_the_item_open() {
-        // `okta` writes a list item, a blank line, a second paragraph still inside the item, and
-        // then wraps that paragraph lazily back to column zero. Treating the blank line as closing
-        // the *item* rather than the paragraph loses the indent for everything after it.
-        let found = wrap(indoc::indoc! {"
-              * An optional filter. This is a rule.
-                See the guide.
-
-                Additionally, you can specify a key
-            you must supply when calling.
-            Each call."
-        })
-        .join("\n");
-        let expected = indoc::formatdoc! {"
-            {indent}* An optional filter. This is a rule.
-            {indent}  See the guide.
-
-            {indent}  Additionally, you can specify a key
-            {indent}  you must supply when calling.
-            {indent}  Each call.",
-            indent = "  "
-        };
-        assert_eq!(found, expected);
-    }
-
-    #[test]
-    fn an_indented_code_block_cannot_interrupt_a_paragraph() {
-        // `langsmith` wraps a list item's prose onto a line indented twelve columns, under an item
-        // whose content starts at two. Read as a code block it is passed through and rustdoc then
-        // reads it as a list item at the wrong column; `CommonMark` says an indented code block
-        // cannot interrupt a paragraph, so it is a continuation and belongs at the item's content.
-        let found = wrap(indoc::indoc! {"
-            - examples: shared examples across all sessions
-                        with flat array of runs"
-        })
-        .join("\n");
-        assert_eq!(
-            found,
-            indoc::indoc! {"
+        #[test]
+        fn an_indented_code_block_cannot_interrupt_a_paragraph() {
+            // `langsmith` wraps a list item's prose onto a line indented twelve columns, under an item
+            // whose content starts at two. Read as a code block it is passed through and rustdoc then
+            // reads it as a list item at the wrong column; `CommonMark` says an indented code block
+            // cannot interrupt a paragraph, so it is a continuation and belongs at the item's content.
+            let found = wrap(indoc::indoc! {"
                 - examples: shared examples across all sessions
-                  with flat array of runs"
-            }
-        );
-    }
+                            with flat array of runs"
+            })
+            .join("\n");
+            assert_eq!(
+                found,
+                indoc::indoc! {"
+                    - examples: shared examples across all sessions
+                      with flat array of runs"
+                }
+            );
+        }
 
-    #[test]
-    fn a_code_block_after_a_blank_line_is_still_a_code_block() {
-        // The other side of the same rule, so the fix cannot quietly reflow real code.
-        let found = wrap(indoc::indoc! {"
-            Some prose.
-
-                fn main() {}
-                // still code"
-        })
-        .join("\n");
-        assert_eq!(
-            found,
-            indoc::indoc! {"
+        #[test]
+        fn a_code_block_after_a_blank_line_is_still_a_code_block() {
+            // The other side of the same rule, so the fix cannot quietly reflow real code.
+            let found = wrap(indoc::indoc! {"
                 Some prose.
 
                     fn main() {}
                     // still code"
-            }
-        );
-    }
+            })
+            .join("\n");
+            assert_eq!(
+                found,
+                indoc::indoc! {"
+                    Some prose.
 
-    #[test]
-    fn a_paragraph_that_leaves_the_item_closes_it() {
-        // The other half of the same rule: after the blank line, a line at column zero is a new
-        // paragraph outside the list, and indenting it into the item would change what it says.
-        let found = wrap(indoc::indoc! {"
-              * an item
+                        fn main() {}
+                        // still code"
+                }
+            );
+        }
 
-            Back to the body text.
-            Still the body text."
-        })
-        .join("\n");
-        assert_eq!(
-            found,
-            indoc::indoc! {"
+        #[test]
+        fn a_paragraph_that_leaves_the_item_closes_it() {
+            // The other half of the same rule: after the blank line, a line at column zero is a new
+            // paragraph outside the list, and indenting it into the item would change what it says.
+            let found = wrap(indoc::indoc! {"
                   * an item
 
                 Back to the body text.
                 Still the body text."
-            }
-        );
+            })
+            .join("\n");
+            assert_eq!(
+                found,
+                indoc::indoc! {"
+                      * an item
+
+                    Back to the body text.
+                    Still the body text."
+                }
+            );
+        }
     }
 }

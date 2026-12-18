@@ -224,7 +224,7 @@ pub(super) fn client_crate(
     let types = package_name(config, "types");
     let _ = writeln!(
         out,
-        "{types} = {{ path = \"../{types}\", version = \"={}\" }}",
+        r#"{types} = {{ path = "../{types}", version = "={}" }}"#,
         config.package.version
     );
     for line in baseline.dependencies() {
@@ -254,7 +254,7 @@ pub(super) fn server_crate(api: &ApiModel, config: &Config, baseline: &BaselineU
     let types = package_name(config, "types");
     let _ = writeln!(
         out,
-        "{types} = {{ path = \"../{types}\", version = \"={}\" }}",
+        r#"{types} = {{ path = "../{types}", version = "={}" }}"#,
         config.package.version
     );
     for line in baseline.dependencies() {
@@ -528,22 +528,21 @@ pub(super) fn crates_named(
 fn dependency_lines(named: LeafUse) -> Vec<String> {
     let mut lines = Vec::new();
     if named.chrono {
-        lines.push("chrono = { version = \"0.4\", features = [\"serde\"] }".to_owned());
+        lines.push(r#"chrono = { version = "0.4", features = ["serde"] }"#.to_owned());
     }
     if named.time {
         // Not `serde`: `support::Rfc3339` holds the value and reads and writes its text with these.
-        lines.push(
-            "time = { version = \"0.3\", features = [\"formatting\", \"parsing\"] }".to_owned(),
-        );
+        lines
+            .push(r#"time = { version = "0.3", features = ["formatting", "parsing"] }"#.to_owned());
     }
     if named.jiff {
-        lines.push("jiff = { version = \"0.2\", features = [\"serde\"] }".to_owned());
+        lines.push(r#"jiff = { version = "0.2", features = ["serde"] }"#.to_owned());
     }
     if named.uuid {
-        lines.push("uuid = { version = \"1\", features = [\"serde\"] }".to_owned());
+        lines.push(r#"uuid = { version = "1", features = ["serde"] }"#.to_owned());
     }
     if named.indexmap {
-        lines.push("indexmap = { version = \"2\", features = [\"serde\"] }".to_owned());
+        lines.push(r#"indexmap = { version = "2", features = ["serde"] }"#.to_owned());
     }
     lines
 }

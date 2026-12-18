@@ -15,6 +15,7 @@ use camino::Utf8PathBuf;
 use clap::Args as ClapArgs;
 use color_eyre::eyre::{self, ContextCompat, WrapErr, bail};
 use progeny::harness::Payload;
+use strum::VariantArray as _;
 
 use crate::bench::measure::{self, MeasuredCost, Sample};
 
@@ -72,15 +73,13 @@ struct Case {
     json: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::VariantArray)]
 enum Strategy {
     Derive,
     HandWritten,
 }
 
 impl Strategy {
-    const ALL: [Self; 2] = [Self::Derive, Self::HandWritten];
-
     fn slug(self) -> &'static str {
         match self {
             Self::Derive => "derive",
@@ -96,8 +95,9 @@ impl Strategy {
     }
 
     fn from_slug(slug: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
+        Self::VARIANTS
+            .iter()
+            .copied()
             .find(|strategy| strategy.slug() == slug)
     }
 }
@@ -282,7 +282,7 @@ pub fn run(args: &Args) -> eyre::Result<()> {
         source::DEEP_DEPTH,
     );
     if args.generate_only {
-        for strategy in Strategy::ALL {
+        for &strategy in Strategy::VARIANTS {
             for target in targets(&workload, strategy)? {
                 println!(
                     "  {}.{} → {}",
@@ -295,7 +295,7 @@ pub fn run(args: &Args) -> eyre::Result<()> {
         return Ok(());
     }
 
-    for strategy in Strategy::ALL {
+    for &strategy in Strategy::VARIANTS {
         for target in targets(&workload, strategy)? {
             let output = Command::new(&target.binary)
                 .output()
@@ -311,7 +311,7 @@ pub fn run(args: &Args) -> eyre::Result<()> {
     }
 
     let mut summaries: BTreeMap<Strategy, Summary> = BTreeMap::new();
-    let variants: Vec<&str> = Strategy::ALL
+    let variants: Vec<&str> = Strategy::VARIANTS
         .iter()
         .map(|strategy| strategy.slug())
         .collect();
@@ -476,7 +476,7 @@ fn prepare_subject(
     iterations: usize,
     targets: &mut BTreeMap<Strategy, Vec<Target>>,
 ) -> eyre::Result<()> {
-    for strategy in Strategy::ALL {
+    for &strategy in Strategy::VARIANTS {
         let mut config = base_config.clone();
         config.serde_impl = strategy.serde_impl();
         let output = progeny::generate(bytes, &config)
@@ -604,11 +604,12 @@ fn run_target(target: &Target) -> eyre::Result<(BinaryReport, MeasuredCost)> {
         }
     }
     let runtime = runtime.wrap_err_with(|| {
-        format!(
-            "{} produced no runtime report:\n{}",
+        indoc::formatdoc! {"
+            {} produced no runtime report:
+            {}",
             target.subject,
             stdout.trim()
-        )
+        }
     })?;
     let process: MeasuredCost =
         process.wrap_err_with(|| format!("{} produced no process report", target.subject))?;
@@ -629,7 +630,7 @@ fn targets(workload: &Workload, strategy: Strategy) -> eyre::Result<&[Target]> {
 fn report(workload: &Workload, summaries: &BTreeMap<Strategy, Summary>) {
     println!();
     println!("runtime measurements, one complete payload pass");
-    for strategy in Strategy::ALL {
+    for &strategy in Strategy::VARIANTS {
         let Some(summary) = summaries.get(&strategy) else {
             continue;
         };

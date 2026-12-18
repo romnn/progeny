@@ -634,6 +634,7 @@ pub enum Decoding {
 
 /// How to package the generated source.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(strum::VariantArray))]
 #[serde(rename_all = "kebab-case")]
 pub enum Packaging {
     /// A complete crate: a manifest and a `src` tree.
@@ -1173,7 +1174,7 @@ mod tests {
 
     #[test_util::test]
     fn an_unsupported_knob_is_a_config_error_not_a_silent_no_op() {
-        let error = toml::from_str::<Config>("attribute = \"#[serde(skip)]\"")
+        let error = toml::from_str::<Config>(r##"attribute = "#[serde(skip)]""##)
             .err()
             .ok_or_eyre("the test expects this operation to fail")?;
         assert!(error.to_string().contains("unknown field"), "{error}");
@@ -1377,7 +1378,7 @@ mod tests {
                 "`{path}` must be refused"
             );
         }
-        for feature in ["", "-fixtures", "has space", "quote\""] {
+        for feature in ["", "-fixtures", "has space", r#"quote""#] {
             assert!(
                 validity(rule("Fixture", Some(feature)), super::Packaging::Module).is_err(),
                 "`{feature}` must be refused"

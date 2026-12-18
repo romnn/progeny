@@ -46,6 +46,9 @@ thiserror.workspace = true
 axum.workspace = true
 color-eyre.workspace = true
 reqwest.workspace = true
+# The tests sweep every diagnostic class and every packaging. Only the tests derive the variant
+# lists, so the derive stays out of the dependencies a consumer's build compiles.
+strum.workspace = true
 test-util.workspace = true
 # The one crate the shipped `support/rfc3339.rs` names, so that file compiles and is tested here too.
 time.workspace = true

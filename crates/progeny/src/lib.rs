@@ -233,14 +233,15 @@ mod tests {
 
     const PETSTORE: &[u8] = include_bytes!("../../../corpus/specs/petstore-31.yaml");
 
-    const PRESENCE_SPEC: &[u8] = br#"{
-        "openapi": "3.1.0",
-        "paths": {},
-        "components": {"schemas": {"Patch": {
-            "type": "object",
-            "properties": {"nickname": {"type": "string"}}
-        }}}
-    }"#;
+    const PRESENCE_SPEC: &[u8] = indoc::indoc! {br#"
+        {
+            "openapi": "3.1.0",
+            "paths": {},
+            "components": {"schemas": {"Patch": {
+                "type": "object",
+                "properties": {"nickname": {"type": "string"}}
+            }}}
+        }"#};
 
     #[test_util::test]
     fn a_package_name_or_version_rendering_cannot_survive_is_rejected_up_front() {

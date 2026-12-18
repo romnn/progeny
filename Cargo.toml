@@ -128,3 +128,5 @@ nix = { version = "0.32.0", features = ["resource"] }
 rayon = "1"
 # The global allocator of the CLI's musl release binaries.
 mimalloc = "0"
+# Derives the list of an enum's variants, so a list that has to name every one cannot miss one.
+strum = { version = "0.28", features = ["derive"] }

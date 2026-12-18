@@ -170,7 +170,7 @@ fn refusal(config: &Config, output: &Output) -> Vec<String> {
         // The pointer is quoted by `toml` itself, so a quote or backslash in it stays unambiguous.
         lines.extend(output.unmatched_accepts.iter().map(|accept| {
             format!(
-                "  class = \"{}\", action = \"{}\", at = {}",
+                r#"  class = "{}", action = "{}", at = {}"#,
                 accept.class,
                 accept.action,
                 toml::Value::String(accept.at.to_string())

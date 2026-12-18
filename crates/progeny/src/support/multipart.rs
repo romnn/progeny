@@ -610,7 +610,7 @@ fn write(boundary: &str, parts: &[(String, Part)]) -> Vec<u8> {
             quoted(name)
         });
         if let Some(filename) = &part.filename {
-            let _ = write!(headers, "; filename=\"{}\"", quoted(filename));
+            let _ = write!(headers, r#"; filename="{}""#, quoted(filename));
         }
         headers.push_str("\r\n");
         if let Some(content_type) = &part.content_type {
@@ -702,7 +702,7 @@ mod tests {
             content_type: None,
         }];
         let out = rendered(&json!({"file": "raw bytes"}), &specs)?;
-        assert!(out.contains("name=\"file\"; filename=\"file\""), "{out}");
+        assert!(out.contains(r#"name="file"; filename="file""#), "{out}");
         assert!(
             out.contains("Content-Type: application/octet-stream"),
             "{out}"
@@ -742,7 +742,7 @@ mod tests {
             content_type: None,
         }];
         let out = rendered(&json!({"files": ["first", "second"]}), &specs)?;
-        assert_eq!(out.matches("name=\"files\"; filename=\"file\"").count(), 2);
+        assert_eq!(out.matches(r#"name="files"; filename="file""#).count(), 2);
         assert!(out.contains(&framed("first")), "{out}");
         assert!(out.contains(&framed("second")), "{out}");
     }
@@ -758,7 +758,7 @@ mod tests {
                 content_type: None,
             }],
         )?;
-        assert_eq!(out.matches("name=\"tag\"").count(), 2);
+        assert_eq!(out.matches(r#"name="tag""#).count(), 2);
         assert!(!out.contains("Content-Type"), "{out}");
     }
 
@@ -767,8 +767,8 @@ mod tests {
         // What `skip_serializing_if` leaves out must not come back as an empty field: a server
         // cannot tell `name=""` from "the caller did not set it".
         let out = rendered(&json!({"name": null, "kept": "yes"}), &[])?;
-        assert!(!out.contains("name=\"name\""), "{out}");
-        assert!(out.contains("name=\"kept\""), "{out}");
+        assert!(!out.contains(r#"name="name""#), "{out}");
+        assert!(out.contains(r#"name="kept""#), "{out}");
     }
 
     /// An explicit `null` in a JSON member is one `null` part, and a `null` element of a repeated
@@ -786,8 +786,8 @@ mod tests {
         assert_eq!(super::parse(&bytes, &boundary, &specs)?, value);
 
         let out = rendered(&json!({"ids": null, "kept": "yes"}), &specs)?;
-        assert!(!out.contains("name=\"ids\""), "{out}");
-        assert!(out.contains("name=\"kept\""), "{out}");
+        assert!(!out.contains(r#"name="ids""#), "{out}");
+        assert!(out.contains(r#"name="kept""#), "{out}");
         Ok(())
     }
 
@@ -800,8 +800,8 @@ mod tests {
             spec("tags", PartKind::Text, true),
         ];
         let out = rendered(&json!({"note": null, "tags": ["a", null, "b"]}), &specs)?;
-        assert!(!out.contains("name=\"note\""), "{out}");
-        assert_eq!(out.matches("name=\"tags\"").count(), 2, "{out}");
+        assert!(!out.contains(r#"name="note""#), "{out}");
+        assert_eq!(out.matches(r#"name="tags""#).count(), 2, "{out}");
         assert!(!out.contains(&framed("")), "{out}");
     }
 
@@ -839,7 +839,7 @@ mod tests {
         );
         let out = rendered(&value, &[])?;
         assert!(
-            out.contains("name=\"a\\\"Content-Type: text/evil\""),
+            out.contains(r#"name="a\"Content-Type: text/evil""#),
             "{out}"
         );
         // One header line per part, and the injected one is not a line of its own.
@@ -864,7 +864,7 @@ mod tests {
                 content_type: None,
             }],
         )?;
-        assert_eq!(out.matches("name=\"payload\"").count(), 1, "{out}");
+        assert_eq!(out.matches(r#"name="payload""#).count(), 1, "{out}");
         assert!(out.contains(&framed("[1,2]")), "{out}");
     }
 
@@ -881,7 +881,7 @@ mod tests {
                 content_type: None,
             }],
         )?;
-        assert_eq!(out.matches("name=\"tag\"").count(), 1, "{out}");
+        assert_eq!(out.matches(r#"name="tag""#).count(), 1, "{out}");
         assert!(out.contains(&framed("solo")), "{out}");
     }
 
@@ -983,7 +983,9 @@ mod tests {
         let value = json!({
             "file": {
                 "bytes": "aGVsbG8=",
-                "filename": "progeny-\r\nboundary",
+                "filename": indoc::indoc! {"
+                    progeny-\r
+                    boundary"},
             },
         });
         let specs = [PartSpec {
@@ -1099,7 +1101,7 @@ mod tests {
         .ok_or_eyre("test fixture should contain this value")?;
         let rendered = String::from_utf8_lossy(&bytes);
         assert!(
-            rendered.contains("name=\"file\"; filename=\"report.pdf\""),
+            rendered.contains(r#"name="file"; filename="report.pdf""#),
             "{rendered}"
         );
         assert!(
@@ -1135,7 +1137,7 @@ mod tests {
 
     #[test_util::test]
     fn a_name_that_had_to_be_escaped_comes_back_as_it_was() {
-        let original = json!({"a\"b": "value"});
+        let original = json!({r#"a"b"#: "value"});
         let (content_type, bytes) =
             super::body(&original, &[]).ok_or_eyre("test fixture should contain this value")?;
         let boundary = super::boundary_of(&content_type)
@@ -1170,7 +1172,7 @@ mod tests {
             Some("abc".to_owned())
         );
         assert_eq!(
-            super::boundary_of("multipart/form-data; charset=utf-8; boundary=\"a b\""),
+            super::boundary_of(r#"multipart/form-data; charset=utf-8; boundary="a b""#),
             Some("a b".to_owned())
         );
         assert_eq!(super::boundary_of("application/json"), None);

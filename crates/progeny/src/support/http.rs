@@ -997,7 +997,10 @@ mod tests {
         let invalid = super::sensitive_header(
             client.get("http://localhost/"),
             "Authorization",
-            "line\nbreak".to_owned(),
+            indoc::indoc! {"
+                line
+                break"}
+            .to_owned(),
         )
         .build();
         assert!(invalid.is_err());
@@ -1049,7 +1052,7 @@ mod tests {
     ) -> eyre::Result<super::super::degradations::Degradation<'_>> {
         let mut entries = report.iter();
         let entry = entries.next().ok_or_eyre("one entry")?;
-        eyre::ensure!(entries.next().is_none(), "one entry only: {report}");
+        assert!(entries.next().is_none(), "one entry only: {report}");
         assert_eq!(entry.site.type_name(), GROUP);
         assert_eq!(entry.site.member(), None);
         Ok(entry)

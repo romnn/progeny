@@ -29,6 +29,9 @@ enum Baseline {
 }
 
 impl Baseline {
+    // The renderer reads this list, and a derive would add strum and a second `syn` major to
+    // every build script that runs progeny.
+    // ast-grep-ignore: no-hand-listed-enum-variants
     const ALL: [Self; 4] = [Self::Serde, Self::SerdeJson, Self::Indoc, Self::Thiserror];
 
     /// The name the crate is declared and spelled under.
@@ -340,7 +343,7 @@ mod tests {
             ),
             (
                 "client.rs",
-                "pub fn text() -> &'static str { indoc::indoc!(\"a\") }",
+                r#"pub fn text() -> &'static str { indoc::indoc!("a") }"#,
             ),
             (
                 "types.rs",

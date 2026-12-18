@@ -16,6 +16,7 @@
 use crate::{BreakageClass, Config, Diagnostic, generate};
 use color_eyre::eyre;
 use serde_json::{Value, json};
+use strum::VariantArray as _;
 
 /// What proves a catalogue row does what it says.
 enum Wiring {
@@ -418,7 +419,7 @@ fn dissolved() -> Vec<(&'static str, Wiring)> {
 #[test_util::test]
 fn every_breakage_class_is_pinned_by_a_fixture_or_dated() {
     let mut undated = Vec::new();
-    for class in BreakageClass::ALL {
+    for &class in BreakageClass::VARIANTS {
         match wiring(class) {
             Wiring::Fixture(document) => {
                 let produced = diagnostics_of(&document)?;

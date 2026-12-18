@@ -20,6 +20,7 @@ pub use pointer::JsonPointer;
 /// a rejected document cannot carry a partial success and a degraded document cannot hide
 /// behind a missing error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize)]
+#[cfg_attr(test, derive(strum::VariantArray))]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Action {
     /// A well-understood fix with confident semantics; output is faithful to evident intent.
@@ -60,6 +61,7 @@ impl fmt::Display for Action {
 /// and parameter optionality/ordering is dissolved by the builder-only interface. Those are
 /// verified by fixtures, not by diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize)]
+#[cfg_attr(test, derive(strum::VariantArray))]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum BreakageClass {
     /// A member progeny interprets held a value of the wrong shape. The member is preserved
@@ -212,65 +214,6 @@ pub enum BreakageClass {
 }
 
 impl BreakageClass {
-    /// Every variant, for the sweeps that need the closed set as data — the catalogue iterates
-    /// this to force one pinned fixture per class.
-    ///
-    /// Completeness is held by a test beside this type: the derived `Deserialize` names every
-    /// variant when it rejects an unknown one, and the test compares that list — serde's own,
-    /// which cannot fall behind the enum — against this one, so a variant added without
-    /// extending this list fails the build's tests instead of silently narrowing every sweep.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by the catalogue and the completeness test, which are test-only"
-        )
-    )]
-    pub(crate) const ALL: [Self; 42] = [
-        Self::MalformedMember,
-        Self::MissingFinalLineBreak,
-        Self::NonFiniteNumber,
-        Self::InexactNumber,
-        Self::UnsupportedDialect,
-        Self::DynamicScoping,
-        Self::DanglingRef,
-        Self::UnknownSchemaType,
-        Self::MultiParentDiscriminator,
-        Self::DiscriminatorEdgeCase,
-        Self::InheritanceDiscriminator,
-        Self::MultiMediaType,
-        Self::UndeclaredMediaType,
-        Self::ServerScheme,
-        Self::WildUnion,
-        Self::CollidingOperationId,
-        Self::ConnectionUpgrade,
-        Self::RepeatedStatus,
-        Self::RepeatedParameter,
-        Self::QuerySerializationStyle,
-        Self::UntypedResponseHeader,
-        Self::InvalidExample,
-        Self::InvalidDefault,
-        Self::UnregistrableRoute,
-        Self::LegacyTupleItems,
-        Self::LegacyRefSiblings,
-        Self::LegacyDependencies,
-        Self::LegacyExclusiveBound,
-        Self::LegacyStringFormat,
-        Self::LegacyRequiredFlag,
-        Self::NullableUnionBranch,
-        Self::UnsupportedConstruct,
-        Self::IrreconcilableAllOf,
-        Self::PresenceCollapse,
-        Self::AccessCollapse,
-        Self::EncodingCollapse,
-        Self::MultipartNull,
-        Self::CollidingTypeName,
-        Self::UnsatisfiableDerive,
-        Self::NonproductiveCycle,
-        Self::NonConsumingCycle,
-        Self::InheritanceCycle,
-    ];
-
     /// The stable kebab-case name used by the JSON-lines rendering and by config deny-lists.
     #[must_use]
     pub fn slug(self) -> &'static str {
@@ -575,20 +518,20 @@ impl Diagnostic {
     #[must_use]
     pub fn to_json_line(&self) -> String {
         let mut out = String::new();
-        out.push_str("{\"class\":");
+        out.push_str(r#"{"class":"#);
         push_json_string(&mut out, self.class.slug());
-        out.push_str(",\"action\":");
+        out.push_str(r#","action":"#);
         push_json_string(&mut out, self.action.slug());
-        out.push_str(",\"location\":");
+        out.push_str(r#","location":"#);
         push_json_string(&mut out, &self.location.to_string());
-        out.push_str(",\"detail\":");
+        out.push_str(r#","detail":"#);
         push_json_string(&mut out, &self.detail);
         if self.occurrences > NonZeroU32::MIN {
-            out.push_str(",\"occurrences\":");
+            out.push_str(r#","occurrences":"#);
             out.push_str(&self.occurrences.to_string());
         }
         if !self.related.is_empty() {
-            out.push_str(",\"related\":[");
+            out.push_str(r#","related":["#);
             for (index, pointer) in self.related.iter().enumerate() {
                 if index > 0 {
                     out.push(',');
@@ -599,7 +542,7 @@ impl Diagnostic {
         }
         // Last, and only when set, so a run without acceptances renders as it always has.
         if self.accepted {
-            out.push_str(",\"accepted\":true");
+            out.push_str(r#","accepted":true"#);
         }
         out.push('}');
         out
@@ -651,16 +594,16 @@ fn push_json_string(out: &mut String, value: &str) {
     out.push('"');
     for ch in value.chars() {
         match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
+            '"' => out.push_str(r#"\""#),
+            '\\' => out.push_str(r"\\"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
             // JSON forbids unescaped control characters. Everything below `0x20` is two hex
             // digits, so the escape is built rather than formatted.
             c if c < '\u{20}' => {
                 let code = u32::from(c);
-                out.push_str("\\u00");
+                out.push_str(r"\u00");
                 out.push(hex_digit(code >> 4));
                 out.push(hex_digit(code & 0xf));
             }
@@ -927,33 +870,7 @@ mod tests {
         Accepted, Action, BreakageClass, Ctx, Diagnostic, JsonPointer, RejectError, RejectKind,
     };
     use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
-
-    /// `ALL` really is all of them, by serde's own count.
-    ///
-    /// The derived `Deserialize` names every variant when it rejects an unknown one — a list
-    /// that cannot fall behind the enum. Extracting it here, once, is what lets everything else
-    /// iterate `ALL` instead of parsing an error message at each site.
-    #[test_util::test]
-    fn the_class_list_is_complete() {
-        let error = serde_json::from_value::<BreakageClass>(serde_json::json!("no-such-class"))
-            .err()
-            .ok_or_eyre("a class that does not exist should not deserialize")?;
-        let message = error.to_string();
-        let listed = message
-            .split_once("expected one of ")
-            .map(|(_, rest)| rest)
-            .ok_or_else(|| eyre::eyre!("the variant list moved: {message}"))?;
-        let named: std::collections::BTreeSet<&str> = listed
-            .split(", ")
-            .filter_map(|name| name.trim().split('`').nth(1))
-            .collect();
-        let all: std::collections::BTreeSet<&str> = BreakageClass::ALL
-            .iter()
-            .map(|class| class.slug())
-            .collect();
-        assert_eq!(named, all);
-        assert_eq!(BreakageClass::ALL.len(), named.len());
-    }
+    use strum::VariantArray as _;
 
     /// `slug()` and the derived serde names are one table, not two that happen to agree.
     ///
@@ -962,12 +879,12 @@ mod tests {
     /// name the configuration file then rejects as unknown.
     #[test_util::test]
     fn every_slug_is_the_serde_name() {
-        for class in BreakageClass::ALL {
+        for &class in BreakageClass::VARIANTS {
             let parsed: BreakageClass = serde_json::from_value(serde_json::json!(class.slug()))
                 .wrap_err_with(|| format!("`{}` is not the serde spelling", class.slug()))?;
             assert_eq!(parsed, class);
         }
-        for action in [Action::Repair, Action::Degrade, Action::Warn] {
+        for &action in Action::VARIANTS {
             let parsed: Action = serde_json::from_value(serde_json::json!(action.slug()))
                 .wrap_err_with(|| format!("`{}` is not the serde spelling", action.slug()))?;
             assert_eq!(parsed, action);
@@ -1053,7 +970,7 @@ mod tests {
         // The rendering has to survive a JSON parser, or the snapshots are not JSON lines.
         let parsed: serde_json::Value = serde_json::from_str(&line)?;
         assert_eq!(parsed["detail"], serde_json::json!("bell\u{7}"));
-        assert!(line.contains("\\u0007"), "{line}");
+        assert!(line.contains(r"\u0007"), "{line}");
     }
 
     #[test_util::test]

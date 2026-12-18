@@ -938,7 +938,7 @@ mod tests {
         let body = form_body(&json!({"cfg": {"k": "v"}}), &unknown);
         assert_eq!(
             query_object(&body, &unknown),
-            json!({"cfg": "{\"k\":\"v\"}"})
+            json!({"cfg": r#"{"k":"v"}"#})
         );
     }
 
@@ -1606,7 +1606,7 @@ mod tests {
         let body = form_body(&json!({"cfg": {"a": 1}, "name": "x"}), &[]);
         assert_eq!(body, "cfg=%7B%22a%22%3A1%7D&name=x");
         let read = super::query_object(&body, &[]);
-        assert_eq!(read["cfg"], json!("{\"a\":1}"));
+        assert_eq!(read["cfg"], json!(r#"{"a":1}"#));
         assert_eq!(read["name"], json!("x"));
     }
 

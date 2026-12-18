@@ -86,7 +86,7 @@ impl Snapshot {
         // The header is itself a JSON line, so the whole file stays machine-readable.
         let _ = writeln!(
             out,
-            "{{\"document\":\"{}\",\"diagnostics\":{}}}",
+            r#"{{"document":"{}","diagnostics":{}}}"#,
             self.document,
             self.lines.len()
         );
