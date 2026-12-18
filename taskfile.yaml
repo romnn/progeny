@@ -84,9 +84,15 @@ tasks:
     desc: "remove all build output: every cargo workspace, goreleaser's dist and the docs site"
     dir: "{{.ROOT_DIR}}"
     cmds:
-      - cargo clean {{.CLI_ARGS}}
+      # It cleans more than one workspace, so an argument meant for one, such as `-p` or
+      # `--dry-run`, would widen or fake what the others lose. A command, unlike a
+      # precondition, also runs under `--force`.
+      - >-
+        test -z {{shellQuote .CLI_ARGS}} || { echo "clean takes no arguments: run \`cargo clean
+        …\` for less, or \`task --dry clean\` to preview" >&2; exit 1; }
+      - cargo clean
       # A nested workspace keeps its own target directory.
-      - cargo clean --manifest-path fuzz/Cargo.toml {{.CLI_ARGS}}
+      - cargo clean --manifest-path fuzz/Cargo.toml
       # The `dist` directory `.goreleaser.yaml` names.
       - rm -rf goreleaser-dist
       - task: clean:build
@@ -387,12 +393,14 @@ tasks:
     cmds:
       - cargo lint --workspace --all-features {{.CLI_ARGS}}
       - task: lint:layers
+      - task: lint:ast
 
   lint:fc:
     desc: "lint every feature combination across all configured targets (the lint gate)"
     cmds:
       - cargo fc lint {{.CLI_ARGS}}
       - task: lint:layers
+      - task: lint:ast
 
   lint:fix:
     desc: "lint and fix cargo workspace"
@@ -400,6 +408,28 @@ tasks:
     cmds:
       - cargo fixit --workspace --all-features {{.CLI_ARGS}}
       - task: lint:layers
+      - task: lint:ast
+
+  lint:ast:
+    desc: "lint source structure with ast-grep"
+    cmds:
+      # Without COLORFGBG, ast-grep asks the terminal for its background color and stops listening
+      # after 20 ms; a terminal that answers later leaves the raw reply in the shell's input.
+      - COLORFGBG="${COLORFGBG:-15;0}" ast-grep scan {{.CLI_ARGS}}
+
+  ast-grep:shared:check:
+    desc: "check that .ast-grep/shared holds the rule packs mise.lock pins"
+    cmds:
+      # The tool's postinstall hook rewrites the copy from the locked release.
+      - mise install --locked github:romnn/ast-grep-rules
+      - |
+        set -e
+        status=$(git status --porcelain --untracked-files=all --ignored=matching -- .ast-grep/shared)
+        if [ -n "$status" ]; then
+          echo "$status"
+          echo "commit .ast-grep/shared together with the mise.lock that pins it" >&2
+          exit 1
+        fi
 
   lint:actions:
     desc: "lint github actions"
