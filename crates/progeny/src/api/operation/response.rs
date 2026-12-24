@@ -3,14 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::Build;
-use super::body::is_json;
+use super::body::{base_of, json_content_type};
 use crate::api::{
     HeaderTypes, MODULE_TYPES, OperationContract, ResponseArm, ResponseBody, ResponseContract,
     StatusPattern, type_suffix,
 };
 use crate::contract::{Namer, RustIdent, TypeRef};
 use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer};
-use crate::doc::{MaybeRef, Operation, Response};
+use crate::doc::{MaybeRef, MediaType, Operation, Response};
 use crate::shape::Docs;
 
 impl Build<'_> {
@@ -26,7 +26,6 @@ impl Build<'_> {
         };
         let at = at.child("responses");
         let mut used = Namer::default();
-        let mut accept = Vec::new();
         let mut arms = Vec::new();
         // The key each pattern's arm came from.
         let mut claimed: BTreeMap<StatusPattern, &String> = BTreeMap::new();
@@ -68,14 +67,7 @@ impl Build<'_> {
                      status arm is generated",
                 ));
             }
-            arms.push(self.arm(
-                pattern,
-                node,
-                &at.child(status.clone()),
-                &mut used,
-                &mut accept,
-                ctx,
-            ));
+            arms.push(self.arm(pattern, node, &at.child(status.clone()), &mut used, ctx));
         }
         arms.sort_by_key(|arm| arm.status.precedence());
 
@@ -88,27 +80,21 @@ impl Build<'_> {
                 node,
                 &at.child("default"),
                 &mut used,
-                &mut accept,
                 ctx,
             )
         });
-        // A configured pick is only worth saying on the wire when it says the *whole* truth:
-        // `Accept: application/problem+json` alone, picked for the 404 arm, would tell a
-        // strictly negotiating server that the client cannot read the 200's `application/json`
-        // — a 406 on the success path the configuration never mentioned. So once any pick makes
-        // the header worth sending, every arm's chosen media type joins it, configured picks
-        // first.
-        if !accept.is_empty() {
-            for arm in arms.iter().chain(default.as_ref()) {
-                let chosen = match &arm.body {
-                    ResponseBody::Json { content_type, .. }
-                    | ResponseBody::Text { content_type }
-                    | ResponseBody::Bytes { content_type } => content_type,
-                    ResponseBody::Empty => continue,
-                };
-                if !accept.contains(chosen) {
-                    accept.push(chosen.clone());
-                }
+        // What every arm decodes, so that a server that negotiates picks a type the client reads
+        // whichever arm its answer lands in.
+        let mut accept = Vec::new();
+        for arm in arms.iter().chain(&default) {
+            let range = match &arm.body {
+                ResponseBody::Json { content_type, .. }
+                | ResponseBody::Text { content_type }
+                | ResponseBody::Bytes { content_type } => media_range(content_type),
+                ResponseBody::Empty => continue,
+            };
+            if !accept.contains(&range) {
+                accept.push(range);
             }
         }
         ResponseContract {
@@ -124,7 +110,6 @@ impl Build<'_> {
         node: &MaybeRef<Response>,
         at: &JsonPointer,
         used: &mut Namer,
-        accept: &mut Vec<String>,
         ctx: &mut Ctx,
     ) -> ResponseArm {
         let name = RustIdent::variant(&status_name(status));
@@ -157,27 +142,9 @@ impl Build<'_> {
             // A response with no content is a status and nothing else: 204, and every arm that
             // says only what went wrong.
             None => ResponseBody::Empty,
-            Some(content) => match self.select(content, at, accept, ctx) {
+            Some(content) => match self.select(content, at, ctx) {
                 None => ResponseBody::Empty,
-                // A response decodes into the read form of its type: the same type where the
-                // strict and lenient shapes agree, the `read::` twin where they do not, and the
-                // type itself under strict decoding.
-                Some((media_type, entry)) if is_json(&media_type_stem(media_type)) => {
-                    ResponseBody::Json {
-                        ty: self
-                            .contracts
-                            .read_form(&entry.schema.map_or(TypeRef::Value, |id| self.type_at(id))),
-                        content_type: media_type.to_owned(),
-                    }
-                }
-                Some((media_type, _)) if media_type_stem(media_type).starts_with("text/") => {
-                    ResponseBody::Text {
-                        content_type: media_type.to_owned(),
-                    }
-                }
-                Some((media_type, _)) => ResponseBody::Bytes {
-                    content_type: media_type.to_owned(),
-                },
+                Some((media_type, entry)) => self.response_body(media_type, entry, at, ctx),
             },
         };
         ResponseArm {
@@ -194,6 +161,51 @@ impl Build<'_> {
             origin: at.clone(),
         }
     }
+
+    /// What an arm decodes, from the one media type its position reads.
+    fn response_body(
+        &self,
+        media_type: &str,
+        entry: &MediaType,
+        at: &JsonPointer,
+        ctx: &mut Ctx,
+    ) -> ResponseBody {
+        let ty = entry.schema.map_or(TypeRef::Value, |id| self.type_at(id));
+        if let Some(content_type) = json_content_type(media_type, &ty, self.contracts) {
+            if media_type.contains('*') {
+                ctx.report(Diagnostic::new(
+                    BreakageClass::MultiMediaType,
+                    Action::Degrade,
+                    at.child("content"),
+                    format!(
+                        "`{media_type}` names no content type; the response is read as \
+                         `{content_type}`, which is the one the declared schema fits"
+                    ),
+                ));
+            }
+            // A response decodes into the read form of its type: the same type where the
+            // strict and lenient shapes agree, the `read::` twin where they do not, and the
+            // type itself under strict decoding.
+            return ResponseBody::Json {
+                ty: self.contracts.read_form(&ty),
+                content_type: content_type.to_owned(),
+            };
+        }
+        let content_type = media_type.to_owned();
+        if base_of(media_type).starts_with("text/") {
+            ResponseBody::Text { content_type }
+        } else {
+            ResponseBody::Bytes { content_type }
+        }
+    }
+}
+
+/// The media range `Accept` names an arm's media type by: the type as declared, or any type at all
+/// for a key that names none, such as `*` or a stray member the document wrote beside its media
+/// types.
+fn media_range(media_type: &str) -> String {
+    let named = media_type.contains('/') && media_type.chars().all(|it| matches!(it, ' '..='~'));
+    if named { media_type } else { "*/*" }.to_owned()
 }
 
 /// Names the payload and the header group of every arm that types a header, once every
@@ -241,15 +253,6 @@ pub(super) fn name_header_types(operations: &mut [OperationContract]) {
             }
         }
     }
-}
-
-fn media_type_stem(media_type: &str) -> String {
-    media_type
-        .split(';')
-        .next()
-        .unwrap_or(media_type)
-        .trim()
-        .to_ascii_lowercase()
 }
 
 /// A status key as a pattern, or nothing when it is neither.
@@ -361,9 +364,8 @@ mod tests {
     #[test_util::test]
     fn a_pick_on_an_error_arm_still_accepts_the_success_type() -> eyre::Result<()> {
         // Configuring the 404's decode is a natural thing to want when only the error arm is
-        // ambiguous. The header it earns must still say the client reads the 200's JSON, or a
-        // strictly negotiating server answers 406 on the success path the configuration never
-        // mentioned.
+        // ambiguous. The header must still say the client reads the 200's JSON, or a strictly
+        // negotiating server answers 406 on the success path the configuration never mentioned.
         let document = with_paths(json!({
             "/x": {
                 "get": {
@@ -397,11 +399,120 @@ mod tests {
         assert_eq!(
             model.operations()[0].responses.accept,
             vec![
-                "application/problem+json".to_owned(),
                 "application/json".to_owned(),
+                "application/problem+json".to_owned(),
             ]
         );
         Ok(())
+    }
+
+    /// `Accept` names what each arm decodes, once, whether or not the configuration picked it.
+    ///
+    /// An arm without content decodes nothing, and `cloudflare` declares a response whose only
+    /// media type is `string`, which no server could parse.
+    #[test_util::test]
+    fn a_request_accepts_what_every_arm_decodes() {
+        let (model, _) = model_of(with_paths(json!({
+            "/report": {"get": {"operationId": "getReport", "responses": {
+                "200": {"description": "ok", "content": {
+                    "application/json": {"schema": {"type": "boolean"}},
+                    "text/csv": {"schema": {"type": "string"}},
+                }},
+                "202": {"description": "later", "content": {
+                    "image/*": {"schema": {"type": "string", "format": "binary"}},
+                }},
+                "204": {"description": "nothing"},
+                "400": {"description": "bad", "content": {
+                    "application/json": {"schema": {"type": "string"}},
+                }},
+                "default": {"description": "odd", "content": {
+                    "string": {"schema": {"type": "string"}},
+                }},
+            }}},
+        })))?;
+        assert_eq!(
+            model.operations()[0].responses.accept,
+            ["application/json", "image/*", "*/*"]
+        );
+    }
+
+    /// A response declared only under a wildcard is what its schema says: JSON in the read form
+    /// `application/json` would give it where the schema has a structure, and the bytes that
+    /// arrived where it is text, binary or silent.
+    #[test_util::test]
+    fn a_wildcard_response_is_decided_by_its_schema() {
+        let mut document = with_paths(json!({
+            "/pets": {"post": {
+                "operationId": "createPet",
+                "requestBody": {"required": true, "content": {"application/json": {
+                    "schema": {"$ref": "#/components/schemas/Pet"},
+                }}},
+                "responses": {
+                    "200": {"description": "spring", "content": {
+                        "*/*": {"schema": {"$ref": "#/components/schemas/Pet"}},
+                    }},
+                    "201": {"description": "any json", "content": {
+                        "application/*+json": {"schema": {}},
+                    }},
+                    "202": {"description": "a name", "content": {
+                        "*/*": {"schema": {"$ref": "#/components/schemas/Name"}},
+                    }},
+                    "203": {"description": "a file", "content": {
+                        "*/*": {"schema": {"type": "string", "format": "binary"}},
+                    }},
+                    "206": {"description": "whatever", "content": {"*/*": {"schema": {}}}},
+                    "400": {"description": "not a range of JSON", "content": {
+                        "image/*": {"schema": {"$ref": "#/components/schemas/Pet"}},
+                    }},
+                },
+            }},
+        }));
+        document["components"] = json!({"schemas": {
+            "Pet": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}},
+            "Name": {"type": "string"},
+        }});
+        let (model, diagnostics) = model_of(document)?;
+        let operation = &model.operations()[0];
+        let Some(crate::api::BodyContract::Json { ty: sent, .. }) = &operation.body else {
+            eyre::bail!("the body is JSON");
+        };
+        let arms = &operation.responses.arms;
+        let read = arms[0].body.json_type().ok_or_eyre("a JSON response")?;
+        assert!(matches!(read, TypeRef::Named(_)), "{read:?}");
+        assert_ne!(read, sent, "the read form is a type of its own");
+
+        let json = |ty: &TypeRef| ResponseBody::Json {
+            ty: ty.clone(),
+            content_type: "application/json".to_owned(),
+        };
+        let bytes = |range: &str| ResponseBody::Bytes {
+            content_type: range.to_owned(),
+        };
+        let bodies: Vec<_> = arms.iter().map(|arm| arm.body.clone()).collect();
+        assert_eq!(
+            bodies,
+            [
+                json(read),
+                json(&TypeRef::Value),
+                bytes("*/*"),
+                bytes("*/*"),
+                bytes("*/*"),
+                bytes("image/*"),
+            ]
+        );
+        // Each choice of a content type the document left open is reported.
+        let reported: Vec<_> = diagnostics
+            .iter()
+            .filter(|found| found.class() == crate::BreakageClass::MultiMediaType)
+            .map(|found| found.location().to_string())
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                "/paths/~1pets/post/responses/200/content",
+                "/paths/~1pets/post/responses/201/content",
+            ]
+        );
     }
 
     #[test_util::test]

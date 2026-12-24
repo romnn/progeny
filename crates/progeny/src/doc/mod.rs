@@ -334,6 +334,16 @@ pub(crate) fn is_json_media_type(media_type: &str) -> bool {
     base.eq_ignore_ascii_case("application/json") || base.to_ascii_lowercase().ends_with("+json")
 }
 
+/// Whether a body of this media type can be JSON: it is a JSON media type, or a wildcard whose
+/// range covers `application/json`.
+///
+/// Defined here for the same reason: a response declared only as `*/*` is decoded by what its
+/// schema says, and the type layer has to give that schema a read form.
+pub(crate) fn admits_json(media_type: &str) -> bool {
+    let base = media_type.split(';').next().unwrap_or(media_type).trim();
+    is_json_media_type(base) || ["*/*", "*", "application/*"].contains(&base)
+}
+
 /// Whether a media type is `multipart/form-data`, whatever its parameters.
 ///
 /// Defined here for the same reason: the type layer gives a multipart body its own form, and

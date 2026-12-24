@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **A response declared without content is no longer decoded.** Its status decides the outcome
+  whatever body arrives, which failed with `Error::Decode` before; `keep_raw_body()` hands the
+  bytes over.
+- **Breaking: a response declared only under `*/*` is typed by its schema.** One with a structure
+  is read as JSON where it was `Vec<u8>`, and reported as `multi-media-type`; text, binary and an
+  empty schema stay bytes.
+- **Every request says in `Accept` what its responses decode,** not only one whose media type
+  `media-types` picked.
+
 ## v0.3.0
 
 - **Generated conversions for deprecated unions compile without deprecation warnings.**

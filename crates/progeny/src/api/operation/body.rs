@@ -136,18 +136,31 @@ impl Build<'_> {
         ctx: &mut Ctx,
     ) -> BodyContract {
         let ty = entry.schema.map_or(TypeRef::Value, |id| self.type_at(id));
-        let base = media_type
-            .split(';')
-            .next()
-            .unwrap_or(media_type)
-            .trim()
-            .to_ascii_lowercase();
-        if is_json(&base) {
+        let base = base_of(media_type);
+        let json = json_content_type(media_type, &ty, self.contracts);
+        // A wildcard is not a content type, and a body with nothing but a wildcard has no other to
+        // fall back to — `preference` only sorts it last. Sending `*/*` as a header would be
+        // sending something no server can act on.
+        let accepts = base.contains('*').then(|| base.clone());
+        if accepts.is_some() {
+            let chosen = json.unwrap_or("application/octet-stream");
+            ctx.report(Diagnostic::new(
+                BreakageClass::MultiMediaType,
+                Action::Degrade,
+                at.child("content"),
+                format!(
+                    "`{media_type}` is the only media type the body declares, and a wildcard is \
+                     not a content type to send; the body is sent as `{chosen}`, which is the one \
+                     the declared schema fits"
+                ),
+            ));
+        }
+        if let Some(content_type) = json {
             return BodyContract::Json {
                 ty,
                 required,
-                content_type: media_type.trim().to_owned(),
-                accepts: None,
+                content_type: content_type.to_owned(),
+                accepts,
             };
         }
         match base.as_str() {
@@ -169,50 +182,11 @@ impl Build<'_> {
                     required,
                 }
             }
-            // A wildcard is not a content type, and a body with nothing but a wildcard has no
-            // other to fall back to — `preference` only sorts it last. Sending `*/*` as a header
-            // would be sending something no server can act on.
-            //
-            // Which one to send instead is decided by the schema, because a wildcard permits every
-            // content type and only one of them matches what the document typed. `telnyx` writes
-            // `*/*` over a `$ref` to a real object, and sending that as bytes would throw away a
-            // type the document gave; `jellyfin` writes `image/*` over a binary string, where
-            // bytes is exactly right.
-            wildcard if wildcard.contains('*') => {
-                let structured = !matches!(
-                    ty,
-                    TypeRef::Format(Format::Binary | Format::Base64) | TypeRef::String
-                ) && entry.schema.is_some();
-                let chosen = if structured {
-                    "application/json"
-                } else {
-                    "application/octet-stream"
-                };
-                ctx.report(Diagnostic::new(
-                    BreakageClass::MultiMediaType,
-                    Action::Degrade,
-                    at.child("content"),
-                    format!(
-                        "`{media_type}` is the only media type the body declares, and a wildcard \
-                         is not a content type to send; the body is sent as `{chosen}`, which is \
-                         the one the declared schema fits"
-                    ),
-                ));
-                if structured {
-                    BodyContract::Json {
-                        ty,
-                        required,
-                        content_type: "application/json".to_owned(),
-                        accepts: Some(wildcard.to_owned()),
-                    }
-                } else {
-                    BodyContract::Bytes {
-                        content_type: chosen.to_owned(),
-                        required,
-                        accepts: Some(wildcard.to_owned()),
-                    }
-                }
-            }
+            _ if accepts.is_some() => BodyContract::Bytes {
+                content_type: "application/octet-stream".to_owned(),
+                required,
+                accepts,
+            },
             // Text is a `String` rather than bytes, because that is what a caller has: making them
             // spell `.into_bytes()` buys nothing and loses the fact that the body is text.
             text if text.starts_with("text/") => BodyContract::Text {
@@ -427,7 +401,6 @@ impl Build<'_> {
         &mut self,
         content: &'a BTreeMap<String, MediaType>,
         at: &JsonPointer,
-        accept: &mut Vec<String>,
         ctx: &mut Ctx,
     ) -> Option<(&'a str, &'a MediaType)> {
         let position = at.child("content").to_string();
@@ -446,11 +419,6 @@ impl Build<'_> {
                 .keys()
                 .min_by_key(|media_type| (preference(media_type), media_type.as_str()))?,
         };
-        // A configured pick is only an argument until the request carries it: the response media
-        // type is the server's choice, and `Accept` is how the client's side of it is said.
-        if configured.is_some() && !accept.contains(chosen) {
-            accept.push(chosen.clone());
-        }
         if content.len() > 1 {
             let others: Vec<&str> = content
                 .keys()
@@ -481,7 +449,7 @@ impl Build<'_> {
 
 /// The media type without its parameters, lowercased: what decides whether two spellings are one
 /// type.
-fn base_of(media_type: &str) -> String {
+pub(super) fn base_of(media_type: &str) -> String {
     media_type
         .split(';')
         .next()
@@ -791,8 +759,35 @@ fn element_of<'a>(ty: &'a TypeRef, contracts: &'a Contracts) -> Option<&'a TypeR
     }
 }
 
+/// The content type of a body that is JSON, or nothing when the body is not.
+///
+/// A wildcard permits every content type, and its schema says which one the document meant.
+/// `telnyx` writes `*/*` over a `$ref` to a real object, and reading that as bytes would throw away
+/// a type the document gave.
+/// A string or a binary one is its own text or bytes, and `oxide` writes `*/*` over an empty schema
+/// for a body of any kind: both are bytes.
+pub(super) fn json_content_type<'a>(
+    media_type: &'a str,
+    ty: &TypeRef,
+    contracts: &Contracts,
+) -> Option<&'a str> {
+    if !media_type.contains('*') {
+        return is_json(media_type).then(|| media_type.trim());
+    }
+    let mut ty = contracts.unaliased(ty);
+    while let TypeRef::Option(inner) | TypeRef::Boxed(inner) = ty {
+        ty = contracts.unaliased(inner);
+    }
+    let structured = !matches!(
+        ty,
+        TypeRef::Format(Format::Binary | Format::Base64) | TypeRef::String | TypeRef::Value
+    );
+    (is_json(media_type) || (structured && crate::doc::admits_json(media_type)))
+        .then_some("application/json")
+}
+
 /// The JSON family: `application/json` and the `+json` structured suffix.
-pub(super) fn is_json(media_type: &str) -> bool {
+fn is_json(media_type: &str) -> bool {
     crate::doc::is_json_media_type(media_type)
 }
 

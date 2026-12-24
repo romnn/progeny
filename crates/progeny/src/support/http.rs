@@ -846,8 +846,7 @@ pub async fn decode_json<T: ::serde::de::DeserializeOwned>(
     let status = response.status();
     let headers = response.headers().clone();
     let body = read_body(response, reading).await?;
-    // An empty body deserializes as `null`, which is what `()` and `Option<T>` accept and what a
-    // 204 actually sends. Without this a declared-but-empty success arm would fail to parse.
+    // An empty body deserializes as `null`, which is what an optional root accepts.
     let slice: &[u8] = if body.is_empty() { b"null" } else { &body };
     let value = ::serde_json::from_slice(slice).map_err(|error| DecodeError::new(status, error))?;
     Ok(ResponseValue::new(
@@ -874,7 +873,7 @@ pub async fn decode_lenient<T: for<'de> Lenient<'de>>(
     let headers = response.headers().clone();
     let body = read_body(response, reading).await?;
     // The same rule as the strict decoder: an empty body is `null`, which is what an optional
-    // root accepts and what a 204 actually sends.
+    // root accepts.
     let slice: &[u8] = if body.is_empty() { b"null" } else { &body };
     let decoded =
         decode_lenient_slice(slice, root).map_err(|error| DecodeError::new(status, error))?;
@@ -899,6 +898,26 @@ fn decode_lenient_slice<T: for<'de> Lenient<'de>>(
     let decoded = Decoded::from_deserializer_at(root, &mut deserializer)?;
     deserializer.end()?;
     Ok(decoded)
+}
+
+/// Read a body the description says nothing about, whose status is all the response means.
+///
+/// The bytes are never parsed, so whatever a server sends beside such a status is no decoding
+/// failure; a request that keeps the raw body hands them to the caller.
+#[doc(hidden)]
+pub async fn decode_empty(
+    response: ::reqwest::Response,
+    reading: BodyReading,
+) -> Result<ResponseValue<()>, BodyError> {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = read_body(response, reading).await?;
+    Ok(ResponseValue::new(
+        status,
+        headers,
+        (),
+        reading.keep.then_some(body),
+    ))
 }
 
 /// Read a text body directly from the response bytes.

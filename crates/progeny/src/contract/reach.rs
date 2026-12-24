@@ -7,10 +7,10 @@
 //! data the caller built, a response is whatever the vendor sent.
 //!
 //! The seeding is deliberately a little broad.
-//! Every JSON media type a response position declares counts, not only the one the API
-//! model will pick, because the two layers cannot be asked in that order and erring broad
-//! costs at most a read form nothing decodes into; erring narrow would decode a response
-//! into a type with no read form at all.
+//! Every media type a response position declares that can be JSON counts, a wildcard included, not
+//! only the one the API model will pick, because the two layers cannot be asked in that order and
+//! erring broad costs at most a read form nothing decodes into; erring narrow would decode a
+//! response into a type with no read form at all.
 //! Every declared response header counts for the same reason, whether or not the API model
 //! gives it a typed field; only the `Content-Type` declaration OpenAPI says to ignore does not.
 
@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{TypeIndex, TypeRef};
 use crate::doc::{
-    Header, MaybeRef, MediaType, Parameter, ignored_response_header, is_json_media_type,
+    Header, MaybeRef, MediaType, Parameter, admits_json, ignored_response_header,
     is_multipart_media_type,
 };
 use crate::resolve::ResolvedDocument;
@@ -152,7 +152,7 @@ pub(super) fn run(
         .collect()
 }
 
-/// The schemas of a media-type map, or only of its JSON media types.
+/// The schemas of a media-type map, or only of the media types that can be JSON.
 fn content_keys(
     resolved: &ResolvedDocument,
     content: Option<&BTreeMap<String, MediaType>>,
@@ -161,7 +161,7 @@ fn content_keys(
     content
         .into_iter()
         .flatten()
-        .filter(|(media_type, _)| !json_only || is_json_media_type(media_type))
+        .filter(|(media_type, _)| !json_only || admits_json(media_type))
         .filter_map(|(_, entry)| entry.schema)
         .map(|id| crate::shape::key_of(resolved, id))
         .collect()

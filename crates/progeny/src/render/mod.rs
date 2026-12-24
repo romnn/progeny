@@ -2425,11 +2425,10 @@ mod tests {
     }
 
     #[test_util::test]
-    fn an_unset_declared_accept_falls_back_to_the_configured_one() {
-        // The declared optional `Accept` parameter outranks the configured media types only
-        // when the caller sets it; unset, the configuration's argument still has to reach the
-        // wire. Suppressing on the mere declaration left the server free to answer with the
-        // very type the configuration refused.
+    fn an_unset_declared_accept_falls_back_to_what_the_arms_decode() {
+        // The declared optional `Accept` parameter outranks the media types the arms decode only
+        // when the caller sets it; unset, those still have to reach the wire. Suppressing on the
+        // mere declaration would leave the server free to answer with a type nothing reads.
         let document = json!({
             "openapi": "3.1.0",
             "paths": {
@@ -5825,7 +5824,7 @@ mod tests {
         );
         assert!(
             flat.contains(
-                "letmutdecoded=support::decode_json(response,reading).await?;letheaders=decoded.read_headers(CreateAnalysisNoContentHeaders::read);self.client.observed(operations::Operation::CreateAnalysis,decoded.map(|()|CreateAnalysisNoContent{headers}),)"
+                "letmutdecoded=support::decode_empty(response,reading).await?;letheaders=decoded.read_headers(CreateAnalysisNoContentHeaders::read);self.client.observed(operations::Operation::CreateAnalysis,decoded.map(|()|CreateAnalysisNoContent{headers}),)"
             ),
             "{client}"
         );

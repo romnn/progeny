@@ -68,7 +68,7 @@ The catalogue is closed, with no catch-all: a newly observed way for description
 | {{< def "class-legacy-string-format" >}}legacy-string-format{{< /def >}} | The 3.0 `format: byte`/`binary` spelling in a 3.1 document. |
 | {{< def "class-legacy-required-flag" >}}legacy-required-flag{{< /def >}} | The draft-03 `required: true` flag on a property. |
 | {{< def "class-nullable-union-branch" >}}nullable-union-branch{{< /def >}} | A 3.0 union branch whose only content is `nullable: true`. |
-| {{< def "class-multi-media-type" >}}multi-media-type{{< /def >}} | A position declaring several media types, of which one is primary. |
+| {{< def "class-multi-media-type" >}}multi-media-type{{< /def >}} | A position declaring several media types, of which one is primary, or only a wildcard, for which the schema decides the type. |
 | {{< def "class-undeclared-media-type" >}}undeclared-media-type{{< /def >}} | A Swagger 2.0 body or response that no `consumes` or `produces` gives a media type, read as JSON or, for a file, as `application/octet-stream`; or form fields the declared media types cannot carry, sent as a form anyway. |
 | {{< def "class-server-scheme" >}}server-scheme{{< /def >}} | Swagger 2.0 `schemes` that no server carries, because the document has no `host` to make an absolute server from. Requests use the scheme of the client's base URL. |
 | {{< def "class-unsupported-construct" >}}unsupported-construct{{< /def >}} | A construct progeny does not interpret — `not`, `if`/`then`/`else`, `dependentSchemas`, `unevaluated*`, a value constraint such as `pattern` — so the type accepts more than the document allows. |
