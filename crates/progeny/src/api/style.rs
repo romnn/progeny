@@ -83,12 +83,26 @@ impl Style {
     }
 }
 
-/// The three shapes a parameter value can have, as far as serialization cares.
+/// The shapes a parameter value can have, as far as serialization cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ParamShape {
     Primitive,
     Array,
+    /// A union of the two, such as one value or a list of them.
+    PrimitiveOrArray,
     Object,
+}
+
+impl ParamShape {
+    /// Whether a value is an array, or `None` where it can also be a scalar, so that only what
+    /// arrives can say.
+    pub(crate) fn array(self) -> Option<bool> {
+        match self {
+            Self::Array => Some(true),
+            Self::PrimitiveOrArray => None,
+            Self::Primitive | Self::Object => Some(false),
+        }
+    }
 }
 
 /// A (location, style, explode, shape) combination OpenAPI defines.
@@ -113,6 +127,10 @@ impl StyleContract {
 
     pub(crate) fn style(self) -> Style {
         self.style
+    }
+
+    pub(crate) fn shape(self) -> ParamShape {
+        self.shape
     }
 
     /// Whether the schema says this parameter is an array — the fact the reading side cannot

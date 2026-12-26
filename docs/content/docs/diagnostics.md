@@ -57,7 +57,7 @@ The catalogue is closed, with no catch-all: a newly observed way for description
 | {{< def "class-connection-upgrade" >}}connection-upgrade{{< /def >}} | A switching-protocols response the generated surfaces do not hand over. |
 | {{< def "class-repeated-status" >}}repeated-status{{< /def >}} | Two response keys that name the same status or range, such as `4XX` and `4xx`; the key that sorts first gets the arm, and the other is dropped. |
 | {{< def "class-repeated-parameter" >}}repeated-parameter{{< /def >}} | A parameter one list declares again by the same name and location, which OpenAPI forbids; the list's last declaration is the one read, and each earlier one is dropped. |
-| {{< def "class-query-serialization-style" >}}query-serialization-style{{< /def >}} | A parameter style combination OpenAPI leaves undefined. |
+| {{< def "class-query-serialization-style" >}}query-serialization-style{{< /def >}} | A parameter style combination OpenAPI leaves undefined, such as a list within a `deepObject`, which is sent as its JSON text. |
 | {{< def "class-untyped-response-header" >}}untyped-response-header{{< /def >}} | A declared response header that gets no typed field — an invalid or case-duplicated name, a style other than `simple`, a shape `simple` cannot read back such as an object, a JSON `content` document that may be `null`, `Set-Cookie`, or a field the transport owns such as `Content-Length` or `Connection` — and travels in the raw headers instead. |
 | {{< def "class-invalid-example" >}}invalid-example{{< /def >}} | An example payload that contradicts its own schema. |
 | {{< def "class-invalid-default" >}}invalid-default{{< /def >}} | A `default` that does not typecheck against its own schema. |

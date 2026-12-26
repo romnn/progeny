@@ -24,7 +24,7 @@ mod pagination;
 #[cfg(any(feature = "harness", test))]
 mod payload;
 mod presence;
-mod reading;
+pub(crate) mod reading;
 mod registrable;
 mod route;
 mod security;
@@ -307,9 +307,9 @@ pub(crate) struct FormSpec {
     /// in its [`StyleContract`], for the same reason: a single-occurrence exploded array on the
     /// wire is byte-identical to a scalar, and only the schema can tell the reader which it was.
     ///
-    /// `None` when the schema does not declare the member at all — an `encoding` row can name a
-    /// member captured only through `additionalProperties` — and the reader falls back to the
-    /// repetition heuristic rather than trusting a guess.
+    /// `None` where it can also be a scalar, or when the schema does not declare the member at all
+    /// — an `encoding` row can name a member captured only through `additionalProperties` — and the
+    /// reader goes by what arrives rather than trusting a guess.
     pub(crate) array: Option<bool>,
     /// Whether the member's schema says it is an object, which a flat spelling alternates the
     /// members of; `None` where the schema does not declare the member.
@@ -580,6 +580,15 @@ pub(crate) mod tests {
         document: Value,
         config: &Config,
     ) -> eyre::Result<(ApiModel, Vec<Diagnostic>)> {
+        let (model, _, diagnostics) = model_and_contracts(document, config)?;
+        Ok((model, diagnostics))
+    }
+
+    /// The same, with the contracts the model's types are among.
+    pub(crate) fn model_and_contracts(
+        document: Value,
+        config: &Config,
+    ) -> eyre::Result<(ApiModel, contract::Contracts, Vec<Diagnostic>)> {
         let mut ctx = Ctx::new();
         let normalized = normalize::normalize(document, &mut ctx)?;
         let parsed = doc_parse::document(normalized, &mut ctx);
@@ -587,10 +596,9 @@ pub(crate) mod tests {
         let shapes = shape::classify(&resolved, crate::config::IntegerWidth::Wide, &mut ctx);
         let contracts = contract::build(&resolved, &shapes, config, &mut ctx)?;
         let model = build(&resolved, &shapes, &contracts, config, &mut ctx)?;
-        Ok((model, ctx.into_diagnostics()))
+        Ok((model, contracts, ctx.into_diagnostics()))
     }
 
-    /// A document with the given paths object.
     pub(crate) fn with_paths(paths: Value) -> Value {
         let mut root = serde_json::Map::new();
         root.insert("openapi".to_owned(), Value::String("3.1.0".to_owned()));
@@ -616,7 +624,7 @@ pub(crate) mod tests {
         let mut document = with_paths(json!({"/items": {"get": {
             "operationId": "list",
             "parameters": [{
-                "name": "page", "in": "query", "style": "deepObject", "explode": true,
+                "name": "page", "in": "query", "style": "form", "explode": false,
                 "schema": {"$ref": "#/components/schemas/Page"},
             }],
             "responses": {"200": {"description": "ok"}},

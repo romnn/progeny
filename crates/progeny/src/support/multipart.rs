@@ -1402,11 +1402,11 @@ mod tests {
         // and the text part is read as the integer its type says it is.
         let reading = Reading::Object {
             members: &[
-                ("file", Reading::Keep),
-                ("files", Reading::Keep),
-                ("meta", Reading::Keep),
-                ("tags", Reading::Keep),
-                ("retention_days", Reading::Spelled),
+                ("file", &Reading::Keep),
+                ("files", &Reading::Keep),
+                ("meta", &Reading::Keep),
+                ("tags", &Reading::Keep),
+                ("retention_days", &Reading::Spelled),
             ],
             others: &Reading::Spelled,
         };
@@ -1443,7 +1443,7 @@ mod tests {
     /// The plan the generator gives a list of strings captured by `additionalProperties` in a
     /// multipart body, beside a declared string member.
     const CAPTURED_LIST: Reading = Reading::Object {
-        members: &[("name", Reading::Keep)],
+        members: &[("name", &Reading::Keep)],
         others: &Reading::Whole(&Reading::Items(&Reading::Keep)),
     };
 

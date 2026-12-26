@@ -24,6 +24,25 @@
   a directory stops before it writes anything.
 - **Breaking: `packaging = "workspace"` writes no `README.md`.** How to publish the packages is a
   comment in the workspace's `Cargo.toml`; delete the file an earlier version left.
+- **Breaking: an object within a `deepObject` is sent in brackets,** `filter[born][after]=7`, where
+  it was one JSON text under `filter[born]`. The generated server reads both. Such an object leaves
+  out a member that is `null`. A list in it, and an object more than five keys deep, are still sent
+  as their JSON text; the list is reported as `query-serialization-style`.
+- **A query parameter or form member that is a value or a list of them reads both.** The generated
+  server read only the first of several values.
+- **Breaking: a parameter that is one of several lists is a list.** In a style that only lists have it
+  was left out, so the operation gains it, and elsewhere it is sent and read as one.
+- **A union of texts keeps its text.** The generated server read `5` or `true` as JSON where every
+  branch is a string or an enum of them, and handed it on as `Unknown` or refused it.
+- **A `deepObject` member of a form body reaches the handler,** where the generated server dropped
+  it.
+- **Breaking: a form or multipart body that can be `null` or is an alias is written like any other.**
+  An object under `explode: false` goes as `k,v` there where it was JSON, and a union with a number as
+  JSON where it was plain text, so update both sides together.
+- **A form body that is not an object is an error,** where the client sent an empty one.
+- **An empty body is no longer missing where it is a value,** such as a required file without bytes
+  or a required form with nothing set, which the generated server refused with a `400`. An optional
+  multipart body that is left out is `None`, also without a `Content-Type`.
 
 ## v0.3.0
 

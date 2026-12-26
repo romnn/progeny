@@ -200,8 +200,7 @@ pub enum Reading {
     /// The JSON value a string spells, when it spells a number, a boolean, an object or an array;
     /// any other string is unchanged.
     ///
-    /// An array has each element read this way, and an object that arrived as an object has its
-    /// string members read this way, one level deep.
+    /// An array has each element read this way, and an object that arrived as an object each member.
     /// This is the reading of every position whose type cannot say whether its text is a string:
     /// arbitrary JSON, and unions.
     /// It is also the reading of a compound the client wrote as one JSON text, which is parsed once
@@ -216,13 +215,13 @@ pub enum Reading {
     /// [`Self::Spelled`].
     ///
     /// A lone string is parsed once when it spells a JSON array, and is otherwise unchanged.
-    Tuple(&'static [Reading]),
+    Tuple(&'static [&'static Reading]),
     /// An object whose members are each read by the row that names them, and by `others` where no
     /// row does.
     ///
     /// A lone string is parsed once when it spells a JSON object, and is otherwise unchanged.
     Object {
-        members: &'static [(&'static str, Reading)],
+        members: &'static [(&'static str, &'static Reading)],
         others: &'static Reading,
     },
     /// A compound that arrives either as one JSON text of the whole value or already rebuilt.
@@ -268,7 +267,8 @@ fn read_by(value: Value, reading: &Reading) -> Value {
                 .into_iter()
                 .enumerate()
                 .map(|(position, item)| {
-                    read_by(item, rows.get(position).unwrap_or(&Reading::Spelled))
+                    let row = rows.get(position).copied();
+                    read_by(item, row.unwrap_or(&Reading::Spelled))
                 })
                 .collect(),
         ),
@@ -281,7 +281,7 @@ fn read_by(value: Value, reading: &Reading) -> Value {
                     let row = members
                         .iter()
                         .find(|(member, _)| *member == name)
-                        .map_or(*others, |(_, row)| row);
+                        .map_or(*others, |(_, row)| *row);
                     let field = read_by(field, row);
                     (name, field)
                 })
@@ -329,57 +329,15 @@ fn spelled(value: Value) -> Value {
         },
         Value::Array(items) => Value::Array(items.into_iter().map(spelled).collect()),
         // An object that arrived as an object was rebuilt from text member by member — a
-        // `deepObject` or a flat `form` spelling — so its members are text to re-read, one level
-        // deep as the writer spelled them.
+        // `deepObject` or a flat `form` spelling — so its members are text to re-read, and so are
+        // those of an object that the brackets of a `deepObject` put in it.
         Value::Object(members) => Value::Object(
             members
                 .into_iter()
-                .map(|(name, member)| match member {
-                    Value::String(_) => (name, spelled(member)),
-                    other => (name, other),
-                })
+                .map(|(name, member)| (name, spelled(member)))
                 .collect(),
         ),
         other => other,
-    }
-}
-
-/// A body the description marked required.
-///
-/// Split from [`optional_body`] rather than taking a flag, so that the handler's argument is `T`
-/// where the description said required and `Option<T>` where it did not — the same distinction the
-/// parameter structs carry, made by the type rather than by a check the handler has to repeat.
-///
-/// # Errors
-/// When the body is absent, or present and unreadable.
-pub fn required_body<T, E: std::fmt::Display>(
-    found: Result<Option<T>, E>,
-    operation: &'static str,
-) -> Result<T, Rejection> {
-    match found {
-        Ok(Some(body)) => Ok(body),
-        Ok(None) => Err(Rejection::MissingBody { operation }),
-        Err(source) => Err(Rejection::InvalidBody {
-            operation,
-            detail: source.to_string(),
-        }),
-    }
-}
-
-/// A body the description did not mark required, where absent is simply absent.
-///
-/// # Errors
-/// When the body is present and unreadable.
-pub fn optional_body<T, E: std::fmt::Display>(
-    found: Result<Option<T>, E>,
-    operation: &'static str,
-) -> Result<Option<T>, Rejection> {
-    match found {
-        Ok(body) => Ok(body),
-        Err(source) => Err(Rejection::InvalidBody {
-            operation,
-            detail: source.to_string(),
-        }),
     }
 }
 
@@ -391,7 +349,7 @@ mod tests {
     use color_eyre::eyre::{self, OptionExt as _};
     use serde_json::json;
 
-    use super::{Reading, Rejection, RejectionResponse, optional_body, read, required_body, typed};
+    use super::{Reading, Rejection, RejectionResponse, read, typed};
 
     /// The reader inverts exactly what the writer emits, one compound level deep.
     ///
@@ -522,7 +480,7 @@ mod tests {
             rating: i32,
         }
         let reading = Reading::Object {
-            members: &[("note", Reading::Keep), ("rating", Reading::Spelled)],
+            members: &[("note", &Reading::Keep), ("rating", &Reading::Spelled)],
             others: &Reading::Spelled,
         };
         let parsed: Upload = typed(json!({"note": "a note", "rating": "4"}), &reading)?;
@@ -545,7 +503,7 @@ mod tests {
             count: i64,
         }
         let reading = Reading::Object {
-            members: &[("label", Reading::Keep), ("count", Reading::Spelled)],
+            members: &[("label", &Reading::Keep), ("count", &Reading::Spelled)],
             others: &Reading::Spelled,
         };
         let parsed: Login = typed(json!({"label": "true", "count": "4"}), &reading)?;
@@ -580,7 +538,7 @@ mod tests {
         let labels: Labels = typed(
             arrived.clone(),
             &Reading::Object {
-                members: &[("count", Reading::Spelled)],
+                members: &[("count", &Reading::Spelled)],
                 others: &Reading::Keep,
             },
         )?;
@@ -597,7 +555,7 @@ mod tests {
         let counts: Counts = typed(
             json!({"count": "4", "other": "7"}),
             &Reading::Object {
-                members: &[("count", Reading::Spelled)],
+                members: &[("count", &Reading::Spelled)],
                 others: &Reading::Spelled,
             },
         )?;
@@ -606,17 +564,28 @@ mod tests {
 
     /// A tuple is read position by position, so a string position keeps its text beside an
     /// integer position that needs re-reading.
+    /// Every object in a value that arrived rebuilt was rebuilt too, so its text is re-read as
+    /// deep as it goes, while a compound that was one text is as its JSON says.
+    #[test_util::test]
+    fn an_object_within_a_rebuilt_one_is_read_as_it_is() {
+        let arrived = json!({"range": {"bounds": {"gte": "7"}}, "text": "{\"a\": \"7\"}"});
+        assert_eq!(
+            typed::<serde_json::Value>(arrived, &Reading::Spelled)?,
+            json!({"range": {"bounds": {"gte": 7}}, "text": {"a": "7"}})
+        );
+    }
+
     #[test_util::test]
     fn a_tuple_is_read_position_by_position() {
         let pair: (String, i64) = typed(
             json!(["9", "4"]),
-            &Reading::Tuple(&[Reading::Keep, Reading::Spelled]),
+            &Reading::Tuple(&[&Reading::Keep, &Reading::Spelled]),
         )?;
         assert_eq!(pair, ("9".to_owned(), 4));
         // A tuple written as one JSON text is parsed once and not read any further.
         let pair: (String, i64) = typed(
             json!(r#"["9",4]"#),
-            &Reading::Tuple(&[Reading::Keep, Reading::Spelled]),
+            &Reading::Tuple(&[&Reading::Keep, &Reading::Spelled]),
         )?;
         assert_eq!(pair, ("9".to_owned(), 4));
     }
@@ -663,7 +632,7 @@ mod tests {
             cursor: String,
         }
         let reading = Reading::Object {
-            members: &[("number", Reading::Spelled), ("cursor", Reading::Keep)],
+            members: &[("number", &Reading::Spelled), ("cursor", &Reading::Keep)],
             others: &Reading::Spelled,
         };
         let page: Page = typed(json!({"number": "2", "cursor": "20"}), &reading)?;
@@ -708,7 +677,7 @@ mod tests {
             count: i64,
         }
         let reading = Reading::Object {
-            members: &[("label", Reading::Keep), ("count", Reading::Spelled)],
+            members: &[("label", &Reading::Keep), ("count", &Reading::Spelled)],
             others: &Reading::Spelled,
         };
         let rejected = typed::<Login>(json!({"label": 4, "count": "4"}), &reading)
@@ -717,20 +686,6 @@ mod tests {
         assert!(
             rejected.to_string().contains("expected a string"),
             "{rejected}"
-        );
-    }
-
-    #[test_util::test]
-    fn an_optional_body_that_is_absent_is_not_a_rejection() {
-        let absent: Result<Option<i32>, Infallible> = Ok(None);
-        assert_eq!(optional_body(absent, "createPet")?, None);
-        assert_eq!(
-            required_body(absent, "createPet")
-                .err()
-                .ok_or_eyre("the test expects this operation to fail")?,
-            Rejection::MissingBody {
-                operation: "createPet"
-            }
         );
     }
 

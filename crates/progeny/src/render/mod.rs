@@ -5213,7 +5213,10 @@ mod tests {
             "{manifest}"
         );
         let server = &rendered[camino::Utf8Path::new("src/server.rs")];
-        assert!(server.contains("map(::bytes::Bytes::from)"), "{server}");
+        assert!(
+            server.contains("::bytes::Bytes::from(support::byte_body(body))"),
+            "{server}"
+        );
     }
 
     #[test_util::test]

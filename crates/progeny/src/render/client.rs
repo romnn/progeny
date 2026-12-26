@@ -1684,6 +1684,12 @@ fn request_body(operation: &OperationContract, operation_name: &str) -> TokenStr
     let Some(contract) = &operation.body else {
         return TokenStream::new();
     };
+    let not_a_form = quote! {
+        Error::Decode(support::DecodeError::new(
+            ::reqwest::StatusCode::BAD_REQUEST,
+            ::serde::de::Error::custom(support::NotAForm::new(#operation_name)),
+        ))
+    };
     let inner = match contract {
         BodyContract::Json { content_type, .. } => {
             if content_type == "application/json" {
@@ -1698,30 +1704,26 @@ fn request_body(operation: &OperationContract, operation_name: &str) -> TokenStr
                 }
             }
         }
+        // A form or multipart body whose value is not an object has no member names, so there is
+        // nothing to name its members after. That is a body the document typed as something other
+        // than an object, and reporting it at send time is the only place it can be reported: the
+        // type is legal Rust and the failure is about this one call.
         BodyContract::Form { specs, .. } => {
             let specs = form_specs(specs);
             let set = body_content_type(operation, "application/x-www-form-urlencoded");
             quote! {
                 let value = support::to_value(body, #operation_name).map_err(Error::Decode)?;
+                let form = support::style::form_body(&value, #specs).ok_or_else(|| #not_a_form)?;
                 #set
-                request = request.body(support::style::form_body(&value, #specs));
+                request = request.body(form);
             }
         }
         BodyContract::Multipart { parts, .. } => {
             let parts = part_specs(parts);
-            // A multipart body whose value is not an object has no member names, so there is
-            // nothing to name the parts after. That is a body the document typed as something
-            // other than an object, and reporting it at send time is the only place it can be
-            // reported: the type is legal Rust and the failure is about this one call.
             quote! {
                 let value = support::to_value(body, #operation_name).map_err(Error::Decode)?;
                 let (content_type, bytes) =
-                    support::multipart::body(&value, #parts).ok_or_else(|| {
-                        Error::Decode(support::DecodeError::new(
-                            ::reqwest::StatusCode::BAD_REQUEST,
-                            ::serde::de::Error::custom(support::NotAForm::new(#operation_name)),
-                        ))
-                    })?;
+                    support::multipart::body(&value, #parts).ok_or_else(|| #not_a_form)?;
                 request = request
                     .header(::reqwest::header::CONTENT_TYPE, content_type)
                     .body(bytes);
@@ -1791,14 +1793,8 @@ pub(super) fn form_specs(specs: &[FormSpec]) -> TokenStream {
         let name = &spec.wire_name;
         let style = style_tokens(spec.style);
         let explode = spec.explode;
-        let array = spec.array.map_or_else(
-            || quote! { ::std::option::Option::None },
-            |array| quote! { ::std::option::Option::Some(#array) },
-        );
-        let object = spec.object.map_or_else(
-            || quote! { ::std::option::Option::None },
-            |object| quote! { ::std::option::Option::Some(#object) },
-        );
+        let array = super::server::option_tokens(spec.array);
+        let object = super::server::option_tokens(spec.object);
         quote! {
             support::style::FormSpec {
                 name: #name, style: #style, explode: #explode, array: #array, object: #object,

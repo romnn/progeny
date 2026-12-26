@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::Build;
 use crate::api::style::{self, ParamShape};
-use crate::api::{Location, ParamContract, Reading, reading};
+use crate::api::{Location, ParamContract, Reading, Style, reading};
 use crate::contract::{ContractKind, Contracts, Namer, RustIdent, TypeRef};
 use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer};
 use crate::doc::{Operation, Parameter, PathItem};
@@ -109,6 +109,9 @@ impl Build<'_> {
                     },
                 ));
             }
+            if style.style() == Style::DeepObject && holds_list(&ty, self.contracts) {
+                ctx.report(list_in_brackets(at.child("parameters").child(name.clone())));
+            }
             let credential = style.location() == Location::Header
                 && CREDENTIAL_HEADERS
                     .iter()
@@ -118,7 +121,7 @@ impl Build<'_> {
             let reading = if style.content() {
                 Reading::Keep
             } else {
-                reading::parameter(&ty, self.contracts)
+                reading::parameter(&ty, style.style(), self.contracts)
             };
             params.push(ParamContract {
                 rust_name: used.unique(RustIdent::field(&name)),
@@ -174,7 +177,45 @@ impl Build<'_> {
     }
 }
 
-/// Which of the three serialization shapes a parameter's *type* has.
+/// The finding for a `deepObject` that holds a list, at `location`.
+pub(super) fn list_in_brackets(location: JsonPointer) -> Diagnostic {
+    Diagnostic::new(
+        BreakageClass::QuerySerializationStyle,
+        Action::Degrade,
+        location,
+        "a `deepObject` holds a list, which neither OpenAPI nor a convention gives a spelling; \
+         the client writes it as JSON text, which only a server that expects it reads",
+    )
+}
+
+/// Whether a value of this type can hold a list below its own level, however deep.
+pub(super) fn holds_list(ty: &TypeRef, contracts: &Contracts) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut rest = vec![ty];
+    while let Some(ty) = rest.pop() {
+        match ty {
+            TypeRef::Option(inner)
+            | TypeRef::Presence(inner)
+            | TypeRef::Boxed(inner)
+            | TypeRef::Map(inner) => rest.push(inner),
+            TypeRef::Vec(_) | TypeRef::Array(..) | TypeRef::Tuple(_) => return true,
+            TypeRef::Named(index) if seen.insert(*index) => {
+                match contracts
+                    .get(*index)
+                    .map(crate::contract::TypeContract::kind)
+                {
+                    Some(ContractKind::Tuple { .. }) => return true,
+                    Some(kind) => rest.extend(kind.references()),
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Which of the serialization shapes a parameter's *type* has.
 ///
 /// The type, not the classified schema shape, because the two can disagree and the type is the one
 /// the extraction decodes into: orb's `status[]` is a nullable array, which classifies as a union
@@ -182,41 +223,61 @@ impl Build<'_> {
 /// rendered field was `Option<Vec<String>>` — and the server rejected the very requests its own
 /// client builds. Wrappers that do not change what the wire carries are looked through; named
 /// types are looked *into*, because an alias of an array is an array on the wire.
+/// Each is looked into once: `A(Option<Box<A>>)` is a legitimate recursive type, and one that two
+/// branches of a union share has said what it adds to the union.
 pub(super) fn param_shape(ty: &TypeRef, contracts: &Contracts) -> ParamShape {
-    let mut ty = ty;
-    // The named types looked into so far, so that a type reaching itself through wrappers ends the
-    // walk instead of looping: `A(Option<Box<A>>)` is a legitimate recursive type.
-    let mut followed = BTreeSet::new();
-    loop {
+    let mut seen = BTreeSet::new();
+    let mut rest = vec![ty];
+    let mut shapes = BTreeSet::new();
+    let mut is_union = false;
+    while let Some(ty) = rest.pop() {
         match ty {
-            TypeRef::Option(inner) | TypeRef::Presence(inner) | TypeRef::Boxed(inner) => ty = inner,
-            TypeRef::Vec(_) | TypeRef::Array(..) | TypeRef::Tuple(_) => return ParamShape::Array,
+            TypeRef::Option(inner) | TypeRef::Presence(inner) | TypeRef::Boxed(inner) => {
+                rest.push(inner);
+            }
+            TypeRef::Vec(_) | TypeRef::Array(..) | TypeRef::Tuple(_) => {
+                shapes.insert(ParamShape::Array);
+            }
             // Serialized as an object; it only ever sits in a multipart body, never a parameter.
-            TypeRef::Map(_) | TypeRef::Upload => return ParamShape::Object,
-            // A type met again wraps nothing but itself on this path, which says no more about
-            // its shape on the wire than an unresolvable index does.
-            TypeRef::Named(index) if !followed.insert(*index) => return ParamShape::Primitive,
+            TypeRef::Map(_) | TypeRef::Upload => {
+                shapes.insert(ParamShape::Object);
+            }
+            TypeRef::Named(index) if !seen.insert(*index) => {}
             TypeRef::Named(index) => match contracts
                 .get(*index)
                 .map(crate::contract::TypeContract::kind)
             {
-                Some(ContractKind::Struct { .. }) => return ParamShape::Object,
-                Some(ContractKind::Tuple { .. }) => return ParamShape::Array,
-                Some(ContractKind::Newtype { inner } | ContractKind::Alias { target: inner }) => {
-                    ty = inner;
+                Some(ContractKind::Struct { .. }) => {
+                    shapes.insert(ParamShape::Object);
                 }
-                // String enums and unions serialize as whatever scalar their value is; `None` is
-                // an unresolvable index, which the type path renderer also treats as opaque.
+                Some(ContractKind::Tuple { .. }) => {
+                    shapes.insert(ParamShape::Array);
+                }
+                Some(ContractKind::Newtype { inner } | ContractKind::Alias { target: inner }) => {
+                    rest.push(inner);
+                }
+                Some(ContractKind::Enum { variants, .. }) => {
+                    is_union = true;
+                    rest.extend(variants.iter().map(|variant| &variant.ty));
+                }
+                Some(ContractKind::CarriedTagEnum { kinds, .. }) => {
+                    is_union = true;
+                    shapes.insert(ParamShape::Object);
+                    rest.extend(kinds.iter().map(|kind| &kind.ty));
+                }
+                // String enums and the other unions serialize as whatever scalar their value is;
+                // `None` is an unresolvable index, which the type path renderer also treats as
+                // opaque.
                 // A *tagged* union's value is always an object, and it is still `Primitive`, the
                 // ruling untagged object unions get too, so the two stay consistent.
                 Some(
                     ContractKind::StringEnum { .. }
-                    | ContractKind::Enum { .. }
                     | ContractKind::TaggedEnum { .. }
-                    | ContractKind::CarriedTagEnum { .. }
                     | ContractKind::KeyedEnum { .. },
                 )
-                | None => return ParamShape::Primitive,
+                | None => {
+                    shapes.insert(ParamShape::Primitive);
+                }
             },
             TypeRef::Unit
             | TypeRef::Bool
@@ -224,8 +285,16 @@ pub(super) fn param_shape(ty: &TypeRef, contracts: &Contracts) -> ParamShape {
             | TypeRef::F64
             | TypeRef::String
             | TypeRef::Format(_)
-            | TypeRef::Value => return ParamShape::Primitive,
+            | TypeRef::Value => {
+                shapes.insert(ParamShape::Primitive);
+            }
         }
+    }
+    let is_array = shapes.contains(&ParamShape::Array);
+    match (is_union, is_array, shapes.len()) {
+        (true, true, 2..) => ParamShape::PrimitiveOrArray,
+        (true, false, _) => ParamShape::Primitive,
+        _ => shapes.first().copied().unwrap_or(ParamShape::Primitive),
     }
 }
 
@@ -236,6 +305,7 @@ mod tests {
     use serde_json::json;
 
     use crate::api::Location;
+    use crate::api::style::ParamShape;
     use crate::api::tests::{model_of, with_paths};
     use crate::contract::TypeRef;
     use crate::diag::Action;
@@ -497,6 +567,75 @@ mod tests {
                 .filter(|found| found.class() == crate::BreakageClass::NonproductiveCycle)
                 .count(),
         })
+    }
+
+    /// A union can be a scalar, a list, or both, and `deepObject` can hold a list, which is
+    /// reported.
+    #[test_util::test]
+    fn a_union_with_a_list_is_a_scalar_or_a_list() {
+        let list = |of: &str| json!({"type": "array", "items": {"type": of}});
+        let tagged = |tag: &str| json!({"type": "object", "required": ["kind"], "properties": {"kind": {"const": tag}}});
+        let parameter = |name: &str, style: &str, schema: serde_json::Value| json!({"name": name, "in": "query", "style": style, "schema": schema});
+        let mut document = with_paths(json!({
+            "/pets": {"get": {
+                "operationId": "listPets",
+                "parameters": [
+                    parameter("nested", "form", json!({"$ref": "#/components/schemas/Nested"})),
+                    parameter("either", "form", json!({"oneOf": [{"type": "string"}, list("string")]})),
+                    parameter("tagged", "form", json!({"$ref": "#/components/schemas/Tagged"})),
+                    parameter("lists", "form", json!({"oneOf": [list("integer"), list("boolean")]})),
+                    parameter("deep", "deepObject", json!({"type": "object", "properties": {
+                        "in": {"type": "object", "properties": {"ids": list("string")}},
+                    }})),
+                    parameter("plain", "deepObject", json!({"type": "object", "properties": {
+                        "in": {"type": "object", "properties": {"id": {"type": "string"}}},
+                    }})),
+                    parameter("scalars", "form", json!({"oneOf": [{"type": "string"}, {"type": "integer"}]})),
+                ],
+                "responses": {"200": {"description": "ok"}},
+            }},
+        }));
+        // Both branches lead to the one list.
+        document["components"] = json!({"schemas": {
+            "Ids": list("string"),
+            "Some": {"oneOf": [{"$ref": "#/components/schemas/Ids"}, {"type": "null"}]},
+            "Nested": {"oneOf": [
+                {"$ref": "#/components/schemas/Some"},
+                {"$ref": "#/components/schemas/Ids"},
+                {"type": "integer"},
+            ]},
+            "Cat": tagged("cat"),
+            "Dog": tagged("dog"),
+            "Tagged": {"oneOf": [
+                {"$ref": "#/components/schemas/Cat"},
+                {"$ref": "#/components/schemas/Dog"},
+                list("string"),
+            ]},
+        }});
+        let (model, diagnostics) = model_of(document)?;
+        let shapes: Vec<(&str, ParamShape)> = model.operations()[0]
+            .params
+            .iter()
+            .map(|param| (param.wire_name.as_str(), param.style.shape()))
+            .collect();
+        assert_eq!(
+            shapes,
+            [
+                ("deep", ParamShape::Object),
+                ("either", ParamShape::PrimitiveOrArray),
+                ("lists", ParamShape::Array),
+                ("nested", ParamShape::PrimitiveOrArray),
+                ("plain", ParamShape::Object),
+                ("scalars", ParamShape::Primitive),
+                ("tagged", ParamShape::PrimitiveOrArray),
+            ]
+        );
+        let reported: Vec<String> = diagnostics
+            .iter()
+            .filter(|found| found.class() == crate::BreakageClass::QuerySerializationStyle)
+            .map(|found| found.location().to_string())
+            .collect();
+        assert_eq!(reported, ["/paths/~1pets/get/parameters/deep"]);
     }
 
     /// A parameter typed by two unions naming only each other (#124) describes no finite value,
