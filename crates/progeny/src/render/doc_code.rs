@@ -113,8 +113,12 @@ fn relabelled(markdown: &str) -> String {
                 let fence = fence_around(&code);
                 out.extend([&markdown[copied..line], outer, &fence, "text\n"]);
                 for line in code.lines() {
-                    let line = [&inner, line].concat();
-                    out.extend([line.trim_end(), "\n"]);
+                    let inner = if line.is_empty() {
+                        inner.trim_end()
+                    } else {
+                        &inner
+                    };
+                    out.extend([inner, line, "\n"]);
                 }
                 out.extend([inner.as_str(), &fence]);
                 if code.ends_with('\n') {
@@ -276,6 +280,15 @@ mod tests {
 
                 ```rust,ignore
                 code"}
+        );
+    }
+
+    /// Spaces at the end of a line are part of the code, in a line of nothing else too.
+    #[test]
+    fn spaces_at_the_end_of_a_line_stay() {
+        assert_eq!(
+            labelled("    one  \n      \n    two"),
+            "```text\none  \n  \ntwo\n```"
         );
     }
 
