@@ -4947,6 +4947,39 @@ mod tests {
         assert!(!types.contains("uuid::Uuid"), "{types}");
     }
 
+    /// A wildcard and a stray member are no content type to send, so the server names a real one.
+    #[test_util::test]
+    fn the_server_writes_a_content_type_where_the_document_has_none() {
+        let content = |media_type: &str| {
+            json!({"description": "d", "content": {
+                media_type: {"schema": {"type": "string", "format": "binary"}},
+            }})
+        };
+        let document = json!({
+            "openapi": "3.1.0",
+            "info": {"title": "t", "version": "1"},
+            "paths": {"/files": {"get": {"operationId": "getFile", "responses": {
+                "200": content("image/png"),
+                "201": content("image/*"),
+                "202": content("*/*"),
+                "203": content("text/*"),
+                "400": content("string"),
+            }}}},
+        });
+        let rendered = files(document, &Config::default())?;
+        let server = &rendered[camino::Utf8Path::new("src/server.rs")];
+        let flat: String = server.split_whitespace().collect();
+        for reply in [
+            r#"respond_bytes(200u16,"image/png""#,
+            r#"respond_bytes(201u16,"application/octet-stream""#,
+            r#"respond_bytes(202u16,"application/octet-stream""#,
+            r#"respond_text(203u16,"text/plain""#,
+            r#"respond_bytes(400u16,"application/octet-stream""#,
+        ] {
+            assert!(flat.contains(reply), "{reply}: {server}");
+        }
+    }
+
     /// Every crate of a workspace declares each format crate its source names, including a types
     /// crate whose lenient decoder reads a leaf only a typed header holds.
     ///

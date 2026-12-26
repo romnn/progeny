@@ -345,6 +345,20 @@ pub(crate) fn admits_json(media_type: &str) -> bool {
     is_json_media_type(base) || ["*/*", "*", "application/*"].iter().any(is_open)
 }
 
+/// Whether `base`, a media type without its parameters, is a type and a subtype, either of which
+/// may be `*`.
+///
+/// A document can write anything as the key of a `content` map, such as another member of the
+/// response in the wrong place, and neither a header nor a server can name that.
+pub(crate) fn is_media_range(base: &str) -> bool {
+    let is_token = |part: &str| {
+        let is_token_char = |it: char| it.is_ascii_alphanumeric() || "*!#$&^_.+-".contains(it);
+        !part.is_empty() && part.chars().all(is_token_char)
+    };
+    base.split_once('/')
+        .is_some_and(|(kind, subtype)| is_token(kind) && is_token(subtype))
+}
+
 /// Whether a media type is `multipart/form-data`, whatever its parameters.
 ///
 /// Defined here for the same reason: the type layer gives a multipart body its own form, and
