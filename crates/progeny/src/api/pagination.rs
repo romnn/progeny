@@ -17,13 +17,16 @@ use crate::config::{Config, Pagination};
 use crate::contract::{ContractKind, Contracts, Presence, RustIdent, TypeIndex, TypeRef};
 use crate::diag::{JsonPointer, RejectError, RejectKind};
 
+use super::style::ParamShape;
 use super::{Location, OperationContract};
 
 /// One operation's validated pagination, in the terms the renderer needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PaginationContract {
-    /// The cursor parameter's Rust name, for the builder setter the stream drives.
+    /// The cursor parameter's Rust name, for the params field the stream sets.
     pub(crate) cursor_param: RustIdent,
+    /// What the params field holds the cursor in, from the outside in.
+    pub(crate) cursor_wraps: Vec<Wrap>,
     /// Member path to the next cursor, one step per member.
     pub(crate) next_cursor: Vec<Step>,
     /// Member path to the page's items, one step per member.
@@ -46,18 +49,17 @@ pub(crate) struct Step {
     pub(crate) wire_name: String,
     /// The struct the member belongs to, in the form the response decodes into.
     pub(crate) holder: TypeIndex,
-    pub(crate) held: Held,
+    /// What the member holds its value in, from the outside in.
+    pub(crate) wraps: Vec<Wrap>,
 }
 
-/// How a member's field holds its value.
+/// Something that a stream takes a value out of, and puts the next cursor back into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Held {
-    /// Always, as itself.
-    Plain,
-    /// In an `Option`.
+pub(crate) enum Wrap {
     Option,
-    /// In a presence type, which tells absent from `null`.
+    /// The type that tells absent from `null`.
     Presence,
+    Box,
 }
 
 /// Attach every declaration to its operation, or refuse to generate.
@@ -121,7 +123,7 @@ fn resolve(
         operation,
         "items",
     )?;
-    let item = match strip(&item_ty) {
+    let item = match item_ty {
         TypeRef::Vec(inner) => *inner,
         other => {
             return Err(reject(
@@ -168,7 +170,8 @@ fn resolve(
     // The cursor goes back out through the parameter it came from, so the two have to be the same
     // shape. Checked rather than coerced: a cursor read as a number and sent as a string is the
     // kind of mismatch that only shows up against the live service.
-    if strip(&cursor_ty) != strip(&cursor.ty) {
+    let (param_wraps, param_ty) = unwrapped(&cursor.ty, contracts);
+    if cursor_ty != param_ty {
         return Err(reject(
             &at,
             format!(
@@ -176,15 +179,29 @@ fn resolve(
                  {}; the stream would have to invent a conversion",
                 operation.rust_name,
                 declared.next_cursor,
-                describe(&strip(&cursor_ty)),
+                describe(&cursor_ty),
                 declared.cursor_param,
-                describe(&strip(&cursor.ty))
+                describe(&param_ty)
             ),
         ));
     }
 
+    // An empty list or object can leave nothing on the wire, which asks for the first page again.
+    if cursor.style.shape() != ParamShape::Primitive && !cursor.style.content() {
+        return Err(reject(
+            &at,
+            format!(
+                "`{}` sends its cursor as `{}`, which can be a list or an object; an empty one is \
+                 sent as nothing, and the stream would start over",
+                operation.rust_name, declared.cursor_param
+            ),
+        ));
+    }
+
+    let optional = (!cursor.required).then_some(Wrap::Option);
     Ok(PaginationContract {
         cursor_param: cursor.rust_name.clone(),
+        cursor_wraps: optional.into_iter().chain(param_wraps).collect(),
         next_cursor,
         items,
         item,
@@ -254,7 +271,8 @@ fn success_arm(operation: &OperationContract) -> Option<(RustIdent, TypeRef)> {
     Some((only.rust_name.clone(), only.body.json_type()?.clone()))
 }
 
-/// Where a walk ended: the steps it took, and the type and declared presence of the last member.
+/// Where a walk ended: the steps it took, and the last member's declared presence and the type of
+/// the value it holds.
 struct Walked {
     steps: Vec<Step>,
     ty: TypeRef,
@@ -270,7 +288,7 @@ fn walk(
     operation: &OperationContract,
     what: &str,
 ) -> Result<Walked, RejectError> {
-    let mut current = from.clone();
+    let (_, mut current) = unwrapped(from, contracts);
     let mut presence = Presence::Required;
     let mut steps = Vec::new();
     for (depth, segment) in path.split('.').enumerate() {
@@ -290,14 +308,14 @@ fn walk(
                 ),
             ));
         }
-        let TypeRef::Named(index) = strip(&current) else {
+        let TypeRef::Named(index) = current else {
             return Err(reject(
                 at,
                 format!(
                     "`{}` declares its {what} at `{path}`, and `{segment}` is being looked for in \
                      {}, which has no members",
                     operation.rust_name,
-                    describe(&strip(&current))
+                    describe(&current)
                 ),
             ));
         };
@@ -329,18 +347,15 @@ fn walk(
                 ),
             ));
         };
+        let (wraps, value) = unwrapped(&field.ty, contracts);
         steps.push(Step {
             rust_name: field.rust_name.clone(),
             wire_name: field.wire_name.clone(),
             holder,
-            held: match field.ty {
-                TypeRef::Option(_) => Held::Option,
-                TypeRef::Presence(_) => Held::Presence,
-                _ => Held::Plain,
-            },
+            wraps,
         });
         presence = field.presence;
-        current = field.ty.clone();
+        current = value;
     }
     Ok(Walked {
         steps,
@@ -349,11 +364,20 @@ fn walk(
     })
 }
 
-/// See through the wrappers that do not change what a value *is*.
-fn strip(ty: &TypeRef) -> TypeRef {
-    match ty {
-        TypeRef::Option(inner) | TypeRef::Presence(inner) | TypeRef::Boxed(inner) => strip(inner),
-        other => other.clone(),
+/// What `ty` holds a value in, from the outside in, and the type of that value, with every alias on
+/// the way replaced by what it names.
+fn unwrapped(ty: &TypeRef, contracts: &Contracts) -> (Vec<Wrap>, TypeRef) {
+    let mut wraps = Vec::new();
+    let mut current = ty;
+    loop {
+        let (wrap, inner) = match contracts.unaliased(current) {
+            TypeRef::Option(inner) => (Wrap::Option, inner),
+            TypeRef::Presence(inner) => (Wrap::Presence, inner),
+            TypeRef::Boxed(inner) => (Wrap::Box, inner),
+            value => return (wraps, value.clone()),
+        };
+        wraps.push(wrap);
+        current = inner;
     }
 }
 
@@ -536,6 +560,20 @@ mod tests {
             .ok_or_eyre("the test expects this operation to fail")?;
         let error = error.to_string();
         assert!(error.contains("always present"), "{error}");
+    }
+
+    /// Sent as one query pair per element, an empty list is no cursor at all.
+    #[test_util::test]
+    fn a_cursor_that_can_be_sent_as_nothing_is_refused() {
+        let list = json!({"type": "array", "items": {"type": "string"}});
+        let mut document = document();
+        document["paths"]["/pets"]["get"]["parameters"][0]["schema"] = list.clone();
+        document["components"]["schemas"]["Page"]["properties"]["next"] = list;
+        let error = build_on(document, declaring("cursor", "next", "items"))
+            .err()
+            .ok_or_eyre("the test expects this operation to fail")?;
+        let error = error.to_string();
+        assert!(error.contains("start over"), "{error}");
     }
 
     #[test_util::test]

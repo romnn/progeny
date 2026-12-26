@@ -1366,12 +1366,20 @@ mod tests {
     /// The report names are in `types` only where responses are decoded leniently, so a component
     /// gives way there alone.
     #[test_util::test]
-    fn a_component_gives_way_to_what_the_types_module_names_itself() {
-        let object = json!({"type": "object", "properties": {"id": {"type": "string"}}});
-        let document = with_schemas(json!({"Site": object, "Some": object}));
+    fn a_component_gives_way_to_the_report_of_a_lenient_decode() {
+        let mut document = with_schemas(json!({
+            "Site": {"type": "object", "properties": {"id": {"type": "string"}}},
+        }));
+        // Without a path, nothing is decoded.
+        let (contracts, _) = contracts_of(document.clone(), &Config::default())?;
+        named(&contracts, "Site")?;
+
+        document["paths"] = json!({"/site": {"get": {"responses": {"200": {
+            "description": "ok",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Site"}}},
+        }}}}});
         let (contracts, diagnostics) = contracts_of(document.clone(), &Config::default())?;
         named(&contracts, "Site2")?;
-        named(&contracts, "Some2")?;
         assert!(
             diagnostics
                 .iter()
@@ -1384,7 +1392,6 @@ mod tests {
         };
         let (contracts, _) = contracts_of(document, &strict)?;
         named(&contracts, "Site")?;
-        named(&contracts, "Some2")?;
     }
 
     #[test_util::test]

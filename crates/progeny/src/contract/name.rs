@@ -204,12 +204,6 @@ const SHADOWED: [&str; 12] = [
     "Box", "Option", "Result", "String", "Vec", "bool", "char", "f32", "f64", "i64", "str", "u64",
 ];
 
-/// The constructors the generated `types` module writes unqualified, which a tuple struct of the
-/// name would shadow.
-///
-/// Only types stay clear of them: a variant is always written after its enum.
-pub(crate) const CONSTRUCTORS: [&str; 4] = ["Err", "None", "Ok", "Some"];
-
 /// What the `types` module names of the report that a lenient decode hands back.
 pub(crate) const REPORT: [&str; 7] = [
     "Decoded",

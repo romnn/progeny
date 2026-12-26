@@ -5625,7 +5625,7 @@ mod tests {
         );
         assert!(client.contains("support::decode_lenient("), "{client}");
         assert!(client.contains("pub fn observe("), "{client}");
-        assert!(client.contains(".observed("), "{client}");
+        assert!(client.contains("observed("), "{client}");
         assert!(!client.contains("support::decode_json("), "{client}");
 
         let server = &rendered[camino::Utf8Path::new("src/server.rs")];
@@ -5990,13 +5990,13 @@ mod tests {
         // The decode: headers read into the body's report, then observed once
         assert!(
             flat.contains(
-                "letheaders=decoded.read_headers(CreateAnalysisAcceptedHeaders::read);self.client.observed(operations::Operation::CreateAnalysis,decoded.map(|body|CreateAnalysisAccepted{body,headers"
+                "letheaders=decoded.read_headers(CreateAnalysisAcceptedHeaders::read);observed(self.client,operations::Operation::CreateAnalysis,decoded.map(|body|CreateAnalysisAccepted{body,headers"
             ),
             "{client}"
         );
         assert!(
             flat.contains(
-                "letmutdecoded=support::decode_empty(response,reading).await?;letheaders=decoded.read_headers(CreateAnalysisNoContentHeaders::read);self.client.observed(operations::Operation::CreateAnalysis,decoded.map(|()|CreateAnalysisNoContent{headers}),)"
+                "letmutdecoded=support::decode_empty(response,reading).await?;letheaders=decoded.read_headers(CreateAnalysisNoContentHeaders::read);observed(self.client,operations::Operation::CreateAnalysis,decoded.map(|()|CreateAnalysisNoContent{headers}),)"
             ),
             "{client}"
         );
@@ -6007,7 +6007,7 @@ mod tests {
         // A text body has nothing to tolerate, and its header still reaches the observer.
         assert!(
             flat.contains(
-                "letmutdecoded=support::decode_text(response,reading).await?;letheaders=decoded.read_headers(GetMotdOkHeaders::read);self.client.observed(operations::Operation::GetMotd,"
+                "letmutdecoded=support::decode_text(response,reading).await?;letheaders=decoded.read_headers(GetMotdOkHeaders::read);observed(self.client,operations::Operation::GetMotd,"
             ),
             "{client}"
         );
@@ -6053,7 +6053,7 @@ mod tests {
             ),
             "{client}"
         );
-        assert!(!flat.contains("self.client.observed("), "{client}");
+        assert!(!flat.contains("observed("), "{client}");
         assert!(!flat.contains("lenient_header"), "{client}");
         assert!(client.contains("[`Error::HeaderDecode`]"), "{client}");
 

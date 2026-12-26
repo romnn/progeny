@@ -101,14 +101,21 @@ pub(super) fn run(
     config: &Config,
     ctx: &mut Ctx,
 ) -> Lowered {
+    let has_paths = resolved
+        .document()
+        .paths
+        .as_ref()
+        .is_some_and(|paths| !paths.items.is_empty());
     let mut lower = Lower {
         resolved,
         shapes,
         config,
         uploads: upload_bodies(resolved, shapes),
-        namer: match config.decoding {
-            Decoding::Lenient => Namer::holding(&[&name::CONSTRUCTORS[..], &name::REPORT].concat()),
-            Decoding::Strict => Namer::holding(&name::CONSTRUCTORS),
+        // A document without paths has no response to decode, and so no report.
+        namer: if config.decoding == Decoding::Lenient && has_paths {
+            Namer::holding(&name::REPORT)
+        } else {
+            Namer::default()
         },
         done: BTreeMap::new(),
         types: Vec::new(),

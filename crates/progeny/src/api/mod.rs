@@ -39,7 +39,7 @@ use crate::diag::{Ctx, JsonPointer};
 use crate::resolve::ResolvedDocument;
 use crate::shape::{Docs, Shapes};
 
-pub(crate) use pagination::{Held, PaginationContract};
+pub(crate) use pagination::{PaginationContract, Wrap};
 pub(crate) use reading::{MemberReading, Reading};
 pub(crate) use registrable::RegistrableRoute;
 pub(crate) use route::{PathTemplate, Piece};

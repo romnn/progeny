@@ -38,7 +38,7 @@ paths:
     get:
       operationId: listEvents
       parameters:
-        - {name: after, in: query, schema: {type: string}}
+        - {name: after, in: query, schema: {$ref: "#/components/schemas/Cursor"}}
       responses:
         "200":
           description: One page, whose list, items and cursor can all be missing
@@ -48,8 +48,8 @@ paths:
                 type: object
                 required: [meta]
                 properties:
-                  meta: {type: object, properties: {next: {type: [string, "null"]}}}
-                  events: {type: array, items: {type: [string, "null"]}}
+                  meta: {type: object, properties: {next: {$ref: "#/components/schemas/Cursor"}}}
+                  events: {$ref: "#/components/schemas/Events"}
   /sites:
     get:
       # Names that the generated modules have for something else.
@@ -83,6 +83,8 @@ paths:
               schema: {type: string, format: binary}
 components:
   schemas:
+    Cursor: {anyOf: [{type: [string, "null"]}]}
+    Events: {anyOf: [{type: [array, "null"], items: {type: [string, "null"]}}]}
     Site:
       type: object
       required: [url]
