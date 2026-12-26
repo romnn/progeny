@@ -210,9 +210,6 @@ fn says_generated(contents: impl std::io::BufRead) -> std::io::Result<bool> {
 }
 
 /// The first file in `directory` that the output would replace and progeny did not write.
-///
-/// The modules of a crate carry no notice, so one that is there already is progeny's only beside a
-/// manifest that has it.
 fn foreign_file(output: &Output, directory: &Path) -> std::io::Result<Option<PathBuf>> {
     // `None` where there is no such file.
     let is_ours = |path: &Path| match std::fs::File::open(path) {
@@ -220,11 +217,16 @@ fn foreign_file(output: &Output, directory: &Path) -> std::io::Result<Option<Pat
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     };
-    let has_earlier_output = is_ours(&directory.join("Cargo.toml"))? == Some(true);
     for (path, contents) in &output.files {
         let target = directory.join(path.as_str());
-        let has_notice = says_generated(contents.as_bytes())?;
-        if is_ours(&target)? == Some(false) && (has_notice || !has_earlier_output) {
+        if is_ours(&target)? != Some(false) {
+            continue;
+        }
+        // A crate's modules, `src/types.rs` among them, carry no notice, so one that is there
+        // already is progeny's only beside a manifest that has it.
+        let is_module = !says_generated(contents.as_bytes())?;
+        let manifest = target.ancestors().nth(2).unwrap_or(directory);
+        if !is_module || is_ours(&manifest.join("Cargo.toml"))? != Some(true) {
             return Ok(Some(target));
         }
     }
