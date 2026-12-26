@@ -56,6 +56,9 @@
   server accepts it. One type for both ways, which strict decoding has, holds such a member as an `Option`,
   or as a `Presence` where it can be `null`. A union is no longer told apart by one, which can make it
   arbitrary JSON.
+- **Breaking: a `204` has no body, whatever the description declares for it,** and neither has any other
+  status that HTTP sends without one. The client reported a decode error for a correct reply. The arm's
+  type is `()`, and `bodiless-status` names each body that is left out.
 
 ## v0.3.0
 

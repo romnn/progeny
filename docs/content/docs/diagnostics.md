@@ -55,6 +55,7 @@ The catalogue is closed, with no catch-all: a newly observed way for description
 | {{< def "class-wild-union" >}}wild-union{{< /def >}} | A union whose "any combination may match" semantics has no faithful Rust type. |
 | {{< def "class-colliding-operation-id" >}}colliding-operation-id{{< /def >}} | An operation without an `operationId`, one that sanitizes to a name another operation has, or one whose types would take a name the generated client or server already holds, such as `decode` and the client's `DecodeError`. |
 | {{< def "class-connection-upgrade" >}}connection-upgrade{{< /def >}} | A switching-protocols response the generated surfaces do not hand over. |
+| {{< def "class-bodiless-status" >}}bodiless-status{{< /def >}} | A body declared for a response that HTTP sends none with, such as a `204`; the arm is generated without it. |
 | {{< def "class-repeated-status" >}}repeated-status{{< /def >}} | Two response keys that name the same status or range, such as `4XX` and `4xx`; the key that sorts first gets the arm, and the other is dropped. |
 | {{< def "class-repeated-parameter" >}}repeated-parameter{{< /def >}} | A parameter one list declares again by the same name and location, which OpenAPI forbids; the list's last declaration is the one read, and each earlier one is dropped. |
 | {{< def "class-query-serialization-style" >}}query-serialization-style{{< /def >}} | A parameter style combination OpenAPI leaves undefined, such as a list within a `deepObject`, which is sent as its JSON text. |
