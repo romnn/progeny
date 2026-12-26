@@ -20,6 +20,10 @@
 - **YAML aliases count for what they hold.** A description that nests too deeply through them, or
   copies a hundred megabytes, is rejected where it ended in a crash.
 - **A YAML description that cannot be read says where the problem is,** by its place in the document.
+- **`packaging = "module"` says which dependencies the including crate needs,** as the lines for its
+  `Cargo.toml` in a comment at the top of the file.
+- **Generating a crate or a workspace takes about a third less time.** The generated source is no longer
+  parsed a second time for its manifest.
 - **The CLI does not replace a manifest, crate root or module that it did not write.** A run into such
   a directory stops before it writes anything.
 - **Breaking: `packaging = "workspace"` writes no `README.md`.** How to publish the packages is a
@@ -43,10 +47,6 @@
 - **An empty body is no longer missing where it is a value,** such as a required file without bytes
   or a required form with nothing set, which the generated server refused with a `400`. An optional
   multipart body that is left out is `None`, also without a `Content-Type`.
-- **`packaging = "module"` says which dependencies the including crate needs,** as the lines for its
-  `Cargo.toml` in a comment at the top of the file.
-- **Generating a crate or a workspace takes about a third less time.** The generated source is no longer
-  parsed a second time for its manifest.
 
 ## v0.3.0
 
