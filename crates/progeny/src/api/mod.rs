@@ -606,22 +606,40 @@ pub(crate) mod tests {
         Value::Object(root)
     }
 
-    /// `nullable` moves the members into a branch, and a reference to one of them follows it.
+    /// `nullable` moves a schema with an `allOf` into a branch of an `anyOf`, and a reference to a
+    /// position in it still finds what the document wrote there, an `anyOf` of its own included.
     #[test_util::test]
-    fn a_reference_into_a_nullable_composition_still_resolves() {
+    fn a_reference_into_a_nullable_composition_finds_what_was_written() {
         let mut document = with_paths(json!({}));
         document["openapi"] = json!("3.0.3");
         document["components"] = json!({"schemas": {
-            "S": {"$ref": "#/components/schemas/T/properties/a"},
+            "Member": {"$ref": "#/components/schemas/T/properties/a"},
+            "Branch": {"$ref": "#/components/schemas/T/anyOf/1/properties/b"},
             "T": {
                 "type": "object",
                 "nullable": true,
                 "properties": {"a": {"type": "integer"}},
                 "allOf": [{"type": "object"}],
+                "anyOf": [
+                    {"type": "object"},
+                    {"type": "object", "properties": {"b": {"type": "boolean"}}},
+                ],
             },
         }});
-        let (_, diagnostics) = model_of(document)?;
-        assert_eq!(diagnostics, []);
+        let (_, contracts, _) = model_and_contracts(document, &Config::default())?;
+        for (name, expected) in [
+            ("Member", contract::TypeRef::Integer(shape::IntType::I64)),
+            ("Branch", contract::TypeRef::Bool),
+        ] {
+            let mut types = contracts.types().iter();
+            let alias = types
+                .find(|contract| contract.rust_name().as_str() == name)
+                .ok_or_eyre("the component has a type")?;
+            assert_eq!(
+                alias.kind(),
+                &contract::ContractKind::Alias { target: expected }
+            );
+        }
     }
 
     #[test_util::test]

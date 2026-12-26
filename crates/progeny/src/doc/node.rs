@@ -194,8 +194,10 @@ fn in_content<'a, 'p>(
 }
 
 fn parameter<'a>(parameters: Option<&'a [MaybeRef<Parameter>]>, index: &str) -> Option<Node<'a>> {
-    let index: usize = index.parse().ok()?;
-    parameters?.get(index).map(Node::Parameter)
+    let position: usize = index.parse().ok()?;
+    // RFC 6901 knows one spelling of an index.
+    let parameter = parameters?.get(position)?;
+    (position.to_string() == index).then_some(Node::Parameter(parameter))
 }
 
 fn entry<'a, T>(section: Option<&'a BTreeMap<String, T>>, name: &str) -> Option<&'a T> {

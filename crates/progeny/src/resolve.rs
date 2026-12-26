@@ -83,12 +83,6 @@ pub struct Counts {
     pub largest_recursive_group: u32,
 }
 
-/// How deep a chain of references is followed before it is called a loop.
-///
-/// A chain longer than this is either a document doing something pathological or a cycle; either
-/// way the answer is the same, and it is not worth distinguishing.
-const MAX_CHAIN: usize = 32;
-
 impl ResolvedDocument {
     /// The types a JSON Schema bundle's caller exchanges, which are its wire in place of
     /// operations; empty for an OpenAPI document.
@@ -142,15 +136,19 @@ impl ResolvedDocument {
 /// parameter is a reference to nothing.
 fn item<'a, T: Referable>(document: &'a Document, node: &'a MaybeRef<T>) -> Option<&'a T> {
     let mut node = node;
-    for _ in 0..MAX_CHAIN {
+    let mut followed = BTreeSet::new();
+    loop {
         let reference = match node {
             MaybeRef::Item(item) => return Some(item),
             MaybeRef::Reference(reference) => reference,
         };
         let fragment = reference.target.as_deref()?.strip_prefix('#')?;
-        node = T::of(document.node(&JsonPointer::from_fragment(fragment)?)?)?;
+        let pointer = JsonPointer::from_fragment(fragment)?;
+        node = T::of(document.node(&pointer)?)?;
+        if !followed.insert(pointer) {
+            return None;
+        }
     }
-    None
 }
 
 /// Resolve every reference in the document.

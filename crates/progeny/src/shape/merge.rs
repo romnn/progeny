@@ -68,43 +68,12 @@ pub(crate) fn key_of(resolved: &ResolvedDocument, id: SchemaId) -> ShapeKey {
             }
         }
     }
-    if let Some(all) = part_that_says_all(resolved, &parts) {
-        parts = vec![all];
-    }
     if parts.is_empty() || (truncated && !parts.contains(&Part::full(id))) {
         // Nothing constrains the value, or not everything that does was reached: the key holds the
         // schema itself, which classifies as "any" alone.
         parts.push(Part::full(id));
     }
     ShapeKey::new(parts)
-}
-
-/// The part that every other one only repeats the `type` of.
-///
-/// Many tools write `type: object` beside the `allOf` that holds a reference, which adds nothing to
-/// the reference and must not copy its type.
-fn part_that_says_all(resolved: &ResolvedDocument, parts: &[Part]) -> Option<Part> {
-    let types = |part: &Part| match resolved.schema(part.id) {
-        Schema::Object(object) => object.types.as_ref().map(|types| (&**object, types)),
-        Schema::Bool(_) => None,
-    };
-    let repeats = |part: &Part, other: &Part| {
-        let (Some((object, admitted)), Some((_, narrower))) = (types(part), types(other)) else {
-            return false;
-        };
-        let only_types = SchemaObject {
-            types: None,
-            ..object.clone()
-        };
-        !constrains(&only_types)
-            && narrower
-                .iter()
-                .all(|name| admitted.iter().any(|it| it == name))
-    };
-    parts.iter().copied().find(|all| {
-        let mut others = parts.iter().filter(|part| *part != all);
-        others.all(|part| repeats(part, all))
-    })
 }
 
 /// The key of the shape all of these schemas describe together.

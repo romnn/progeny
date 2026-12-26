@@ -108,7 +108,6 @@ pub(super) fn run(
         types: Vec::new(),
         hints: BTreeMap::new(),
         sites: BTreeMap::new(),
-        whole_branches: BTreeSet::new(),
         by_address: BTreeMap::new(),
         components: BTreeMap::new(),
         needs_name: BTreeSet::new(),
@@ -155,7 +154,6 @@ pub(super) fn run(
         .map(|root| root.key.clone())
         .collect();
     lower.needs_name = names_needed(shapes, &declared);
-    lower.whole_branches = whole_branches(shapes, &declared);
     lower.shared_titles = shared_titles(resolved, shapes, &lower.needs_name, &declared);
     for root in shapes.roots() {
         lower.key(&root.key, ctx);
@@ -246,27 +244,6 @@ fn usable_title(resolved: &ResolvedDocument, key: &ShapeKey) -> Option<String> {
     identifier.then(|| title.to_owned())
 }
 
-/// The addresses of the branches that hold everything of their union, but for a `null`.
-///
-/// Such a union is no choice, so what is in the branch is named after the union rather than after
-/// the number of the branch.
-/// A union that is `declared` as a component keeps its name for itself.
-fn whole_branches(shapes: &Shapes, declared: &BTreeSet<ShapeKey>) -> BTreeSet<Vec<String>> {
-    let unnamed = shapes.entries().filter(|(key, _)| !declared.contains(*key));
-    let branches = unnamed.filter_map(|(key, shape)| {
-        let (Shape::Optional(ShapeRef::Key(inner)) | Shape::Alias(ShapeRef::Key(inner))) =
-            peel(shape).1
-        else {
-            return None;
-        };
-        let union = shapes.address(key)?.tokens();
-        let branch = shapes.address(inner)?.tokens();
-        let is_branch = branch.len() == union.len() + 2 && branch.starts_with(union);
-        is_branch.then(|| branch.to_vec())
-    });
-    branches.collect()
-}
-
 /// Which keys have to become named types.
 ///
 /// The shapes with no anonymous form and the roots are obvious. The third group is not: a chain of
@@ -335,8 +312,6 @@ struct Lower<'a> {
     sites: BTreeMap<ShapeKey, JsonPointer>,
     /// The same, by the address of the root, for naming the shapes inside it.
     by_address: BTreeMap<String, Vec<String>>,
-    /// See [`whole_branches`].
-    whole_branches: BTreeSet<Vec<String>>,
     /// Which addresses are `components.schemas` entries, and under what name.
     components: BTreeMap<String, String>,
     /// Every key that has to become a named type.
@@ -560,12 +535,7 @@ impl Lower<'_> {
                 } else {
                     rest.get(offset - 1)
                 };
-                let is_whole = tokens
-                    .get(..=split + offset)
-                    .is_some_and(|at| self.whole_branches.contains(at));
-                if !is_whole
-                    && let Some(segment) = name::segment(token, previous.map(String::as_str))
-                {
+                if let Some(segment) = name::segment(token, previous.map(String::as_str)) {
                     segments.push(segment);
                 }
             }
