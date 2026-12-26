@@ -1378,7 +1378,12 @@ async fn a_body_the_description_never_mentions_is_not_decoded() {
     assert_eq!(refused.raw_body(), Some(&b"<h1>Blocked</h1>"[..]));
     assert_eq!(refused.value().headers.x_reason.as_deref(), Some("blocked"));
 
-    let error = client.create_pets().response_body_limit(4).send().await.err();
+    let error = client
+        .create_pets()
+        .response_body_limit(4)
+        .send()
+        .await
+        .err();
     assert!(
         matches!(error, Some(client::Error::BodyTooLarge(_))),
         "{error:?}"
