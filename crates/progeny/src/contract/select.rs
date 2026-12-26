@@ -122,22 +122,23 @@ pub(super) fn unknown_fields(types: &[Provisional], key: &str) -> Result<(), Rej
     if named.iter().any(|contract| contract.open) {
         return Ok(());
     }
-    // The branches of a union and what an alias names read the same members, where the members of an
-    // object or a map hold others.
-    let mut read_the_same = Vec::new();
-    for contract in named {
-        if !matches!(contract.kind, ContractKind::Struct { .. }) {
-            read_the_same.extend(contract.kind.references().into_iter().filter_map(
-                |ty| match ty {
-                    TypeRef::Named(index) => Some(*index),
-                    _ => None,
-                },
-            ));
-        }
-    }
+    // A branch of a union and what an alias names read the same members, where anything else a type
+    // holds reads others.
+    let read_the_same = named.into_iter().filter(|contract| {
+        matches!(
+            contract.kind,
+            ContractKind::Alias { .. }
+                | ContractKind::Enum { .. }
+                | ContractKind::TaggedEnum { .. }
+                | ContractKind::CarriedTagEnum { .. }
+        )
+    });
     let instead: Vec<String> = read_the_same
-        .into_iter()
-        .filter_map(|index| types.get(index.index()))
+        .flat_map(|contract| contract.kind.references())
+        .filter_map(|ty| match ty {
+            TypeRef::Named(index) => types.get(index.index()),
+            _ => None,
+        })
         .filter(|contract| contract.open)
         .map(|contract| {
             let origin = || contract.origin.to_string();
