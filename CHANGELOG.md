@@ -21,6 +21,7 @@
   copies a hundred megabytes, is rejected where it ended in a crash.
 - **A YAML description that cannot be read says where the problem is,** by its place in the document.
 <<<<<<< HEAD
+<<<<<<< HEAD
 - **The CLI does not replace a manifest, crate root or module that it did not write.** A run into such
   a directory stops before it writes anything.
 - **Breaking: `packaging = "workspace"` writes no `README.md`.** How to publish the packages is a
@@ -32,6 +33,14 @@
   empty schema stay bytes.
 - **Every request says in `Accept` what its responses decode,** not only one whose media type
   `media-types` picked.
+||||||| parent of 25083e0 (docs(changelog): drop two entries a rebase brought back)
+- **Breaking: a response declared only under `*/*` is typed by its schema.** One with a structure
+  is read as JSON where it was `Vec<u8>`, and reported as `multi-media-type`; text, binary and an
+  empty schema stay bytes.
+- **Every request says in `Accept` what its responses decode,** not only one whose media type
+  `media-types` picked.
+=======
+>>>>>>> 25083e0 (docs(changelog): drop two entries a rebase brought back)
 - **Breaking: an object within a `deepObject` is sent in brackets,** `filter[born][after]=7`, where
   it was one JSON text under `filter[born]`. The generated server reads it back, and only that. A
   list in such an object is still sent as its JSON text, which is reported as
