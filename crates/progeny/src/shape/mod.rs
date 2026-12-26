@@ -997,12 +997,15 @@ mod tests {
     fn an_access_marker_is_read_through_a_reference() {
         let document = with_schemas(json!({
             "Id": {"type": "integer", "readOnly": true},
+            "Nothing": {"type": "null"},
             "Secret": {"allOf": [{"type": "string"}, {"writeOnly": true}]},
             "User": {"type": "object", "required": ["both", "id", "name", "pin", "secret"], "properties": {
                 "both": {"type": "string", "readOnly": true, "writeOnly": true},
                 "id": {"$ref": "#/components/schemas/Id"},
                 "name": {"type": "string"},
-                "pin": {"maxLength": 4, "anyOf": [{"type": "null"}, {"$ref": "#/components/schemas/Secret"}]},
+                "pin": {"maxLength": 4, "anyOf": [
+                    {"$ref": "#/components/schemas/Nothing"}, {"$ref": "#/components/schemas/Secret"},
+                ]},
                 "secret": {"allOf": [{"$ref": "#/components/schemas/Secret"}]},
             }},
         }));

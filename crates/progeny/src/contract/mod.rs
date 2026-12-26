@@ -489,7 +489,7 @@ impl ContractKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OneWay {
     pub(crate) only: Direction,
-    /// Whether the member's type reads a `null` as a value of its own, as arbitrary JSON does.
+    /// Whether the member can hold a `null` that is a value of its type, as arbitrary JSON does.
     pub(crate) holds_null: bool,
 }
 

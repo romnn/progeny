@@ -730,7 +730,8 @@ impl Lower<'_> {
                 || (field.required == Required::Never && self.holds_null(&field.shape));
             // What collapsing the member onto one `Option` costs: an `Option` of a type that holds
             // `null` itself can still write one out.
-            let collapse = if self.carries_null(&field.shape) {
+            let carries_null = self.carries_null(&field.shape);
+            let collapse = if carries_null {
                 CollapseKind::NullReadsAbsent
             } else {
                 CollapseKind::Presence
@@ -774,7 +775,7 @@ impl Lower<'_> {
                 one_way: match field.required {
                     Required::In(only) => Some(OneWay {
                         only,
-                        holds_null: self.holds_null(&field.shape),
+                        holds_null: carries_null,
                     }),
                     Required::Never | Required::Always => None,
                 },

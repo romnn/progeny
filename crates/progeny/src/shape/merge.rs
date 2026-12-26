@@ -14,7 +14,7 @@ use super::listed::Narrowed;
 use super::{Docs, MAX_FIXED_ARRAY, Part, Reading, ShapeKey};
 use crate::doc::Direction;
 use crate::resolve::ResolvedDocument;
-use crate::schema::{OneOrMany, Schema, SchemaId, SchemaObject, TypeName};
+use crate::schema::{Schema, SchemaId, SchemaObject, TypeName};
 
 /// How deep a chain of `$ref`/`allOf` expansion goes before the walk calls it a loop.
 const MAX_PARTS: usize = 512;
@@ -1133,13 +1133,13 @@ fn access(resolved: &ResolvedDocument, id: SchemaId) -> (bool, bool) {
             pending.extend(resolved.follow(id));
             pending.extend(schema.all_of.iter().flatten());
             for branches in [&schema.any_of, &schema.one_of].into_iter().flatten() {
-                let is_null = |id: &&SchemaId| {
-                    matches!(resolved.schema(**id), Schema::Object(branch)
-                        if branch.types.iter().flat_map(OneOrMany::iter).eq([&TypeName::Null]))
-                };
-                let (nulls, others): (Vec<&SchemaId>, _) = branches.iter().partition(is_null);
-                if let ([_], [other]) = (nulls.as_slice(), others.as_slice()) {
-                    pending.push(**other);
+                if let [first, second] = *branches.as_slice() {
+                    let null = |id| super::listed::is_null(resolved, &key_of(resolved, id));
+                    match (null(first), null(second)) {
+                        (false, true) => pending.push(first),
+                        (true, false) => pending.push(second),
+                        (true, true) | (false, false) => {}
+                    }
                 }
             }
         }
