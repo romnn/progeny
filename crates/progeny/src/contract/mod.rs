@@ -1162,6 +1162,36 @@ mod tests {
         assert_eq!(type_names(&contracts), ["Pet", "PetCollar", "PetToysItem"]);
     }
 
+    /// A union with nothing but a `null` beside one branch is no choice, so the branch's number is
+    /// not part of a name, and `nullable` beside a composition is named like that.
+    #[test_util::test]
+    fn a_nullable_branch_is_named_after_its_union() {
+        let collar = json!({"type": "object", "required": ["tag"], "properties": {
+            "tag": {"type": "object", "properties": {"text": {"type": "string"}}},
+        }});
+        let cord = json!({"type": "object", "required": ["length"], "properties": {
+            "length": {"type": "integer"},
+        }});
+        let pet = |member: Value| {
+            with_schemas(json!({"Pet": {"type": "object", "properties": {"worn": member}}}))
+        };
+        let names = |document| -> eyre::Result<_> {
+            let (contracts, _) = contracts_of(document, &Config::default())?;
+            Ok(type_names(&contracts)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>())
+        };
+        assert_eq!(
+            names(pet(json!({"anyOf": [collar, {"type": "null"}]})))?,
+            ["Pet", "PetWorn", "PetWornTag"]
+        );
+        let mut nullable = pet(json!({"nullable": true, "oneOf": [collar, cord]}));
+        nullable["openapi"] = json!("3.0.3");
+        // Each branch has one member, whose name tells which it is.
+        assert_eq!(names(nullable)?, ["Pet", "PetWorn", "PetWornTag"]);
+    }
+
     #[test_util::test]
     fn a_cycle_gets_exactly_one_box() {
         let (contracts, _) = contracts_of(

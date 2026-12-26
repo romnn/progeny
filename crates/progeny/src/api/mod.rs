@@ -606,6 +606,24 @@ pub(crate) mod tests {
         Value::Object(root)
     }
 
+    /// `nullable` moves the members into a branch, and a reference to one of them follows it.
+    #[test_util::test]
+    fn a_reference_into_a_nullable_composition_still_resolves() {
+        let mut document = with_paths(json!({}));
+        document["openapi"] = json!("3.0.3");
+        document["components"] = json!({"schemas": {
+            "S": {"$ref": "#/components/schemas/T/properties/a"},
+            "T": {
+                "type": "object",
+                "nullable": true,
+                "properties": {"a": {"type": "integer"}},
+                "allOf": [{"type": "object"}],
+            },
+        }});
+        let (_, diagnostics) = model_of(document)?;
+        assert_eq!(diagnostics, []);
+    }
+
     #[test_util::test]
     fn an_operation_is_named_after_its_operation_id() {
         let (model, diagnostics) = model_of(with_paths(json!({

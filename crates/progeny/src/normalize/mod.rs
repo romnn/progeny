@@ -1323,16 +1323,6 @@ mod tests {
                 ],
             })
         );
-
-        let mut document = with_schema(&json!({"$ref": "#/components/schemas/T/properties/a"}));
-        document["components"]["schemas"]["T"] = json!({
-            "type": "object",
-            "nullable": true,
-            "properties": {"a": {"type": "integer"}},
-            "allOf": [{"type": "object"}],
-        });
-        let (_, diagnostics) = crate::api::tests::model_of(document)?;
-        assert_eq!(diagnostics, []);
     }
 
     #[test_util::test]

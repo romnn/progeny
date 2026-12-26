@@ -43,6 +43,14 @@
 - **An empty body is no longer missing where it is a value,** such as a required file without bytes
   or a required form with nothing set, which the generated server refused with a `400`. An optional
   multipart body that is left out is `None`, also without a `Content-Type`.
+- **References into the document are followed wherever they point,** as bundlers write them:
+  `#/paths/~1a/get/parameters/0` for a parameter, response, request body, header or path item, and
+  percent-encoded names such as `Foo%20Bar`. They were reported as `dangling-ref`.
+- **Breaking: `nullable: true` beside a composition is an `Option`, whatever stands next to it.** With
+  `type: object` beside an `allOf` the `null` was lost, and the referenced type was generated twice.
+- **Breaking: some generated types change their name.** A `type` that only repeats what a reference
+  beside it says no longer makes a second copy, such as `Failure2`. What is in the one branch beside a
+  `null` is named after the union, `EmailVerification` where it was `EmailVerification0`.
 
 ## v0.3.0
 
