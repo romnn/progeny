@@ -47,9 +47,6 @@
   parameter, response, request body, header or path item of another operation, such as
   `#/paths/~1a/get/parameters/0`, and with percent-encoded names such as `Foo%20Bar`. They were
   reported as `dangling-ref`.
-- **Breaking: a nullable reference with a `type` beside it is an `Option`.** With `nullable: true` and
-  an `allOf` of that one reference, the `null` was lost and the referenced type generated a second
-  time, as `Failure2`.
 
 ## v0.3.0
 

@@ -23,8 +23,6 @@
 
 mod swagger;
 
-use std::collections::BTreeMap;
-
 use serde_json::{Map, Value};
 
 use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer, RejectError, RejectKind};
@@ -181,11 +179,6 @@ pub(crate) fn normalize(value: Value, ctx: &mut Ctx) -> Result<Normalized, Rejec
         dialect_30,
         legacy: false,
         bundle: false,
-        component_types: if dialect_30 {
-            component_types(&root)
-        } else {
-            BTreeMap::new()
-        },
         moves: Vec::new(),
     };
     walk.document(&mut root);
@@ -221,7 +214,6 @@ pub(crate) fn schema_at(
         dialect_30,
         legacy: false,
         bundle: false,
-        component_types: BTreeMap::new(),
         moves: Vec::new(),
     };
     walk.schema(value);
@@ -248,7 +240,6 @@ pub(crate) fn bundle_schema_at(
         dialect_30: false,
         legacy,
         bundle: true,
-        component_types: BTreeMap::new(),
         moves: Vec::new(),
     };
     walk.schema(value);
@@ -414,9 +405,6 @@ struct Walk<'a> {
     /// Whether the schemas are a JSON Schema bundle's, where a schema's own `$schema` sets the
     /// draft it and its subschemas are read by.
     bundle: bool,
-    /// The `type` that each component schema of a 3.0 document is written with, by the reference
-    /// that names it, except for one that admits `null` itself.
-    component_types: BTreeMap<String, Value>,
     /// Each position a rewrite moved, in the order the walk moved them.
     moves: Vec<Move>,
 }
@@ -630,8 +618,7 @@ impl Walk<'_> {
         if self.dialect_30 {
             // Before `nullable` runs on the branches themselves and takes the evidence away.
             self.repair_null_branches(map);
-            self.drop_repeated_type(map);
-            self.nullable(map);
+            nullable(map, &self.at, &mut self.moves);
             exclusive_bounds(map);
             example(map);
             string_format(map);
@@ -705,111 +692,6 @@ impl Walk<'_> {
                      reading is a branch that constrains nothing and would cost the union its type",
                 );
             }
-        }
-    }
-
-    /// Drop the `type` beside a nullable `allOf` when the one schema in there declares it as well.
-    ///
-    /// This is how 3.0 tools write a nullable reference, because a 3.0 `$ref` has no siblings:
-    /// `{"type": "object", "nullable": true, "allOf": [{"$ref": X}]}`.
-    /// With the `type` in place the `null` would go there, and `X` would take it away again.
-    /// A component keeps it, because a schema that extends one must not become nullable too.
-    fn drop_repeated_type(&self, map: &mut Map<String, Value>) {
-        if matches!(self.at.tokens(), [first, second, _] if first == "components" && second == "schemas")
-        {
-            return;
-        }
-        let Some(Value::Array(members)) = map.get("allOf") else {
-            return;
-        };
-        let [member] = members.as_slice() else {
-            return;
-        };
-        let declared = match member.get("$ref").and_then(Value::as_str) {
-            Some(reference) => self.component_types.get(reference),
-            None => member.get("type"),
-        };
-        let nothing_else = map.keys().all(|keyword| {
-            ["allOf", "nullable", "type"].contains(&keyword.as_str()) || annotates(keyword)
-        });
-        if map.get("nullable") == Some(&Value::Bool(true))
-            && nothing_else
-            && declared.is_some_and(|declared| Some(declared) == map.get("type"))
-        {
-            map.remove("type");
-        }
-    }
-
-    /// `nullable: true` becomes `"null"` in the type — and in the enum.
-    ///
-    /// Adding `"null"` to `type` alone would be a silent narrowing wherever an enum is also present:
-    /// in 3.1 an instance must satisfy both, so `type: [string, "null"]` with `enum: [a, b]` rejects
-    /// the very `null` the document was asking to allow.
-    fn nullable(&mut self, map: &mut Map<String, Value>) {
-        match map.get("nullable") {
-            Some(Value::Bool(true)) => {}
-            // `nullable: false` is 3.1's default and says nothing there.
-            Some(Value::Bool(false)) => {
-                map.remove("nullable");
-                return;
-            }
-            // Absent, or a value that is not a boolean: leave it for the parser to preserve and
-            // diagnose rather than guessing what it meant.
-            _ => return,
-        }
-        map.remove("nullable");
-
-        match map.get_mut("type") {
-            Some(Value::String(name)) => {
-                let name = std::mem::take(name);
-                map.insert(
-                    "type".to_owned(),
-                    Value::Array(vec![Value::String(name), Value::String("null".to_owned())]),
-                );
-            }
-            Some(Value::Array(names)) if !names.iter().any(|name| name == "null") => {
-                names.push(Value::String("null".to_owned()));
-            }
-            Some(_) => {}
-            // With no `type` of its own, a bare annotation schema narrows nothing and there is
-            // nothing to widen — but a composition sibling does narrow. `{"nullable": true,
-            // "allOf": [{"$ref": X}]}` is precisely the spelling 3.0 generators emit for a
-            // nullable reference (a 3.0 `$ref` cannot carry siblings, so tools wrap it), and
-            // dropping the flag there silently narrowed away the `null` the document allows on
-            // a member the vendor may document `null` as meaningful for. The composition moves
-            // into one branch of an `anyOf` beside an explicit `{"type": "null"}` branch — the
-            // 3.1 nullable-emulation form classification already reads as an `Option`. The
-            // annotations and any non-composition constraints stay where they were: `null`
-            // satisfies a string- or object-scoped constraint vacuously, so leaving them
-            // conjunct does not narrow the null branch away.
-            None => {
-                let mut composition = Map::new();
-                let branch = self.at.child("anyOf").child("0");
-                // `anyOf` first, because the others go to a position within one.
-                for keyword in ["anyOf", "$ref", "allOf", "oneOf"] {
-                    if let Some(member) = map.remove(keyword) {
-                        composition.insert(keyword.to_owned(), member);
-                        self.moves.push(Move {
-                            from: self.at.child(keyword),
-                            to: branch.child(keyword),
-                        });
-                    }
-                }
-                if !composition.is_empty() {
-                    let mut null_branch = Map::new();
-                    null_branch.insert("type".to_owned(), Value::String("null".to_owned()));
-                    map.insert(
-                        "anyOf".to_owned(),
-                        Value::Array(vec![Value::Object(composition), Value::Object(null_branch)]),
-                    );
-                }
-            }
-        }
-
-        if let Some(Value::Array(values)) = map.get_mut("enum")
-            && !values.iter().any(Value::is_null)
-        {
-            values.push(Value::Null);
         }
     }
 
@@ -1088,38 +970,13 @@ fn report_dialect(ctx: &mut Ctx, at: JsonPointer, declared: &str) {
     ));
 }
 
-/// The `type` that each component schema declares, by the reference that names it, except for one
-/// that admits `null` itself.
-fn component_types(root: &Map<String, Value>) -> BTreeMap<String, Value> {
-    let schemas = root
-        .get("components")
-        .and_then(|components| components.get("schemas"))
-        .and_then(Value::as_object);
-    schemas
-        .into_iter()
-        .flatten()
-        .filter(|(_, schema)| schema.get("nullable") != Some(&Value::Bool(true)))
-        .filter_map(|(name, schema)| {
-            let at = JsonPointer::root().child("components").child("schemas");
-            Some((at.child(name).to_reference(), schema.get("type")?.clone()))
-        })
-        .collect()
-}
-
 /// Whether a schema declares itself nullable and says nothing else about the value.
-fn is_bare_nullable(map: &Map<String, Value>) -> bool {
-    map.get("nullable") == Some(&Value::Bool(true))
-        && map
-            .keys()
-            .all(|keyword| keyword == "nullable" || annotates(keyword))
-}
-
-/// Whether a keyword says something about the schema and nothing about the value.
 ///
-/// An allowlist, so that a keyword progeny has not considered counts as one about the value: a
-/// branch that holds it is not read as `type: null`.
-fn annotates(keyword: &str) -> bool {
-    const ANNOTATIONS: [&str; 9] = [
+/// The test is an allowlist of the members that annotate rather than constrain, so a keyword
+/// progeny has not considered means "this branch says something", and the repair does not fire.
+/// Getting that direction wrong would rewrite a branch that had real content into `type: null`.
+fn is_bare_nullable(map: &Map<String, Value>) -> bool {
+    const ANNOTATIONS: [&str; 10] = [
         "default",
         "deprecated",
         "description",
@@ -1129,8 +986,86 @@ fn annotates(keyword: &str) -> bool {
         "title",
         "writeOnly",
         "xml",
+        "nullable",
     ];
-    ANNOTATIONS.contains(&keyword) || keyword.starts_with("x-")
+    if map.get("nullable") != Some(&Value::Bool(true)) {
+        return false;
+    }
+    map.keys()
+        .all(|key| ANNOTATIONS.contains(&key.as_str()) || key.starts_with("x-"))
+}
+
+/// `nullable: true` becomes `"null"` in the type — and in the enum.
+///
+/// Adding `"null"` to `type` alone would be a silent narrowing wherever an enum is also present:
+/// in 3.1 an instance must satisfy both, so `type: [string, "null"]` with `enum: [a, b]` rejects
+/// the very `null` the document was asking to allow.
+fn nullable(map: &mut Map<String, Value>, at: &JsonPointer, moves: &mut Vec<Move>) {
+    match map.get("nullable") {
+        Some(Value::Bool(true)) => {}
+        // `nullable: false` is 3.1's default and says nothing there.
+        Some(Value::Bool(false)) => {
+            map.remove("nullable");
+            return;
+        }
+        // Absent, or a value that is not a boolean: leave it for the parser to preserve and
+        // diagnose rather than guessing what it meant.
+        _ => return,
+    }
+    map.remove("nullable");
+
+    match map.get_mut("type") {
+        Some(Value::String(name)) => {
+            let name = std::mem::take(name);
+            map.insert(
+                "type".to_owned(),
+                Value::Array(vec![Value::String(name), Value::String("null".to_owned())]),
+            );
+        }
+        Some(Value::Array(names)) if !names.iter().any(|name| name == "null") => {
+            names.push(Value::String("null".to_owned()));
+        }
+        Some(_) => {}
+        // With no `type` of its own, a bare annotation schema narrows nothing and there is
+        // nothing to widen — but a composition sibling does narrow. `{"nullable": true,
+        // "allOf": [{"$ref": X}]}` is precisely the spelling 3.0 generators emit for a
+        // nullable reference (a 3.0 `$ref` cannot carry siblings, so tools wrap it), and
+        // dropping the flag there silently narrowed away the `null` the document allows on
+        // a member the vendor may document `null` as meaningful for. The composition moves
+        // into one branch of an `anyOf` beside an explicit `{"type": "null"}` branch — the
+        // 3.1 nullable-emulation form classification already reads as an `Option`. The
+        // annotations and any non-composition constraints stay where they were: `null`
+        // satisfies a string- or object-scoped constraint vacuously, so leaving them
+        // conjunct does not narrow the null branch away.
+        None => {
+            let mut composition = Map::new();
+            let branch = at.child("anyOf").child("0");
+            // `anyOf` first, because the others go to a position within one.
+            for keyword in ["anyOf", "$ref", "allOf", "oneOf"] {
+                if let Some(member) = map.remove(keyword) {
+                    composition.insert(keyword.to_owned(), member);
+                    moves.push(Move {
+                        from: at.child(keyword),
+                        to: branch.child(keyword),
+                    });
+                }
+            }
+            if !composition.is_empty() {
+                let mut null_branch = Map::new();
+                null_branch.insert("type".to_owned(), Value::String("null".to_owned()));
+                map.insert(
+                    "anyOf".to_owned(),
+                    Value::Array(vec![Value::Object(composition), Value::Object(null_branch)]),
+                );
+            }
+        }
+    }
+
+    if let Some(Value::Array(values)) = map.get_mut("enum")
+        && !values.iter().any(Value::is_null)
+    {
+        values.push(Value::Null);
+    }
 }
 
 /// 3.0's boolean `exclusiveMinimum`/`exclusiveMaximum` modify a sibling bound; 3.1's are the
@@ -1364,60 +1299,6 @@ mod tests {
         assert_eq!(
             normalized_schema(&json!({"nullable": true, "anyOf": [{"type": "string"}]}))?,
             json!({"anyOf": [{"anyOf": [{"type": "string"}]}, {"type": "null"}]})
-        );
-    }
-
-    /// Everything but a `type` that a nullable use of one schema repeats stays as it is: one that
-    /// says something else, one with a constraint beside it, one around a schema that is nullable
-    /// itself, and a component.
-    #[test_util::test]
-    fn a_type_that_repeats_the_one_of_a_nullable_reference_is_dropped() {
-        let used = |schema: Value| {
-            let document = json!({
-                "openapi": "3.0.3",
-                "paths": {},
-                "components": {"schemas": {
-                    "Nullable": {"type": "number", "nullable": true},
-                    "S": {"properties": {"used": schema}},
-                    "T": {"type": "number"},
-                }},
-            });
-            normalize(document, &mut Ctx::new()).map(|normalized| {
-                normalized.value["components"]["schemas"]["S"]["properties"]["used"].clone()
-            })
-        };
-        let reference = json!([{"$ref": "#/components/schemas/T"}]);
-        assert_eq!(
-            used(json!({
-                "type": "number", "nullable": true, "title": "t", "x-note": 1, "allOf": reference,
-            }))?,
-            json!({"title": "t", "x-note": 1, "anyOf": [{"allOf": reference}, {"type": "null"}]})
-        );
-        assert_eq!(
-            used(json!({
-                "type": "object", "nullable": true, "allOf": [{"type": "object", "title": "t"}],
-            }))?,
-            json!({"anyOf": [{"allOf": [{"type": "object", "title": "t"}]}, {"type": "null"}]})
-        );
-
-        assert_eq!(
-            used(json!({"type": "integer", "nullable": true, "allOf": reference}))?,
-            json!({"type": ["integer", "null"], "allOf": reference})
-        );
-        assert_eq!(
-            used(json!({"type": "number", "nullable": true, "minimum": 1, "allOf": reference}))?,
-            json!({"type": ["number", "null"], "minimum": 1, "allOf": reference})
-        );
-        let nullable = json!([{"$ref": "#/components/schemas/Nullable"}]);
-        assert_eq!(
-            used(json!({"type": "number", "nullable": true, "allOf": nullable}))?,
-            json!({"type": ["number", "null"], "allOf": nullable})
-        );
-        assert_eq!(
-            normalized_schema(&json!({
-                "type": "object", "nullable": true, "allOf": [{"type": "object"}],
-            }))?,
-            json!({"type": ["object", "null"], "allOf": [{"type": "object"}]})
         );
     }
 

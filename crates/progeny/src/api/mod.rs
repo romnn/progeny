@@ -613,9 +613,9 @@ pub(crate) mod tests {
         let mut document = with_paths(json!({}));
         document["openapi"] = json!("3.0.3");
         document["components"] = json!({"schemas": {
-            "Branch": {"$ref": "#/components/schemas/T/anyOf/1"},
+            "Branch": {"$ref": "#/components/schemas/T/anyOf/0/anyOf/1"},
+            "Later": {"$ref": "#/components/schemas/T/anyOf/1"},
             "Member": {"$ref": "#/components/schemas/T/allOf/0/properties/a"},
-            "Within": {"$ref": "#/components/schemas/T/anyOf/0/anyOf/1"},
             "T": {
                 "nullable": true,
                 "allOf": [{"type": "object", "properties": {"a": {"type": "boolean"}}}],
@@ -624,9 +624,9 @@ pub(crate) mod tests {
         }});
         let (_, contracts, _) = model_and_contracts(document, &Config::default())?;
         for (name, expected) in [
-            ("Branch", contract::TypeRef::String),
+            ("Branch", contract::TypeRef::F64),
+            ("Later", contract::TypeRef::String),
             ("Member", contract::TypeRef::Bool),
-            ("Within", contract::TypeRef::F64),
         ] {
             let mut types = contracts.types().iter();
             let alias = types
