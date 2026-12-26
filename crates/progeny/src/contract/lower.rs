@@ -66,6 +66,9 @@ pub(super) struct Provisional {
     pub(super) docs: Docs,
     pub(super) kind: ContractKind,
     pub(super) unknown_fields: UnknownFields,
+    /// Whether it is an object whose undeclared members the document leaves to the caller's
+    /// policy.
+    pub(super) open: bool,
     /// The shape's address, which configuration keys and member provenance are written against.
     pub(super) origin: JsonPointer,
     /// Where the document wrote the schema the type is named after, which a diagnostic naming the
@@ -427,6 +430,7 @@ impl Lower<'_> {
             unknown_fields: self
                 .config
                 .unknown_fields_for(component.as_deref(), &rendered),
+            open: false,
             declaration: self
                 .sites
                 .get(key)
@@ -606,6 +610,8 @@ impl Lower<'_> {
                 let (fields, unknown) = self.fields(structure, key, index, ctx);
                 if let Some(slot) = self.types.get_mut(index.index()) {
                     slot.unknown_fields = unknown;
+                    slot.open =
+                        structure.flattened.is_none() && matches!(structure.extra, Extra::Open);
                 }
                 ContractKind::Struct { fields }
             }

@@ -504,19 +504,13 @@ impl Derive {
     }
 
     /// The derives this one does not compile without.
-    fn needs(self) -> &'static [Self] {
+    pub(crate) fn needs(self) -> &'static [Self] {
         match self {
             Self::Eq | Self::PartialOrd => &[Self::PartialEq],
             Self::Ord => &[Self::PartialEq, Self::Eq, Self::PartialOrd],
             Self::Copy => &[Self::Clone],
             Self::Clone | Self::Debug | Self::PartialEq | Self::Hash | Self::Default => &[],
         }
-    }
-
-    /// `derives`, and the ones that these do not compile without.
-    pub(crate) fn with_needed(derives: &BTreeSet<Self>) -> BTreeSet<Self> {
-        let needed = derives.iter().flat_map(|derive| derive.needs());
-        derives.iter().chain(needed).copied().collect()
     }
 }
 
@@ -959,10 +953,11 @@ fn derive_path_validity(path: &str) -> Result<(), String> {
              cannot"
         ));
     }
+    // Written `r#PartialEq` it is the same derive.
     let last = parsed
         .segments
         .last()
-        .map(|segment| segment.ident.to_string())
+        .map(|segment| syn::ext::IdentExt::unraw(&segment.ident).to_string())
         .unwrap_or_default();
     if let Some((_, owner)) = OWNED_DERIVES.iter().find(|(name, _)| *name == last) {
         return Err(format!(
@@ -1030,6 +1025,16 @@ impl Config {
             || self
                 .nullability_overrides
                 .contains_key(&address.to_string())
+    }
+
+    /// The derives the caller asked for by name, for a type named either by its component name or by
+    /// its JSON Pointer.
+    pub(crate) fn named_derives(
+        &self,
+        component: Option<&str>,
+        address: &str,
+    ) -> Option<&BTreeSet<Derive>> {
+        Self::keyed(&self.type_derives, component, address)
     }
 
     /// The unknown-field policy for one type, falling back to the crate-wide one.
@@ -1377,6 +1382,7 @@ mod tests {
         };
         for (path, owner) in [
             ("Clone", "type-derives"),
+            ("r#PartialEq", "type-derives"),
             ("::core::hash::Hash", "type-derives"),
             ("serde::Serialize", "serde-impl"),
             ("::schemars::JsonSchema", "json-schema"),

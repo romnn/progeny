@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use super::lower::Provisional;
 use super::{ContractKind, Form, Gate, GatedDerives};
 use crate::config::{
-    Address, Config, Decoding, FormFilter, Selector, SerdeAttributes, TypeSelection, UnknownFields,
+    Address, Config, Decoding, FormFilter, Selector, SerdeAttributes, TypeSelection,
 };
 use crate::diag::{RejectError, RejectKind};
 
@@ -110,18 +110,8 @@ pub(super) fn run(types: &[Provisional], config: &Config) -> Result<Extensions, 
     Ok(extensions)
 }
 
-/// Refuse a `type-unknown-fields` entry that changes nothing about the type `key` names.
-///
-/// Only an object has undeclared members, and what the description says about them stands.
-///
-/// # Errors
-///
-/// Returns a rejection when no type that `key` names follows `policy`.
-pub(super) fn unknown_fields(
-    types: &[Provisional],
-    key: &str,
-    policy: UnknownFields,
-) -> Result<(), RejectError> {
+/// Refuse a `type-unknown-fields` entry whose policy decides about no type that `key` names.
+pub(super) fn unknown_fields(types: &[Provisional], key: &str) -> Result<(), RejectError> {
     let address = Address::parse(key);
     let named: Vec<&Provisional> = types
         .iter()
@@ -129,40 +119,34 @@ pub(super) fn unknown_fields(
             address.names(contract.component.as_deref(), &contract.origin.to_string())
         })
         .collect();
-    let is_struct = |contract: &&Provisional| matches!(contract.kind, ContractKind::Struct { .. });
-    let mut structs = named.iter().copied().filter(is_struct).peekable();
-    let why = if structs.peek().is_some() {
-        if structs.any(|contract| contract.unknown_fields == policy) {
-            return Ok(());
-        }
-        "the description says itself what becomes of its undeclared members".to_owned()
+    if named.iter().any(|contract| contract.open) {
+        return Ok(());
+    }
+    let mut held = Vec::new();
+    for ty in named.iter().flat_map(|contract| contract.kind.references()) {
+        ty.named(&mut held);
+    }
+    let held: BTreeSet<String> = held
+        .into_iter()
+        .filter_map(|index| types.get(index.index()))
+        .filter(|contract| contract.open)
+        .map(|contract| {
+            let origin = || contract.origin.to_string();
+            format!("`{}`", contract.component.clone().unwrap_or_else(origin))
+        })
+        .collect();
+    let instead = if held.is_empty() {
+        String::new()
     } else {
-        let mut held = Vec::new();
-        for contract in &named {
-            for ty in contract.kind.references() {
-                ty.named(&mut held);
-            }
-        }
-        let held: BTreeSet<String> = held
-            .into_iter()
-            .filter_map(|index| types.get(index.index()))
-            .filter(is_struct)
-            .map(|contract| {
-                let origin = || contract.origin.to_string();
-                format!("`{}`", contract.component.clone().unwrap_or_else(origin))
-            })
-            .collect();
-        let instead = if held.is_empty() {
-            String::new()
-        } else {
-            let held: Vec<String> = held.into_iter().collect();
-            format!("; name what it holds instead: {}", held.join(", "))
-        };
-        format!("it is not an object, so it has no undeclared members{instead}")
+        let held: Vec<String> = held.into_iter().collect();
+        format!("; name what it holds instead: {}", held.join(", "))
     };
     Err(RejectError::new(
         RejectKind::UnsatisfiableConfig,
-        format!("the configuration's `type-unknown-fields` names `{key}`, and {why}"),
+        format!(
+            "the configuration's `type-unknown-fields` names `{key}`, which is not an object \
+             whose undeclared members the description leaves open{instead}"
+        ),
     ))
 }
 
@@ -204,7 +188,7 @@ fn attributes_describe(contract: &Provisional) -> Result<(), RejectError> {
 /// selecting one means selecting the type behind it.
 /// One that names no generated type at all, such as an alias of a map of strings, leaves nothing
 /// for the rule to do and is refused.
-pub(super) fn closure(
+fn closure(
     types: &[Provisional],
     selection: &TypeSelection,
     nested: bool,
@@ -415,17 +399,12 @@ mod tests {
         let document = with_schemas(json!({
             "Tags": {"type": "object", "additionalProperties": {"type": "string"}},
         }));
-        let by_name = Config {
-            type_derives: [("Tags".to_owned(), [crate::config::Derive::Eq].into())].into(),
-            ..Config::default()
-        };
         for (config, table) in [
             (schemas_for(&["Tags"]), "json-schema"),
             (
                 derives_for(&["Tags"], SerdeAttributes::Ignored),
                 "extra-derives",
             ),
-            (by_name, "type-derives"),
         ] {
             let refused = rejection(document.clone(), &config)?;
             assert!(

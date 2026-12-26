@@ -83,7 +83,7 @@ unknown-fields = "ignore"
 CreatePetRequest = "deny"
 ```
 
-An entry has to name an object whose undeclared members the description says nothing about. A union, an enum, an alias, or an object with `additionalProperties` of its own is an error, which names the types to list instead where there are any.
+An entry has to name an object whose undeclared members the description leaves open. A union, an enum, an alias, an object with `additionalProperties` of its own, or one with a union beside its members is an error, which names the types to list instead where there are any.
 
 ## Types
 
@@ -110,7 +110,7 @@ Which map type generated code uses: `"b-tree-map"` (the default, for determinist
 
 ### `derives` and `type-derives`
 
-Derives to add to generated types, from a closed set: `"clone"`, `"debug"`, `"partial-eq"`, `"eq"`, `"hash"`, `"partial-ord"`, `"ord"`, `"default"`, `"copy"`. `derives` applies to every type eligible for them, and an ineligible type is reported as `unsatisfiable-derive`. `type-derives` adds more to the types it names, and to the generated types these hold, without which they would not compile; an ineligible request for a named type is an error. A derive brings the ones it needs, such as `"partial-eq"` for `"eq"`. The exception is a read form of a named type, its read twin or the response type whose multipart form a request sends: it leaves off, with an `unsatisfiable-derive` warning, a derive it cannot take, such as `"copy"` beside its `extra` map, which the form a request sends still has to take.
+Derives to add to generated types, from a closed set: `"clone"`, `"debug"`, `"partial-eq"`, `"eq"`, `"hash"`, `"partial-ord"`, `"ord"`, `"default"`, `"copy"`. `derives` applies to every type eligible for them, and an ineligible type is reported as `unsatisfiable-derive`. `type-derives` adds more to the types it names, and to the generated types these hold where they would not compile without; an ineligible request for a named type is an error. A derive brings the ones it needs, such as `"partial-eq"` for `"eq"`. The exception is a read form of a named type, its read twin or the response type whose multipart form a request sends: it leaves off, with an `unsatisfiable-derive` warning, a derive it cannot take, such as `"copy"` beside its `extra` map, which the form a request sends still has to take.
 
 ```toml
 derives = ["clone", "debug", "partial-eq"]

@@ -877,8 +877,8 @@ pub(crate) fn build(
             ),
         ));
     }
-    for (key, &policy) in &config.type_unknown_fields {
-        select::unknown_fields(&lowered.types, key, policy)?;
+    for key in config.type_unknown_fields.keys() {
+        select::unknown_fields(&lowered.types, key)?;
     }
     let deduped = dedup::run(
         lowered.types,
@@ -1896,7 +1896,7 @@ mod tests {
     }
 
     /// The two lists add up, a derive brings the ones it needs, and one asked of a type by name
-    /// also lands on what the type holds, as far as the type does not derive without it.
+    /// also lands on what the type holds, and on nothing that the type derives without.
     #[test_util::test]
     fn a_configured_derive_comes_with_everything_it_does_not_compile_without() {
         use crate::config::Derive;
@@ -1905,6 +1905,7 @@ mod tests {
             "Order": {"type": "object", "properties": {"pet": {"$ref": "#/components/schemas/Pet"}}},
             "Pet": {"type": "object", "properties": {"kind": {"$ref": "#/components/schemas/Kind"}}},
             "Kind": {"type": "string", "enum": ["cat", "dog"]},
+            "Tags": {"type": "object", "additionalProperties": {"type": "string"}},
         }));
         let of = |everywhere: &[Derive], name: &str, by_name: &[Derive]| {
             let config = Config {
@@ -1926,8 +1927,8 @@ mod tests {
             Ok::<_, eyre::Report>([added("Order")?, added("Pet")?, added("Kind")?])
         };
         assert_eq!(
-            of(&[Derive::PartialEq], "Pet", &[Derive::Eq, Derive::Hash])?,
-            ["PartialEq", "PartialEq Eq Hash", "PartialEq Eq Hash"]
+            of(&[Derive::PartialEq], "Pet", &[Derive::Hash])?,
+            ["PartialEq", "PartialEq Hash", "PartialEq Hash"]
         );
         assert_eq!(
             of(&[], "Pet", &[Derive::Ord])?,
@@ -1937,64 +1938,77 @@ mod tests {
                 "PartialEq Eq PartialOrd Ord"
             ]
         );
-        // An `Option` has a default whatever is in it, and a string enum has none.
-        assert_eq!(
-            of(&[], "Order", &[Derive::Default])?,
-            ["Default", "Default", ""]
-        );
+        // An `Option` has a default whatever is in it.
+        assert_eq!(of(&[], "Order", &[Derive::Default])?, ["Default", "", ""]);
+        // An alias has the derives of what it names, here a standard map.
+        assert_eq!(of(&[], "Tags", &[Derive::Eq])?, ["", "", ""]);
     }
 
-    /// An entry that changes nothing about the type it names is refused, and says why.
+    /// A derive that a type cannot have does not leave behind the ones it would have needed.
+    #[test_util::test]
+    fn a_derive_that_is_left_off_brings_nothing() {
+        use crate::config::Derive;
+
+        let config = Config {
+            derives: [Derive::Eq].into(),
+            ..Config::default()
+        };
+        let document = with_schemas(json!({
+            "Size": {"type": "object", "properties": {"width": {"type": "number"}}},
+        }));
+        let (contracts, diagnostics) = contracts_of(document, &config)?;
+        assert_eq!(
+            named(&contracts, "Size")?.derives(),
+            [Derive::Clone, Derive::Debug]
+        );
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    }
+
+    /// Only an object that the description leaves open has undeclared members to decide about.
     #[test_util::test]
     fn an_unknown_field_policy_that_cannot_apply_stops_generation() {
-        use crate::config::UnknownFields;
-
         let object = |member: &str| {
             json!({"type": "object", "required": [member, "at"], "properties": {
                 member: {"type": "string"}, "at": {"type": "string"},
             }})
         };
+        let branches = json!([
+            {"$ref": "#/components/schemas/Card"},
+            {"$ref": "#/components/schemas/Cash"},
+        ]);
         let mut closed = object("number");
         closed["additionalProperties"] = json!(false);
+        let mut beside_a_union = object("id");
+        beside_a_union["anyOf"] = branches.clone();
         let document = with_schemas(json!({
-            "Payment": {"oneOf": [
-                {"$ref": "#/components/schemas/Card"},
-                {"$ref": "#/components/schemas/Cash"},
-            ]},
-            "Card": closed,
+            "Card": object("number"),
             "Cash": object("amount"),
+            "Closed": closed,
+            "Order": beside_a_union,
+            "Payment": {"oneOf": branches},
             "State": {"type": "string", "enum": ["on", "off"]},
             "Tags": {"type": "object", "additionalProperties": {"type": "string"}},
         }));
-        let of = |name: &str, policy| {
+        let refused = |name: &str| {
             let config = Config {
-                type_unknown_fields: [(name.to_owned(), policy)].into(),
+                type_unknown_fields: [(name.to_owned(), crate::config::UnknownFields::Capture)]
+                    .into(),
                 ..Config::default()
             };
             contracts_of(document.clone(), &config)
                 .err()
                 .map(|error| error.to_string())
         };
-        for (name, policy, why) in [
-            (
-                "Payment",
-                UnknownFields::Deny,
-                "name what it holds instead: `Card`, `Cash`",
-            ),
-            ("State", UnknownFields::Deny, "it is not an object"),
-            ("Tags", UnknownFields::Deny, "it is not an object"),
-            (
-                "Card",
-                UnknownFields::Capture,
-                "the description says itself",
-            ),
-        ] {
-            let refused = of(name, policy).unwrap_or_default();
-            assert!(refused.contains(name) && refused.contains(why), "{refused}");
+        assert_eq!(refused("Card"), None);
+        for name in ["Closed", "Order", "Payment", "State", "Tags"] {
+            let why = refused(name).unwrap_or_default();
+            assert!(why.contains(&format!("names `{name}`")), "{name}: {why}");
         }
-        assert_eq!(of("Cash", UnknownFields::Deny), None);
-        // What the description says already.
-        assert_eq!(of("Card", UnknownFields::Deny), None);
+        let why = refused("Payment").unwrap_or_default();
+        assert!(
+            why.ends_with("name what it holds instead: `Card`, `Cash`"),
+            "{why}"
+        );
     }
 
     #[test_util::test]
