@@ -143,7 +143,8 @@ impl Build<'_> {
                 Action::Degrade,
                 at.clone(),
                 "the response references a component the document does not declare; the arm is \
-                 generated rather than dropped, with a body it may have typed as arbitrary JSON",
+                 generated rather than dropped, and its body, if the status has one, is arbitrary \
+                 JSON",
             ));
             return ResponseArm {
                 status,
