@@ -21,8 +21,8 @@ use serde_json::Value;
 
 use super::name::{self, Namer, RustIdent};
 use super::{
-    Capture, ContractKind, FieldContract, Form, KeyedVariant, Presence, SkipRule, StringVariant,
-    TagRoutes, TaggedVariant, TypeIndex, TypeRef, VariantContract,
+    Capture, ContractKind, FieldContract, Form, KeyedVariant, OneWay, Presence, SkipRule,
+    StringVariant, TagRoutes, TaggedVariant, TypeIndex, TypeRef, VariantContract,
 };
 use crate::config::{Config, UnknownFields};
 use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer};
@@ -772,7 +772,10 @@ impl Lower<'_> {
                 ty,
                 presence,
                 one_way: match field.required {
-                    Required::In(direction) => Some(direction),
+                    Required::In(only) => Some(OneWay {
+                        only,
+                        holds_null: self.holds_null(&field.shape),
+                    }),
                     Required::Never | Required::Always => None,
                 },
                 default,

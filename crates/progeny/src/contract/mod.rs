@@ -485,6 +485,14 @@ impl ContractKind {
     }
 }
 
+/// A direction that `required` holds in, for a member that OpenAPI demands in one alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OneWay {
+    pub(crate) only: Direction,
+    /// Whether the member's type reads a `null` as a value of its own, as arbitrary JSON does.
+    pub(crate) holds_null: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FieldContract {
     pub(crate) rust_name: RustIdent,
@@ -497,7 +505,7 @@ pub(crate) struct FieldContract {
     ///
     /// Once [`twin::run`] knows which way a type travels, `presence` demands it only in types that
     /// travel in this direction alone.
-    pub(crate) one_way: Option<Direction>,
+    pub(crate) one_way: Option<OneWay>,
     /// Validated against `ty`, or dropped with a diagnostic. A default that does not typecheck is
     /// worse than no default.
     pub(crate) default: Option<Value>,

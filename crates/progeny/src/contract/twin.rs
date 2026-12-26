@@ -53,7 +53,7 @@ pub(super) struct Twinned {
 pub(super) fn run(types: &mut Vec<Provisional>, reach: &[Reach], decoding: Decoding) -> Twinned {
     if decoding == Decoding::Strict {
         for (contract, &at) in types.iter_mut().zip(reach) {
-            relax(contract, at, decoding);
+            relax(contract, at);
         }
         return Twinned::default();
     }
@@ -109,7 +109,7 @@ pub(super) fn run(types: &mut Vec<Provisional>, reach: &[Reach], decoding: Decod
             },
             _ => reach.get(index).copied().unwrap_or(read),
         };
-        relax(contract, at, decoding);
+        relax(contract, at);
         if !matches!(contract.form, Form::Lenient { .. }) {
             continue;
         }
@@ -176,26 +176,31 @@ fn differs(types: &[Provisional]) -> BTreeSet<usize> {
 /// in requests alone.
 /// Such a member should not be there at all in the other direction, so a form for that direction
 /// does not tell its `null` from an absent member.
-/// The one form of strict decoding serves the direction that demands the member too, where a
-/// `null` has to be written, so it tells the two apart.
-fn relax(contract: &mut Provisional, at: Reach, decoding: Decoding) {
+/// One form for both directions, which strict decoding has, serves the direction that demands the
+/// member too, where a `null` has to be written, so it tells the two apart.
+fn relax(contract: &mut Provisional, at: Reach) {
     let ContractKind::Struct { fields } = &mut contract.kind else {
         return;
     };
     for field in fields {
-        let demanded = field
-            .one_way
-            .is_none_or(|only| (!at.request || only.sent()) && (!at.response || only.received()));
-        if demanded {
+        let Some(one_way) = field.one_way else {
+            continue;
+        };
+        if (!at.request || one_way.only.sent()) && (!at.response || one_way.only.received()) {
             continue;
         }
-        (field.presence, field.skip_serializing_if) = match (field.presence, decoding) {
-            (Presence::Required, _) => (Presence::Optional, SkipRule::WhenNone),
-            (_, Decoding::Strict) => (Presence::OptionalNullable, SkipRule::WhenOmitted),
-            (_, Decoding::Lenient) => (Presence::OptionalNullable, SkipRule::WhenNone),
+        let nullable = field.presence == Presence::Nullable;
+        let told_apart = at.request && at.response && (nullable || one_way.holds_null);
+        (field.presence, field.skip_serializing_if) = match (nullable, told_apart) {
+            (_, true) => (Presence::OptionalNullable, SkipRule::WhenOmitted),
+            (true, false) => (Presence::OptionalNullable, SkipRule::WhenNone),
+            (false, false) => (Presence::Optional, SkipRule::WhenNone),
         };
-        let demanded = std::mem::replace(&mut field.ty, TypeRef::Unit);
-        field.ty = super::lower::spelled(field.presence, field.skip_serializing_if, demanded);
+        // A nullable member that is not told apart is an `Option` as it is, or an alias of one.
+        if told_apart || !nullable {
+            let demanded = std::mem::replace(&mut field.ty, TypeRef::Unit);
+            field.ty = super::lower::spelled(field.presence, field.skip_serializing_if, demanded);
+        }
     }
 }
 
@@ -327,13 +332,14 @@ mod tests {
         let user = |name: &str| {
             json!({
                 "type": "object",
-                "required": ["id", "note", "password", "plain", "stamp"],
+                "required": ["id", "note", "password", "plain", "secrets", "stamp"],
                 "title": name,
                 "properties": {
                     "id": {"type": "integer", "readOnly": true},
                     "note": {"type": "string", "readOnly": true, "writeOnly": true},
                     "password": {"type": "string", "writeOnly": true},
                     "plain": {"type": "string"},
+                    "secrets": {"writeOnly": true},
                     "stamp": {"type": ["string", "null"], "readOnly": true},
                 },
             })
@@ -354,7 +360,7 @@ mod tests {
             (Decoding::Strict, ["note plain", "note plain"]),
             (
                 Decoding::Lenient,
-                ["note password plain", "id note plain stamp"],
+                ["note password plain secrets", "id note plain stamp"],
             ),
         ] {
             let config = Config {
@@ -364,7 +370,7 @@ mod tests {
             let (contracts, _) = contracts_of(document("Sent", "Got", &schemas), &config)?;
             let of =
                 |name| Ok::<_, eyre::Report>(demanded(&contracts, index_of(&contracts, name)?));
-            assert_eq!(of("Sent")?.as_deref(), Some("note password plain"));
+            assert_eq!(of("Sent")?.as_deref(), Some("note password plain secrets"));
             assert_eq!(of("Got")?.as_deref(), Some("id note plain stamp"));
 
             let (contracts, _) = contracts_of(document("Sent", "Sent", &schemas), &config)?;
@@ -382,23 +388,30 @@ mod tests {
             else {
                 eyre::bail!("`Sent` is a struct");
             };
-            let stamp = fields.iter().find(|field| field.wire_name == "stamp");
-            assert_eq!(
-                stamp.is_some_and(|field| matches!(field.ty, TypeRef::Presence(_))),
-                decoding == Decoding::Strict
-            );
+            let told_apart = fields
+                .iter()
+                .filter(|field| matches!(field.ty, TypeRef::Presence(_)))
+                .map(|field| field.wire_name.as_str());
+            let expected: &[&str] = match decoding {
+                Decoding::Strict => &["secrets", "stamp"],
+                Decoding::Lenient => &[],
+            };
+            assert!(told_apart.eq(expected.iter().copied()));
         }
     }
 
     /// A recursive alias of a nullable list becomes a newtype, which spells no `Option`, so both
     /// forms name one around it: the read form for the `null`, the other for an absent member too.
+    /// Any other alias of an `Option` is one in both, so the forms convert member by member.
     #[test_util::test]
     fn a_nullable_member_of_one_direction_is_an_option_in_both_forms() {
         let schemas = json!({
             "Chain": {"oneOf": [{"$ref": "#/components/schemas/Links"}]},
             "Links": {"type": ["array", "null"], "items": {"$ref": "#/components/schemas/Chain"}},
-            "Holder": {"type": "object", "required": ["chain"], "properties": {
+            "Name": {"anyOf": [{"type": ["string", "null"]}]},
+            "Holder": {"type": "object", "required": ["chain", "name"], "properties": {
                 "chain": {"$ref": "#/components/schemas/Chain", "readOnly": true},
+                "name": {"$ref": "#/components/schemas/Name", "readOnly": true},
             }},
         });
         let (contracts, _) =
@@ -414,7 +427,7 @@ mod tests {
             };
             let types: Vec<&TypeRef> = fields.iter().map(|field| &field.ty).collect();
             assert!(
-                matches!(types.as_slice(), [TypeRef::Option(inner), ..]
+                matches!(types.as_slice(), [TypeRef::Option(inner), TypeRef::Named(_), ..]
                     if matches!(inner.as_ref(), TypeRef::Named(_))),
                 "{types:?}"
             );

@@ -1002,7 +1002,7 @@ mod tests {
                 "both": {"type": "string", "readOnly": true, "writeOnly": true},
                 "id": {"$ref": "#/components/schemas/Id"},
                 "name": {"type": "string"},
-                "pin": {"anyOf": [{"$ref": "#/components/schemas/Secret"}, {"type": "null"}]},
+                "pin": {"maxLength": 4, "anyOf": [{"type": "null"}, {"$ref": "#/components/schemas/Secret"}]},
                 "secret": {"allOf": [{"$ref": "#/components/schemas/Secret"}]},
             }},
         }));

@@ -1132,31 +1132,17 @@ fn access(resolved: &ResolvedDocument, id: SchemaId) -> (bool, bool) {
             write_only |= schema.write_only == Some(true);
             pending.extend(resolved.follow(id));
             pending.extend(schema.all_of.iter().flatten());
-            pending.extend(beside_null(resolved, id));
+            for branches in [&schema.any_of, &schema.one_of].into_iter().flatten() {
+                let is_null = |id: &&SchemaId| {
+                    matches!(resolved.schema(**id), Schema::Object(branch)
+                        if branch.types.iter().flat_map(OneOrMany::iter).eq([&TypeName::Null]))
+                };
+                let (nulls, others): (Vec<&SchemaId>, _) = branches.iter().partition(is_null);
+                if let ([_], [other]) = (nulls.as_slice(), others.as_slice()) {
+                    pending.push(**other);
+                }
+            }
         }
     }
     (read_only, write_only)
-}
-
-/// The schema that `id` puts in an `anyOf` with `null` alone, if it is one.
-///
-/// This is what normalization makes of a composition that 3.0 calls `nullable`.
-fn beside_null(resolved: &ResolvedDocument, id: SchemaId) -> Option<SchemaId> {
-    let Schema::Object(object) = resolved.schema(id) else {
-        return None;
-    };
-    let plain = SchemaObject {
-        any_of: object.any_of.clone(),
-        ..annotations(object)
-    };
-    let [schema, null] = object.any_of.as_deref()? else {
-        return None;
-    };
-    let only_null = SchemaObject {
-        types: Some(OneOrMany::One(TypeName::Null)),
-        ..SchemaObject::default()
-    };
-    (plain == **object
-        && matches!(resolved.schema(*null), Schema::Object(null) if **null == only_null))
-    .then_some(*schema)
 }
