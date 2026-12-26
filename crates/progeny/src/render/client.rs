@@ -1533,20 +1533,20 @@ fn headers(operation: &OperationContract) -> TokenStream {
             #body
             #mark
         };
-        // A declared optional `Accept` parameter outranks the configured media types only when
-        // the caller actually set it. Unset, the configured types still have to reach the wire
-        // — suppressing them on the mere declaration left the server free to answer with the
-        // type the configuration refused.
+        // A declared optional `Accept` parameter outranks the media types the arms decode only
+        // when the caller actually set it. Unset, those types still have to reach the wire —
+        // suppressing them on the mere declaration would leave the server free to answer with a
+        // type the client cannot read.
         let fallback = (!param.required
             && param.wire_name.eq_ignore_ascii_case("accept")
             && !operation.responses.accept.is_empty())
         .then(|| operation.responses.accept.join(", "));
-        if let Some(configured) = fallback {
+        if let Some(decoded) = fallback {
             pieces.push(quote! {
                 if let ::std::option::Option::Some(value) = &self.params.#field {
                     #body
                 } else {
-                    request = request.header(::reqwest::header::ACCEPT, #configured);
+                    request = request.header(::reqwest::header::ACCEPT, #decoded);
                 }
             });
         } else {
@@ -1582,13 +1582,12 @@ fn headers(operation: &OperationContract) -> TokenStream {
     quote! { #(#pieces)* }
 }
 
-/// The `Accept` header a configured response media type earns.
+/// The `Accept` header naming what the operation's response arms decode.
 ///
-/// Emitted only where [`Config::media_types`](crate::config::Config::media_types) chose at one
-/// of this operation's response positions — the choice is an argument with the server, and a
-/// request that never states it leaves the server free to answer with the type the caller
-/// refused. A declared `Accept` header parameter outranks it: the document already gave the
-/// caller that knob, and two spellings of one header is a worse wire than either alone.
+/// The client reads one media type per arm, and a request that never says which leaves a server
+/// that offers several free to answer with one the client cannot read.
+/// A declared `Accept` header parameter outranks it: the document already gave the caller that
+/// knob, and two spellings of one header is a worse wire than either alone.
 fn accept_header(operation: &OperationContract) -> TokenStream {
     if operation.responses.accept.is_empty()
         || operation.params.iter().any(|param| {
@@ -1960,7 +1959,7 @@ fn decode(
     let lenient = reading.decoding.is_lenient();
     let body = match &arm.body {
         // A JSON body is read leniently where the configuration says so, with the response's
-        // own position as the root site; an empty body has nothing to be lenient about.
+        // own position as the root site.
         ResponseBody::Json { .. } if lenient => {
             let operation = reading.operation;
             let origin = arm.origin.to_string();
@@ -1977,9 +1976,8 @@ fn decode(
                 .await?
             }
         }
-        ResponseBody::Json { .. } | ResponseBody::Empty => {
-            quote! { support::decode_json(response, reading).await? }
-        }
+        ResponseBody::Json { .. } => quote! { support::decode_json(response, reading).await? },
+        ResponseBody::Empty => quote! { support::decode_empty(response, reading).await? },
         ResponseBody::Text { .. } => quote! { support::decode_text(response, reading).await? },
         ResponseBody::Bytes { .. } => match reading.config.formats.bytes {
             BytesRepr::Vec => quote! { support::decode_bytes(response, reading).await? },

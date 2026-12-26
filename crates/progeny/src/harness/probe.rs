@@ -785,6 +785,18 @@ fn synthesize_named(
     })
 }
 
+#[derive(Debug, thiserror::Error)]
+enum SynthesisError {
+    #[error("an unresolvable type index")]
+    UnresolvableType,
+    #[error("`{name}` is recursive with no optional escape on this path")]
+    Recursive { name: String },
+    #[error("`{name}` is an enum with no variants")]
+    EmptyStringEnum { name: String },
+    #[error("`{name}` is a union with no variants")]
+    EmptyUnion { name: String },
+}
+
 #[cfg(test)]
 mod tests {
     use color_eyre::eyre;
@@ -888,16 +900,4 @@ mod tests {
             Some("GetB".to_owned())
         );
     }
-}
-
-#[derive(Debug, thiserror::Error)]
-enum SynthesisError {
-    #[error("an unresolvable type index")]
-    UnresolvableType,
-    #[error("`{name}` is recursive with no optional escape on this path")]
-    Recursive { name: String },
-    #[error("`{name}` is an enum with no variants")]
-    EmptyStringEnum { name: String },
-    #[error("`{name}` is a union with no variants")]
-    EmptyUnion { name: String },
 }

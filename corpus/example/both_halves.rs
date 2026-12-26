@@ -752,12 +752,17 @@ async fn raw_serving() -> eyre::Result<client::Client> {
         )
         // A vendor that drifted: a required member sent as `null`, a member the description
         // never declared, and a required member missing from one record of the page.
-        // It also says which credentials the request carried, which `listPets` never requires.
+        // It also says which credentials the request carried, which `listPets` never requires, and
+        // which media types it asked for.
         .route(
             "/pets",
             get(|headers: axum::http::HeaderMap, axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
+                let accept = headers.get("accept").and_then(|accept| accept.to_str().ok());
                 (
-                    [("x-saw-credentials", saw_credentials(&headers, query.as_deref()))],
+                    [
+                        ("x-saw-credentials", saw_credentials(&headers, query.as_deref())),
+                        ("x-saw-accept", accept.unwrap_or("none").to_owned()),
+                    ],
                     axum::Json(serde_json::json!([
                         {"id": 1, "name": null, "tag": "dog", "color": "brown"},
                         {"id": 2, "tag": "cat"},
@@ -768,6 +773,7 @@ async fn raw_serving() -> eyre::Result<client::Client> {
             // A vendor that drifted on its headers: the required `Location` left out, the
             // `X-Legacy-Id` the description declares as one value sent twice, and the
             // `X-Pet-Tags` list split across two fields, which HTTP allows.
+            // It also says something in a body the description never mentions.
             .post(|| async {
                 let mut headers = axum::http::HeaderMap::new();
                 for (name, value) in [
@@ -779,7 +785,18 @@ async fn raw_serving() -> eyre::Result<client::Client> {
                 ] {
                     headers.append(name, axum::http::HeaderValue::from_static(value));
                 }
-                (axum::http::StatusCode::CREATED, headers)
+                (axum::http::StatusCode::CREATED, headers, r#"{"created":true}"#)
+            }),
+        )
+        // A refusal the description gives no content, answered with a proxy's page.
+        .route(
+            "/names/{kind}",
+            get(|| async {
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    [("x-reason", "blocked")],
+                    axum::response::Html("<h1>Blocked</h1>"),
+                )
             }),
         )
         // A photo upload's multipart body, every part's headers and content as they arrived,
@@ -1333,6 +1350,58 @@ async fn the_client_reads_non_json_response_bodies_from_the_raw_wire() {
         indoc::indoc! {"
             plain text
             that is not JSON"}
+    );
+}
+
+/// A response declared without content is its status and its headers: whatever body arrives is
+/// not parsed, so it is no decoding failure, and it is still read under the request's settings.
+#[test_util::test]
+async fn a_body_the_description_never_mentions_is_not_decoded() {
+    let client = raw_serving().await?;
+
+    let created = client.create_pets().keep_raw_body().send().await?;
+    assert_eq!(created.status().as_u16(), 201);
+    assert_eq!(created.raw_body(), Some(&br#"{"created":true}"#[..]));
+
+    let refused = client
+        .named_arms(client::NamedArmsParams {
+            kind: "any".to_owned(),
+        })
+        .keep_raw_body()
+        .send()
+        .await
+        .err()
+        .ok_or_eyre("a declared failure")?;
+    let client::Error::Declared(refused) = refused else {
+        eyre::bail!("expected a declared error, got {refused:?}");
+    };
+    assert_eq!(refused.raw_body(), Some(&b"<h1>Blocked</h1>"[..]));
+    assert_eq!(refused.value().headers.x_reason.as_deref(), Some("blocked"));
+
+    let error = client
+        .create_pets()
+        .response_body_limit(4)
+        .send()
+        .await
+        .err();
+    assert!(
+        matches!(error, Some(client::Error::BodyTooLarge(_))),
+        "{error:?}"
+    );
+}
+
+/// The request asks for what its response arms decode, so a server that offers several media types
+/// does not answer with one the client cannot read.
+#[test_util::test]
+async fn a_request_accepts_what_its_arms_decode() {
+    let client = raw_serving().await?;
+    let pets = client
+        .list_pets(client::ListPetsParams { limit: None })
+        .send()
+        .await?;
+    assert_eq!(
+        values(pets.headers(), "x-saw-accept"),
+        ["application/json, */*;q=0.1"]
     );
 }
 

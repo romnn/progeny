@@ -690,11 +690,24 @@ fn response(arm: &ResponseArm, status: &TokenStream) -> TokenStream {
         }
         ResponseBody::Empty => quote! { support::respond_empty(#status, #headers) },
         ResponseBody::Text { content_type } => {
+            let content_type = written_content_type(content_type, "text/plain");
             quote! { support::respond_text(#status, #content_type, *body, #headers) }
         }
         ResponseBody::Bytes { content_type } => {
+            let content_type = written_content_type(content_type, "application/octet-stream");
             quote! { support::respond_bytes(#status, #content_type, *body, #headers) }
         }
+    }
+}
+
+/// The `Content-Type` of a reply: the declared one, or `open` where the document declares a
+/// wildcard or no media type at all, which is no type to send.
+fn written_content_type<'a>(declared: &'a str, open: &'a str) -> &'a str {
+    let base = declared.split(';').next().unwrap_or(declared).trim();
+    if crate::doc::is_media_range(base) && !base.contains('*') {
+        declared
+    } else {
+        open
     }
 }
 

@@ -323,12 +323,11 @@ pub(crate) struct ResponseContract {
     pub(crate) arms: Vec<ResponseArm>,
     /// The `default` arm, which catches what no other arm claims.
     pub(crate) default: Option<ResponseArm>,
-    /// Media types [`Config::media_types`](crate::config::Config::media_types) chose at this
-    /// operation's response positions, deduplicated in arm order.
+    /// The media ranges the arms decode, deduplicated in arm order, and then any other: the
+    /// request's `Accept`.
     ///
-    /// The response media type is the server's choice, and configuring one is only a statement
-    /// about what the client will decode — unless the request says so too. These become the
-    /// `Accept` header, so the server the configuration argues with actually hears the argument.
+    /// Which of a response's media types arrives is the server's choice, and this is how it hears
+    /// which ones the client reads.
     pub(crate) accept: Vec<String>,
 }
 
