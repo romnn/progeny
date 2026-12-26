@@ -204,6 +204,9 @@ pub(super) fn admits(
     if depth > MAX_DEPTH {
         return Admission::Unknown;
     }
+    if value.is_null() && super::merge::keeps_null(resolved, key) {
+        return Admission::Yes;
+    }
     key.parts().iter().fold(Admission::Yes, |admission, &part| {
         admission.and(match resolved.schema(part.id()) {
             Schema::Bool(admits) => {
