@@ -123,7 +123,7 @@ pub fn query_pairs(
 /// Both ends keep to it: the client writes an object below them as its JSON text, and the server
 /// reads the rest of a longer key as the name of its last member, because a request could
 /// otherwise nest its values as deeply as it is long.
-/// `qs`, the reader most such servers use, has the same limit.
+/// `qs`, the reader many such servers use, nests five of them by default too.
 const BRACKET_LEVELS: usize = 5;
 
 /// The members of an object as `name[key]`, and those of an object among them as `name[key][inner]`
@@ -415,15 +415,16 @@ pub fn query_object(query: &str, specs: &[FormSpec]) -> Value {
         std::collections::BTreeMap::new();
     let mut members = serde_json::Map::new();
     // `meta[k]` is a key of the member `meta`, which only its row can say.
-    let in_brackets: Vec<&str> = specs
+    let in_brackets: std::collections::BTreeSet<&str> = specs
         .iter()
         .filter(|spec| spec.style == Style::DeepObject)
         .map(|spec| spec.name)
         .collect();
     for (key, value) in &pairs {
-        let deep = in_brackets
-            .iter()
-            .find_map(|name| Some((*name, bracket_path(key, name)?)));
+        let deep = key.match_indices('[').find_map(|(at, _)| {
+            let name = in_brackets.get(key.get(..at)?)?;
+            Some((*name, bracket_path(key, name)?))
+        });
         let Some((name, path)) = deep else {
             grouped.entry(key).or_default().push(value);
             continue;

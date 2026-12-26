@@ -270,20 +270,19 @@ impl Plan<'_> {
                 MEMBER_LEVELS
             })
         };
-        if let Some((Some(index), TypeRef::Named(_))) = self.contracts.underlying(ty)
-            && let Some(ContractKind::Struct { fields }) = self.kind(index)
-        {
-            return self
-                .struct_rows(fields, declared, captured, &[index])
-                .into_reading();
-        }
-        if let Some((_, TypeRef::Map(element))) = self.contracts.underlying(ty) {
-            return Reading::Object {
+        match self.contracts.underlying(ty) {
+            Some((_, TypeRef::Map(element))) => Reading::Object {
                 members: Vec::new(),
                 others: Box::new(self.arrived(element, captured)),
-            };
+            },
+            Some((_, TypeRef::Named(index)))
+                if let Some(ContractKind::Struct { fields }) = self.kind(*index) =>
+            {
+                self.struct_rows(fields, declared, captured, &[*index])
+                    .into_reading()
+            }
+            _ => self.of(ty, BODY_LEVELS),
         }
-        self.of(ty, BODY_LEVELS)
     }
 
     /// The plan for a member that reaches the reader by `arrival`.

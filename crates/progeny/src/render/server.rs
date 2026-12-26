@@ -1009,6 +1009,18 @@ impl SharedReadings {
         quote! { #(#statics)* }
     }
 
+    /// A reading plan as the argument a handler passes on.
+    ///
+    /// One that is written out is a constant, because it can name a `static`, and a reference to
+    /// one is not promoted to `'static` within a function.
+    fn argument(&self, reading: &Reading) -> TokenStream {
+        let reference = self.reference(reading);
+        match reading {
+            Reading::Keep | Reading::Spelled | Reading::Shared(_) => reference,
+            _ => quote! { const { #reference } },
+        }
+    }
+
     /// A reading plan as a reference to the `support::Reading` that carries it.
     fn reference(&self, reading: &Reading) -> TokenStream {
         let value = self.value(reading);
@@ -1088,7 +1100,7 @@ fn handler_fn(
             // is an array or a scalar with a comma in it.
             let array = param.style.array();
             let object = param.style.object();
-            let reading = shared.reference(&param.reading);
+            let reading = shared.argument(&param.reading);
             let source = match location {
                 Location::Path => {
                     quote! {
@@ -1217,16 +1229,15 @@ fn body_extraction(
             quote! { support::json_body },
         ),
         BodyContract::Form { specs, reading, .. } => {
-            let reading = shared.reference(reading);
+            let reading = shared.argument(reading);
             let specs = super::client::form_specs(specs);
             (
                 "application/x-www-form-urlencoded".to_owned(),
-                // A constant, because a plan that names a `static` is not promoted to one.
-                quote! { |body| support::form_body(body, #specs, const { #reading }) },
+                quote! { |body| support::form_body(body, #specs, #reading) },
             )
         }
         BodyContract::Multipart { parts, reading, .. } => {
-            let reading = shared.reference(reading);
+            let reading = shared.argument(reading);
             let specs = super::client::part_specs(parts);
             (
                 "multipart/form-data".to_owned(),

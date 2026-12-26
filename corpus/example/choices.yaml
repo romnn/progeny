@@ -11,6 +11,14 @@ paths:
       operationId: getEvent
       parameters:
         - {name: since, in: query, schema: {type: string, format: date-time}}
+        - name: where
+          in: query
+          style: deepObject
+          schema:
+            type: object
+            additionalProperties:
+              type: object
+              additionalProperties: {$ref: "#/components/schemas/Event"}
       responses:
         "200":
           description: The event
