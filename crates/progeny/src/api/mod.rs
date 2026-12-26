@@ -513,6 +513,16 @@ impl StatusPattern {
         }
     }
 
+    /// Whether HTTP sends every response of this pattern without a body ([RFC 9110]).
+    ///
+    /// [RFC 9110]: https://www.rfc-editor.org/rfc/rfc9110#section-6.4.1
+    fn is_bodiless(self) -> bool {
+        match self {
+            Self::Exact(code) => matches!(code, 100..200 | 204 | 205 | 304),
+            Self::Range(hundreds) => hundreds == 1,
+        }
+    }
+
     /// Exact before range, so overlap resolution is the order rather than a rule a reader has to
     /// remember. Within each, ascending.
     fn precedence(self) -> (u8, u16) {

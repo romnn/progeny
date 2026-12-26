@@ -112,6 +112,9 @@ pub enum BreakageClass {
     /// An operation declares a switching-protocols response, but the generated HTTP surfaces do
     /// not hand the upgraded connection to either side.
     ConnectionUpgrade,
+    /// A body declared for a response that HTTP sends none with, such as a `204`.
+    /// The arm is generated without it.
+    BodilessStatus,
     /// Two response keys of one operation that name the same status or range, such as `4XX` and
     /// `4xx`, or `404` and `0404`.
     /// The key that sorts first gets the arm and the other is dropped, because a client decodes a
@@ -239,6 +242,7 @@ impl BreakageClass {
             Self::WildUnion => "wild-union",
             Self::CollidingOperationId => "colliding-operation-id",
             Self::ConnectionUpgrade => "connection-upgrade",
+            Self::BodilessStatus => "bodiless-status",
             Self::RepeatedStatus => "repeated-status",
             Self::RepeatedParameter => "repeated-parameter",
             Self::QuerySerializationStyle => "query-serialization-style",
@@ -334,6 +338,7 @@ impl BreakageClass {
             // document's records fold by what is lost, each member still settled against
             // `deny.accept` on its own.
             | Self::MultipartNull
+            | Self::BodilessStatus
             | Self::UnsatisfiableDerive => Aggregation::PerDocument,
             // The first can occur at most once per document by construction; each of the rest names
             // a distinct set of document locations a reader has to look at, with no useful count to

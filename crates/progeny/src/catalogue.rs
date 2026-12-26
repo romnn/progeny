@@ -316,6 +316,15 @@ fn wiring(class: BreakageClass) -> Wiring {
                 },
             },
         }))),
+        BreakageClass::BodilessStatus => Wiring::Fixture(paths(json!({
+            "/pets": {"delete": {
+                "operationId": "deletePets",
+                "responses": {"204": {
+                    "description": "deleted",
+                    "content": {"application/json": {"schema": {"type": "object"}}},
+                }},
+            }},
+        }))),
         BreakageClass::RepeatedStatus => Wiring::Fixture(paths(json!({
             "/pets": {
                 "get": {
