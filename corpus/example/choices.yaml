@@ -34,6 +34,39 @@ paths:
             schema: {$ref: "#/components/schemas/Event"}
       responses:
         "204": {description: Stored}
+  /events:
+    get:
+      operationId: listEvents
+      parameters:
+        - {name: after, in: query, schema: {type: string}}
+      responses:
+        "200":
+          description: One page, whose list, items and cursor can all be missing
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [meta]
+                properties:
+                  meta: {type: object, properties: {next: {type: [string, "null"]}}}
+                  events: {type: array, items: {type: [string, "null"]}}
+  /sites:
+    get:
+      # Names that the generated modules have for something else.
+      operationId: new
+      responses:
+        "200":
+          description: A type that is called like one of the decoding report
+          content: {application/json: {schema: {$ref: "#/components/schemas/Site"}}}
+    post:
+      operationId: clone
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/Site"}}}
+      responses:
+        "200":
+          description: The same site
+          content: {application/json: {schema: {$ref: "#/components/schemas/Site"}}}
   /blobs:
     post:
       operationId: postBlob
@@ -50,6 +83,11 @@ paths:
               schema: {type: string, format: binary}
 components:
   schemas:
+    Site:
+      type: object
+      required: [url]
+      properties:
+        url: {type: string}
     # No `additionalProperties`, so the configured `unknown-fields` decides.
     Event:
       type: object

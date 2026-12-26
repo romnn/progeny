@@ -74,11 +74,8 @@ pub(crate) fn run(
     if decoding.is_lenient() {
         // The report vocabulary beside the types it describes, so a consumer of the types crate
         // alone can name what a read form's decoder hands back.
-        types_body.extend(quote! {
-            pub use super::support::{
-                Decoded, Degradation, DegradationKind, Degradations, Lenient, MemberSite, Site,
-            };
-        });
+        let vocabulary = crate::contract::REPORT.map(|name| quote::format_ident!("{name}"));
+        types_body.extend(quote! { pub use super::support::{#(#vocabulary),*}; });
     }
     // Under the same gate as the client and regardless of `Emit`: the module has no dependency,
     // so a flag would be a knob nothing needs, and nothing to call is nothing to reflect.
@@ -6061,10 +6058,7 @@ mod tests {
         assert!(client.contains("[`Error::HeaderDecode`]"), "{client}");
 
         // The page is the payload's body here too
-        assert!(
-            flat.contains("letpage=page_request.send().await?.into_value().body;"),
-            "{client}"
-        );
+        assert!(flat.contains("letpage=page.into_value().body;"), "{client}");
     }
 
     /// A strict workspace client carries its own report in a private support module, so it
@@ -6119,15 +6113,16 @@ mod tests {
         assert!(client.contains("page.map(|_| ())"), "{client}");
         assert!(client.contains(".and_then(|step| step.items)"), "{client}");
         assert!(
-            client.contains(".and_then(|step| step.next.as_ref())"),
+            client.contains(".and_then(|step| ::std::clone::Clone::clone(&step.next))"),
             "{client}"
         );
         assert!(client.contains(".unwrap_or_default()"), "{client}");
     }
 
-    /// Under strict decoding the stream is two field walks, as it always was.
+    /// Under strict decoding there is no report to ask, and an absent list is an empty page too.
     #[test_util::test]
-    fn a_strict_stream_walks_the_fields_directly() {
+    fn a_strict_stream_reads_the_page_as_it_is() {
+        let mut document = read_forms_document();
         let config = Config {
             decoding: crate::config::Decoding::Strict,
             pagination: [(
@@ -6142,14 +6137,25 @@ mod tests {
             .collect(),
             ..Config::default()
         };
-        let rendered = files(read_forms_document(), &config)?;
-        let client = &rendered[camino::Utf8Path::new("src/client.rs")];
-        assert!(client.contains("let items = page.items;"), "{client}");
+        let client = |document: &serde_json::Value| -> eyre::Result<String> {
+            let rendered = files(document.clone(), &config)?;
+            Ok(rendered[camino::Utf8Path::new("src/client.rs")].clone())
+        };
+        let required = client(&document)?;
+        assert!(required.contains(".map(|step| step.items)"), "{required}");
         assert!(
-            client.contains("::std::clone::Clone::clone(&page.next)"),
-            "{client}"
+            required.contains(".and_then(|step| ::std::clone::Clone::clone(&step.next))"),
+            "{required}"
         );
-        assert!(!client.contains("DegradedPage"), "{client}");
+        assert!(!required.contains("DegradedPage"), "{required}");
+
+        document["components"]["schemas"]["Page"]["required"] = json!([]);
+        let optional = client(&document)?;
+        assert!(
+            optional.contains(".and_then(|step| step.items)"),
+            "{optional}"
+        );
+        assert!(optional.contains(".unwrap_or_default()"), "{optional}");
     }
 
     /// A twinned type reached through an alias and a boxed union payload converts through the

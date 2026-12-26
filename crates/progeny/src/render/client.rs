@@ -26,9 +26,9 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
 use crate::api::{
-    ApiModel, BodyContract, CredentialScheme, FormSpec, HeaderTypes, Location, OperationContract,
-    ParamContract, PartKind, PartSpec, Piece, Place, ResponseArm, ResponseBody, ResponseHeader,
-    Style, type_suffix,
+    ApiModel, BodyContract, CredentialScheme, FormSpec, HeaderTypes, Held, Location,
+    OperationContract, PaginationContract, ParamContract, PartKind, PartSpec, Piece, Place,
+    ResponseArm, ResponseBody, ResponseHeader, Style, type_suffix,
 };
 use crate::config::{BytesRepr, Config};
 use crate::contract::{Contracts, RustIdent, TypeRef};
@@ -1004,58 +1004,82 @@ fn stream(
 
 /// The statements that take one page apart into `next` and `items`.
 ///
-/// Strict: two field walks, the next cursor cloned first so one living beside the items still
-/// reads after they are moved out. Lenient: every member on either path is an `Option`, so the
-/// page's report is asked first whether any of those members was degraded — absent, unreadable,
-/// or a list with an element skipped — and the page is refused if so, because a walk that
-/// stopped at a `None` could not tell the last page from a drifted one. After that check a
-/// `None` on the way to the items cannot happen, and the walk defaults to an empty page rather
-/// than pretending otherwise.
+/// The next cursor is cloned out of the page, so that one living beside the items still reads after
+/// they are moved out, and an absent list is an empty page.
+/// Under lenient decoding the page's report is asked first whether a member on either path was
+/// degraded — absent, unreadable, or a list with an element skipped — and the page is refused if
+/// so, because a walk that stopped at a `None` could not tell the last page from a drifted one.
 fn page_walk(
-    pagination: &crate::api::PaginationContract,
+    pagination: &PaginationContract,
     body: Option<&TokenStream>,
     contracts: &Contracts,
     config: &Config,
     decoding: Decoding,
 ) -> TokenStream {
-    let next_path = pagination
+    let guard = decoding.is_lenient().then(|| {
+        // Each member's site is the constant the holder's read form carries for it, spelled
+        // through that type's path from here: nothing in the client restates a pointer the types
+        // module owns.
+        let sites = pagination
+            .next_cursor
+            .iter()
+            .chain(&pagination.items)
+            .map(|step| {
+                let holder =
+                    type_ref_in(&TypeRef::Named(step.holder), contracts, config, Scope::Edge);
+                let constant = super::lenient::site_const(&step.rust_name);
+                quote! { #holder::#constant.site() }
+            });
+        quote! {
+            let degradations = page.degradations();
+            if [#(#sites),*].into_iter().any(|site| degradations.touches(site)) {
+                // The body is what the guard refuses; the status, the headers and the report are
+                // what a caller still needs, so the page goes back whole with its body set aside.
+                return ::std::result::Result::Err(Error::DegradedPage(
+                    ::std::boxed::Box::new(page.map(|_| ())),
+                ));
+            }
+        }
+    });
+    let to_cursor = pagination
         .next_cursor
-        .iter()
-        .map(|step| ident(&step.rust_name));
-    let items_path = pagination.items.iter().map(|step| ident(&step.rust_name));
-    if !decoding.is_lenient() {
-        return quote! {
-            let page = page_request.send().await?.into_value() #body;
-            let next = ::std::clone::Clone::clone(&page #(.#next_path)*);
-            let items = page #(.#items_path)*;
-        };
-    }
-    // Each member's site is the constant the holder's read form carries for it, spelled through
-    // that type's path from here: nothing in the client restates a pointer the types module owns.
-    let sites = pagination
-        .next_cursor
-        .iter()
-        .chain(&pagination.items)
-        .map(|step| {
-            let holder = type_ref_in(&TypeRef::Named(step.holder), contracts, config, Scope::Edge);
-            let constant = super::lenient::site_const(&step.rust_name);
-            quote! { #holder::#constant.site() }
+        .split_last()
+        .map(|(cursor, holders)| {
+            let holders = holders.iter().map(|step| {
+                let member = ident(&step.rust_name);
+                match step.held {
+                    Held::Plain => quote! { .map(|step| &step.#member) },
+                    Held::Option | Held::Presence => {
+                        quote! { .and_then(|step| step.#member.as_ref()) }
+                    }
+                }
+            });
+            let member = ident(&cursor.rust_name);
+            let cursor = held(
+                cursor.held,
+                &quote! { ::std::clone::Clone::clone(&step.#member) },
+            );
+            quote! { #(#holders)* #cursor }
         });
-    let next_steps = next_path.map(|member| quote! { .and_then(|step| step.#member.as_ref()) });
-    let items_steps = items_path.map(|member| quote! { .and_then(|step| step.#member) });
+    let items = pagination.items.iter().map(|step| {
+        let member = ident(&step.rust_name);
+        held(step.held, &quote! { step.#member })
+    });
     quote! {
         let page = page_request.send().await?;
-        let degradations = page.degradations();
-        if [#(#sites),*].into_iter().any(|site| degradations.touches(site)) {
-            // The body is what the guard refuses; the status, the headers and the report are
-            // what a caller still needs, so the page goes back whole with its body set aside.
-            return ::std::result::Result::Err(Error::DegradedPage(
-                ::std::boxed::Box::new(page.map(|_| ())),
-            ));
-        }
+        #guard
         let page = page.into_value() #body;
-        let next = ::std::option::Option::Some(&page) #(#next_steps)* .cloned();
-        let items = ::std::option::Option::Some(page) #(#items_steps)* .unwrap_or_default();
+        let next = ::std::option::Option::Some(&page) #to_cursor;
+        let items = ::std::option::Option::Some(page) #(#items)* .unwrap_or_default();
+    }
+}
+
+/// The step from a holder to the value `member` holds, on a chain over an `Option` of the holder.
+fn held(held: Held, member: &TokenStream) -> TokenStream {
+    match held {
+        Held::Plain => quote! { .map(|step| #member) },
+        Held::Option => quote! { .and_then(|step| #member) },
+        Held::Presence => quote! { .and_then(|step| #member.into_value()) },
     }
 }
 

@@ -154,6 +154,9 @@ fn lint(output: &progeny::Output, toolchain: &str) -> eyre::Result<()> {
             unknown_fields: choice.unknown_fields,
             derives: everywhere.iter().copied().collect(),
             type_derives: [("Event".to_owned(), by_name.iter().copied().collect())].into(),
+            decoding: choice.decoding,
+            preserve_optional_nullable: choice.preserve_optional_nullable,
+            pagination: [("list_events".to_owned(), events_pagination())].into(),
             ..progeny::Config::default()
         };
         let what = format!("{CHOICES} with {}", choice.name);
@@ -169,6 +172,15 @@ fn lint(output: &progeny::Output, toolchain: &str) -> eyre::Result<()> {
     Ok(())
 }
 
+/// How `listEvents` in [`CHOICES`] pages.
+fn events_pagination() -> progeny::Pagination {
+    progeny::Pagination {
+        cursor_param: "after".to_owned(),
+        next_cursor: "meta.next".to_owned(),
+        items: "events".to_owned(),
+    }
+}
+
 /// The description linted under the configuration choices that change the generated types,
 /// which the corpus builds only at their defaults.
 const CHOICES: &str = "example/choices.yaml";
@@ -182,13 +194,16 @@ struct Choice {
     unknown_fields: progeny::UnknownFields,
     /// The derives every type gets, and those that `Event` gets by name.
     derives: (&'static [progeny::Derive], &'static [progeny::Derive]),
+    decoding: progeny::Decoding,
+    /// Whether a member that may be absent and `null` keeps the two apart.
+    preserve_optional_nullable: bool,
 }
 
 /// The configurations [`CHOICES`] is linted under, with UUIDs, bytes and integers by format on in
 /// each.
 ///
-/// A crate holds one date and time crate at a time, so three runs build each once, and every map,
-/// unknown-field value and way to ask for a derive goes along in one of them.
+/// A crate holds one date and time crate at a time, so three runs build each once, and every other
+/// choice goes along in one of them.
 const CHOICE_RUNS: [Choice; 3] = [
     Choice {
         name: "hash-map",
@@ -196,6 +211,8 @@ const CHOICE_RUNS: [Choice; 3] = [
         date_time: progeny::DateTimeCrate::Time,
         unknown_fields: progeny::UnknownFields::Deny,
         derives: (&[progeny::Derive::PartialEq], &[progeny::Derive::Eq]),
+        decoding: progeny::Decoding::Strict,
+        preserve_optional_nullable: true,
     },
     Choice {
         name: "index-map",
@@ -203,6 +220,8 @@ const CHOICE_RUNS: [Choice; 3] = [
         date_time: progeny::DateTimeCrate::Chrono,
         unknown_fields: progeny::UnknownFields::Capture,
         derives: (&[progeny::Derive::Eq, progeny::Derive::Default], &[]),
+        decoding: progeny::Decoding::Lenient,
+        preserve_optional_nullable: true,
     },
     Choice {
         name: "b-tree-map",
@@ -210,6 +229,8 @@ const CHOICE_RUNS: [Choice; 3] = [
         date_time: progeny::DateTimeCrate::Jiff,
         unknown_fields: progeny::UnknownFields::Ignore,
         derives: (&[], &[progeny::Derive::Ord, progeny::Derive::Hash]),
+        decoding: progeny::Decoding::Lenient,
+        preserve_optional_nullable: false,
     },
 ];
 

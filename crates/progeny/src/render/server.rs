@@ -1168,7 +1168,7 @@ fn handler_fn(
             use ::axum::response::IntoResponse as _;
             #head
             #(#extractions)*
-            let response: #response = api.#method(context, #(#arguments),*).await;
+            let response: #response = <A as Api>::#method(&api, context, #(#arguments),*).await;
             response.into_response()
         }
     }

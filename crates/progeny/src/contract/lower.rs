@@ -24,7 +24,7 @@ use super::{
     Capture, ContractKind, FieldContract, Form, KeyedVariant, OneWay, Presence, SkipRule,
     StringVariant, TagRoutes, TaggedVariant, TypeIndex, TypeRef, VariantContract,
 };
-use crate::config::{Config, UnknownFields};
+use crate::config::{Config, Decoding, UnknownFields};
 use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer};
 use crate::resolve::ResolvedDocument;
 use crate::schema::cycles::Sccs;
@@ -106,7 +106,10 @@ pub(super) fn run(
         shapes,
         config,
         uploads: upload_bodies(resolved, shapes),
-        namer: Namer::default(),
+        namer: match config.decoding {
+            Decoding::Lenient => Namer::holding(&[&name::CONSTRUCTORS[..], &name::REPORT].concat()),
+            Decoding::Strict => Namer::holding(&name::CONSTRUCTORS),
+        },
         done: BTreeMap::new(),
         types: Vec::new(),
         hints: BTreeMap::new(),

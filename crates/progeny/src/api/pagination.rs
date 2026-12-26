@@ -46,6 +46,18 @@ pub(crate) struct Step {
     pub(crate) wire_name: String,
     /// The struct the member belongs to, in the form the response decodes into.
     pub(crate) holder: TypeIndex,
+    pub(crate) held: Held,
+}
+
+/// How a member's field holds its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// Always, as itself.
+    Plain,
+    /// In an `Option`.
+    Option,
+    /// In a presence type, which tells absent from `null`.
+    Presence,
 }
 
 /// Attach every declaration to its operation, or refuse to generate.
@@ -110,7 +122,7 @@ fn resolve(
         "items",
     )?;
     let item = match strip(&item_ty) {
-        TypeRef::Vec(inner) => strip(&inner),
+        TypeRef::Vec(inner) => *inner,
         other => {
             return Err(reject(
                 &at,
@@ -321,6 +333,11 @@ fn walk(
             rust_name: field.rust_name.clone(),
             wire_name: field.wire_name.clone(),
             holder,
+            held: match field.ty {
+                TypeRef::Option(_) => Held::Option,
+                TypeRef::Presence(_) => Held::Presence,
+                _ => Held::Plain,
+            },
         });
         presence = field.presence;
         current = field.ty.clone();
@@ -335,7 +352,7 @@ fn walk(
 /// See through the wrappers that do not change what a value *is*.
 fn strip(ty: &TypeRef) -> TypeRef {
     match ty {
-        TypeRef::Option(inner) | TypeRef::Boxed(inner) => strip(inner),
+        TypeRef::Option(inner) | TypeRef::Presence(inner) | TypeRef::Boxed(inner) => strip(inner),
         other => other.clone(),
     }
 }

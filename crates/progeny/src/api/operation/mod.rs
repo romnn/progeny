@@ -57,7 +57,7 @@ pub(super) fn run(
         config,
         content_positions: BTreeMap::new(),
         null_members: BTreeSet::new(),
-        namer: Namer::default(),
+        namer: Namer::holding(&super::MODULE_METHODS),
         stems: Namer::default(),
         schemes: super::security::schemes(resolved, ctx),
         servers: super::servers(resolved),
@@ -413,6 +413,10 @@ impl Build<'_> {
                     "an operation called `{wanted}` would define a second `{module_type}` beside \
                      the generated module's own, so it is called `{unique}`"
                 ),
+                None if super::MODULE_METHODS.contains(&wanted.as_str()) => format!(
+                    "an operation called `{wanted}` would define that method a second time beside \
+                     the generated module's own, so it is called `{unique}`"
+                ),
                 None => format!(
                     "another operation is already called `{wanted}`, so this one is called \
                      `{unique}`; the two are told apart by a suffix because nothing in the \
@@ -663,6 +667,35 @@ mod tests {
             reported
                 .iter()
                 .any(|detail| detail.contains("another operation is already called `decode2`")),
+            "{reported:#?}"
+        );
+    }
+
+    /// `clone` keeps its name, because the server calls each operation through its trait.
+    #[test_util::test]
+    fn an_operation_gives_way_to_the_client_s_own_method() {
+        let done = json!({"204": {"description": "done"}});
+        let (model, diagnostics) = model_of(with_paths(json!({
+            "/a": {"get": {"operationId": "new", "responses": done}},
+            "/b": {"get": {"operationId": "onRejection", "responses": done}},
+            "/c": {"get": {"operationId": "clone", "responses": done}},
+        })))?;
+        let names: Vec<&str> = model
+            .operations()
+            .iter()
+            .map(|operation| operation.rust_name.as_str())
+            .collect();
+        assert_eq!(names, ["new2", "on_rejection2", "clone"]);
+        let reported: Vec<&str> = diagnostics
+            .iter()
+            .filter(|found| found.class() == crate::BreakageClass::CollidingOperationId)
+            .map(crate::Diagnostic::detail)
+            .collect();
+        assert_eq!(reported.len(), 2, "{reported:#?}");
+        assert!(
+            reported
+                .iter()
+                .all(|detail| detail.contains("would define that method a second time")),
             "{reported:#?}"
         );
     }
