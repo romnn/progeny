@@ -72,7 +72,7 @@ pub fn run(args: &Args) -> eyre::Result<()> {
         .insert(LABEL_POINTER.to_owned(), progeny::SchemaType::String);
     let keyed = with_fixed_query(&with_shared_attachment(&with_json_declared_member(
         &with_string_union_member(&with_streamed_bytes(&with_problem_arms(
-            &with_response_headers(&with_security_schemes(bytes)?)?,
+            &with_response_headers(&with_a_user(&with_security_schemes(bytes)?)?)?,
         )?)?)?,
     )?)?)?;
     let output = progeny::generate(&keyed, &config).wrap_err("generating the example crate")?;
@@ -275,6 +275,50 @@ fn with_security_schemes(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
                 after: &["      operationId: showPetById\n"],
                 text: REQUIREMENT,
                 indent: "      ",
+            },
+        ],
+    )
+}
+
+/// The subject with an operation that creates a user, whose id only the reply carries and whose
+/// password only the request does.
+///
+/// Spliced in, because a member like these is reported and the committed document is the one that
+/// needs no report.
+fn with_a_user(bytes: &[u8]) -> eyre::Result<Vec<u8>> {
+    const CREATE: &str = indoc::indoc! {"
+        /users:
+          post:
+            operationId: createUser
+            requestBody:
+              required: true
+              content: {application/json: {schema: {$ref: '#/components/schemas/User'}}}
+            responses:
+              '201':
+                description: The user as the service keeps it
+                content: {application/json: {schema: {$ref: '#/components/schemas/User'}}}
+    "};
+    const USER: &str = indoc::indoc! {"
+        User:
+          type: object
+          required: [id, name, password]
+          properties:
+            id: {type: integer, format: int64, readOnly: true}
+            name: {type: string}
+            password: {type: string, writeOnly: true}
+    "};
+    spliced(
+        bytes,
+        &[
+            Insertion {
+                after: &["paths:\n"],
+                text: CREATE,
+                indent: "  ",
+            },
+            Insertion {
+                after: &["components:\n", "  schemas:\n"],
+                text: USER,
+                indent: "    ",
             },
         ],
     )

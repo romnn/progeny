@@ -12,6 +12,7 @@ use serde_json::{Number, Value};
 
 use super::listed::Narrowed;
 use super::{Docs, MAX_FIXED_ARRAY, Part, Reading, ShapeKey};
+use crate::doc::Direction;
 use crate::resolve::ResolvedDocument;
 use crate::schema::{Schema, SchemaId, SchemaObject, TypeName};
 
@@ -158,11 +159,11 @@ pub(crate) struct View {
     pub(crate) properties: BTreeMap<String, ShapeKey>,
     /// The members every payload carries, whichever way it travels.
     pub(crate) required: BTreeSet<String>,
-    /// The members `required` lists and an access marker confines to one direction.
+    /// The members that only payloads travelling the given way carry, because OpenAPI applies
+    /// `required` to a `readOnly` or `writeOnly` member in that direction alone.
     ///
-    /// OpenAPI applies `required` to them in that direction only, so a payload may lack them, and
-    /// they tell no two branches of a union apart.
-    pub(crate) required_one_way: BTreeSet<String>,
+    /// The other payloads may lack them, so they tell no two branches of a union apart.
+    pub(crate) required_in: BTreeMap<String, Direction>,
     /// Per-property annotations, read from the position that carries them.
     pub(crate) property_docs: BTreeMap<String, Docs>,
     pub(crate) property_defaults: BTreeMap<String, Value>,
@@ -249,12 +250,18 @@ pub(crate) fn view(resolved: &ResolvedDocument, key: &ShapeKey) -> View {
         view.properties.insert(name, merged_key(resolved, &ids));
     }
     // In JSON Schema the markers are annotations, and `required` holds whatever they say.
+    // Both together say that the member never travels, which no document means.
     if resolved.bundle_roots().is_empty() {
-        let (one_way, always) = std::mem::take(&mut view.required)
-            .into_iter()
-            .partition(|name| view.read_only.contains(name) || view.write_only.contains(name));
-        view.required = always;
-        view.required_one_way = one_way;
+        let received = view.read_only.difference(&view.write_only);
+        let sent = view.write_only.difference(&view.read_only);
+        let one_way = received
+            .map(|name| (name, Direction::Received))
+            .chain(sent.map(|name| (name, Direction::Sent)));
+        for (name, direction) in one_way {
+            if view.required.remove(name) {
+                view.required_in.insert(name.clone(), direction);
+            }
+        }
     }
     if !additional.is_empty() {
         view.additional = Some(merged_key(resolved, &additional));
@@ -1098,10 +1105,37 @@ fn property_annotations(view: &mut View, resolved: &ResolvedDocument, name: &str
             .entry(name.to_owned())
             .or_insert_with(|| default.clone());
     }
-    if property.read_only.unwrap_or(false) {
+    if annotated(resolved, id, |schema| schema.read_only) {
         view.read_only.insert(name.to_owned());
     }
-    if property.write_only.unwrap_or(false) {
+    if annotated(resolved, id, |schema| schema.write_only) {
         view.write_only.insert(name.to_owned());
     }
+}
+
+/// Whether the schema at `id`, one it refers to or one of an `allOf` sets an annotation.
+///
+/// JSON Schema collects an annotation from each schema that applies to the value, and reads one of
+/// these two as set where any of them sets it.
+fn annotated(
+    resolved: &ResolvedDocument,
+    id: SchemaId,
+    annotation: fn(&SchemaObject) -> Option<bool>,
+) -> bool {
+    let mut pending = vec![id];
+    let mut seen = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        let Schema::Object(schema) = resolved.schema(id) else {
+            continue;
+        };
+        if !seen.insert(id) {
+            continue;
+        }
+        if annotation(schema) == Some(true) {
+            return true;
+        }
+        pending.extend(resolved.follow(id));
+        pending.extend(schema.all_of.iter().flatten());
+    }
+    false
 }

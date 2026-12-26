@@ -411,9 +411,7 @@ pub(crate) struct Field {
     /// The property name, exactly as it appears on the wire.
     pub(crate) wire: String,
     pub(crate) shape: ShapeRef,
-    /// Whether `required` lists the member, which OpenAPI applies to responses alone where the
-    /// member is [`Self::read_only`], and to requests alone where it is [`Self::write_only`].
-    pub(crate) required: bool,
+    pub(crate) required: Required,
     pub(crate) docs: Docs,
     /// The declared default, still unvalidated: the contract layer checks it against the type and
     /// drops it with a diagnostic if it does not fit.
@@ -422,16 +420,14 @@ pub(crate) struct Field {
     pub(crate) write_only: bool,
 }
 
-impl Field {
-    /// The one direction the member travels in, when the document confines it to one.
-    pub(crate) fn only(&self) -> Option<Direction> {
-        match (self.read_only, self.write_only) {
-            (true, false) => Some(Direction::Received),
-            (false, true) => Some(Direction::Sent),
-            // Both together say that it never travels, which no document means.
-            (false, false) | (true, true) => None,
-        }
-    }
+/// Which payloads have to carry a member that a schema declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Required {
+    Never,
+    /// Those that travel one way, which is what OpenAPI makes of `required` for a `readOnly` or a
+    /// `writeOnly` member.
+    In(Direction),
+    Always,
 }
 
 /// One branch of a union, with the name the document suggests for it.
@@ -996,6 +992,51 @@ mod tests {
             .ok_or_else(|| eyre::eyre!("no shape for root named {name}"))
     }
 
+    /// A marker stands for the property wherever on its schema the document writes it.
+    #[test_util::test]
+    fn an_access_marker_is_read_through_a_reference() {
+        let document = with_schemas(json!({
+            "Id": {"type": "integer", "readOnly": true},
+            "Secret": {"allOf": [{"type": "string"}, {"writeOnly": true}]},
+            "User": {"type": "object", "required": ["both", "id", "name", "secret"], "properties": {
+                "both": {"type": "string", "readOnly": true, "writeOnly": true},
+                "id": {"$ref": "#/components/schemas/Id"},
+                "name": {"type": "string"},
+                "secret": {"allOf": [{"$ref": "#/components/schemas/Secret"}]},
+            }},
+        }));
+        let (shapes, _) = shapes_of(document)?;
+        let Shape::Struct(user) = shape_of(&shapes, "User")? else {
+            eyre::bail!("`User` is a struct");
+        };
+        let required: Vec<super::Required> = user.fields.iter().map(|it| it.required).collect();
+        assert_eq!(
+            required,
+            [
+                super::Required::Always,
+                super::Required::In(crate::Direction::Received),
+                super::Required::Always,
+                super::Required::In(crate::Direction::Sent),
+            ]
+        );
+    }
+
+    /// A member that one direction demands does not make its branch refuse a value without it, so
+    /// a payload the other branch alone describes would lose what it holds.
+    #[test_util::test]
+    fn a_member_required_in_one_direction_does_not_separate_an_open_branch() {
+        let document = with_schemas(json!({
+            "Either": {"anyOf": [
+                {"type": "object", "required": ["secret"], "properties": {
+                    "secret": {"type": ["string", "null"], "writeOnly": true},
+                }},
+                {},
+            ]},
+        }));
+        let (shapes, _) = shapes_of(document)?;
+        assert_eq!(shape_of(&shapes, "Either")?, &Shape::Any);
+    }
+
     /// A tag property declared as a union that names only itself, through another, says nothing
     /// about its value, so the walk asking whether it is a string ends there and lets the
     /// discriminator stand, as it would for a property declared as arbitrary JSON.
@@ -1271,7 +1312,12 @@ mod tests {
             .map(|field| field.wire.as_str())
             .collect();
         assert_eq!(names, ["extra", "id"]);
-        assert!(child.fields.iter().all(|field| field.required));
+        assert!(
+            child
+                .fields
+                .iter()
+                .all(|field| field.required == super::Required::Always)
+        );
     }
 
     #[test_util::test]
@@ -5353,7 +5399,12 @@ mod tests {
         Ok(structure
             .fields
             .iter()
-            .map(|field| (field.wire.as_str(), field.required))
+            .map(|field| {
+                (
+                    field.wire.as_str(),
+                    field.required == super::Required::Always,
+                )
+            })
             .collect())
     }
 

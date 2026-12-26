@@ -175,7 +175,7 @@ fn differs(types: &[Provisional]) -> BTreeSet<usize> {
 /// OpenAPI applies `required` to a `readOnly` member in responses alone, and to a `writeOnly` one
 /// in requests alone.
 /// Such a member should not be there at all in the other direction, so its `null` is not told from
-/// an absent member.
+/// an absent member, whatever the configuration asks of optional members.
 fn relax(contract: &mut Provisional, at: Reach) {
     let ContractKind::Struct { fields } = &mut contract.kind else {
         return;
@@ -375,6 +375,37 @@ mod tests {
             };
             assert_eq!(demanded(&contracts, strict).as_deref(), Some(both[0]));
             assert_eq!(demanded(&contracts, read).as_deref(), Some(both[1]));
+        }
+    }
+
+    /// A recursive alias of a nullable list becomes a newtype, which spells no `Option`, so both
+    /// forms name one around it: the read form for the `null`, the other for an absent member too.
+    #[test_util::test]
+    fn a_nullable_member_of_one_direction_is_an_option_in_both_forms() {
+        let schemas = json!({
+            "Chain": {"oneOf": [{"$ref": "#/components/schemas/Links"}]},
+            "Links": {"type": ["array", "null"], "items": {"$ref": "#/components/schemas/Chain"}},
+            "Holder": {"type": "object", "required": ["chain"], "properties": {
+                "chain": {"$ref": "#/components/schemas/Chain", "readOnly": true},
+            }},
+        });
+        let (contracts, _) =
+            contracts_of(document("Holder", "Holder", &schemas), &Config::default())?;
+        let strict = index_of(&contracts, "Holder")?;
+        let Form::Strict { twin: Some(twin) } = form_of(&contracts, "Holder")? else {
+            eyre::bail!("`Holder` has a read twin");
+        };
+        for index in [strict, twin] {
+            let kind = contracts.get(index).map(super::super::TypeContract::kind);
+            let Some(ContractKind::Struct { fields }) = kind else {
+                eyre::bail!("`Holder` is a struct");
+            };
+            let types: Vec<&TypeRef> = fields.iter().map(|field| &field.ty).collect();
+            assert!(
+                matches!(types.as_slice(), [TypeRef::Option(inner), ..]
+                    if matches!(inner.as_ref(), TypeRef::Named(_))),
+                "{types:?}"
+            );
         }
     }
 

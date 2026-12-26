@@ -16,8 +16,8 @@ use serde_json::Value;
 
 use super::merge::{self, Discriminated, View};
 use super::{
-    Docs, Extra, Field, Format, IntType, Keyed, KeyedVariant, MAX_FIXED_ARRAY, MAX_TUPLE, Scalar,
-    Shape, ShapeKey, ShapeRef, StringEnum, Struct, Tag, TagStyle, Union, Variant,
+    Docs, Extra, Field, Format, IntType, Keyed, KeyedVariant, MAX_FIXED_ARRAY, MAX_TUPLE, Required,
+    Scalar, Shape, ShapeKey, ShapeRef, StringEnum, Struct, Tag, TagStyle, Union, Variant,
 };
 use crate::config::IntegerWidth;
 use crate::diag::{Action, BreakageClass, Diagnostic, JsonPointer};
@@ -476,7 +476,11 @@ fn object(view: &View) -> Shape {
         .map(|(name, key)| Field {
             wire: name.clone(),
             shape: ShapeRef::Key(key.clone()),
-            required: view.required.contains(name) || view.required_one_way.contains(name),
+            required: match view.required_in.get(name) {
+                Some(&direction) => Required::In(direction),
+                None if view.required.contains(name) => Required::Always,
+                None => Required::Never,
+            },
             docs: view.property_docs.get(name).cloned().unwrap_or_default(),
             default: view.property_defaults.get(name).cloned(),
             read_only: view.read_only.contains(name),
@@ -2231,9 +2235,13 @@ fn sole_member(
     let (Some((name, payload)), None) = (properties.next(), properties.next()) else {
         return None;
     };
+    // An access marker on the member is a fact about the direction it travels, which a variant
+    // has nowhere to record, so a marked member stays a struct field.
     let sole = kind_of(resolved, view) == Some(Kind::Object)
         && view.required.len() == 1
         && view.required.contains(name)
+        && !view.read_only.contains(name)
+        && !view.write_only.contains(name)
         && view.additional.is_none()
         && view.uniform_pattern.is_none()
         && view.items.is_none()
@@ -3181,7 +3189,8 @@ fn view_overreaches(resolved: &ResolvedDocument, view: &View, depth: usize) -> b
         // A required name is enforced only by a field that is not an `Option`, which reads an
         // absent member as `None`.
         Some(Kind::Object) => {
-            view.required.iter().any(|name| {
+            let mut required = view.required.iter().chain(view.required_in.keys());
+            required.any(|name| {
                 view.properties
                     .get(name)
                     .is_none_or(|key| generates_option(resolved, key, 0))

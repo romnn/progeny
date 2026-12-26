@@ -29,7 +29,7 @@ use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer};
 use crate::resolve::ResolvedDocument;
 use crate::schema::cycles::Sccs;
 use crate::shape::{
-    Docs, Extra, Fit, Format, Scalar, Shape, ShapeKey, ShapeRef, Shapes, TagStyle, Union,
+    Docs, Extra, Fit, Format, Required, Scalar, Shape, ShapeKey, ShapeRef, Shapes, TagStyle, Union,
 };
 
 /// One property whose directional distinction was collapsed onto the single shared type.
@@ -727,7 +727,7 @@ impl Lower<'_> {
             // `Option` around it reads a present `null` as absent.
             // A required one holds the `null` in its own type and needs no `Option`.
             let nullable = self.optional_behind_aliases(&field.shape)
-                || (!field.required && self.holds_null(&field.shape));
+                || (field.required == Required::Never && self.holds_null(&field.shape));
             // What collapsing the member onto one `Option` costs: an `Option` of a type that holds
             // `null` itself can still write one out.
             let collapse = if self.carries_null(&field.shape) {
@@ -762,15 +762,19 @@ impl Lower<'_> {
                     kind: CollapseKind::WriteOnly,
                 });
             }
+            let required = field.required != Required::Never;
             let (presence, ty, skip) =
-                self.field_presence(field.required, nullable, collapse, inner, index, position);
+                self.field_presence(required, nullable, collapse, inner, index, position);
             let default = self.default(field, &origin, ctx);
             fields.push(FieldContract {
                 rust_name: unique_field(&mut used, &field.wire),
                 wire_name: field.wire.clone(),
                 ty,
                 presence,
-                one_way: field.required.then(|| field.only()).flatten(),
+                one_way: match field.required {
+                    Required::In(direction) => Some(direction),
+                    Required::Never | Required::Always => None,
+                },
                 default,
                 skip_serializing_if: skip,
                 capture: None,
@@ -1067,7 +1071,7 @@ impl Lower<'_> {
         // A `null` default on an optional member says the server assumes nothing when the member
         // is absent. The generated field is an `Option` precisely because the member may be
         // absent, so `null` deserializes into it whatever the property's own schema says.
-        if default.is_null() && !field.required {
+        if default.is_null() && field.required == Required::Never {
             return Some(default.clone());
         }
         let Some(reason) = Fit::new(self.shapes, "the default").through(default, &field.shape)
