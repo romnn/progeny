@@ -36,7 +36,8 @@ progeny: wrote 7 files to generated/
 The CLI exits non-zero when:
 
 - the document is rejected, or a file cannot be read or written;
+- the output directory holds a manifest, crate root or module that progeny did not write, which it does not replace; nothing is written then;
 - a diagnostic is denied by the configuration's [`[deny]`]({{< ref "configuration.md#deny" >}}) table, so a build can refuse to proceed on, say, any degradation;
 - an entry under `[[deny.accept]]` no longer occurs, so it cannot let the same finding back in unreviewed.
 
-The denied diagnostics and the unmatched entries are printed to standard error. The files are written before the exit decision, so the output of a refused run can still be inspected.
+The denied diagnostics and the unmatched entries are printed to standard error. The files are written before a diagnostic decides, so the output of such a run can still be inspected.
