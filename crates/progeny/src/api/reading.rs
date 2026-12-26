@@ -140,25 +140,25 @@ pub(crate) fn shared<'a>(
     readings: impl IntoIterator<Item = &'a Reading>,
     contracts: &Contracts,
 ) -> BTreeMap<TypeIndex, Reading> {
-    let mut names = Vec::new();
+    let mut left = Vec::new();
     for reading in readings {
-        reading.collect_shared(&mut names);
+        reading.collect_shared(&mut left);
     }
-    let mut plans = BTreeMap::new();
-    while let Some(index) = names.pop() {
-        if plans.contains_key(&index) {
+    let mut shared = BTreeMap::new();
+    while let Some(index) = left.pop() {
+        if shared.contains_key(&index) {
             continue;
         }
-        let named = TypeRef::Named(index);
+        let ty = TypeRef::Named(index);
         let plan = contracts
-            .underlying(&named)
+            .underlying(&ty)
             .map_or(Reading::Spelled, |(_, ty)| {
                 Plan { contracts }.written_out(ty, Levels::Brackets)
             });
-        plan.collect_shared(&mut names);
-        plans.insert(index, plan);
+        plan.collect_shared(&mut left);
+        shared.insert(index, plan);
     }
-    plans
+    shared
 }
 
 /// The plan for an `application/x-www-form-urlencoded` body of type `ty`.
@@ -912,12 +912,12 @@ mod tests {
         );
     }
 
+    /// A type's name, and what each of its members reads by.
+    type NamedPlan = (String, Vec<(String, String)>);
+
     /// The plans of the types within the brackets of a `deepObject` parameter of type `root`, by
     /// type name and in the order of the names, with the name of a type in place of its plan.
-    fn plans_in_brackets(
-        root: &str,
-        schemas: &Value,
-    ) -> eyre::Result<Vec<(String, Vec<(String, String)>)>> {
+    fn plans_in_brackets(root: &str, schemas: &Value) -> eyre::Result<Vec<NamedPlan>> {
         let mut document = with_paths(json!({"/search": {"get": {
             "operationId": "search",
             "parameters": [{

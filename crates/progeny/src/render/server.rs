@@ -970,10 +970,7 @@ fn content_source(param: &ParamContract, source: TokenStream) -> TokenStream {
 }
 
 /// The plans that the operations' own plans leave to a `static`, one per type.
-struct SharedReadings {
-    plans: BTreeMap<TypeIndex, Reading>,
-    names: BTreeMap<TypeIndex, proc_macro2::Ident>,
-}
+struct SharedReadings(BTreeMap<TypeIndex, (proc_macro2::Ident, Reading)>);
 
 impl SharedReadings {
     fn new<'a>(
@@ -990,26 +987,24 @@ impl SharedReadings {
             let params = operation.params.iter().map(|param| &param.reading);
             params.chain(body)
         });
-        let plans = crate::api::reading::shared(readings, contracts);
-        let mut namer = Namer::default();
-        let names = plans
-            .keys()
-            .map(|index| {
-                let of = contracts
-                    .get(*index)
+        let mut taken = Namer::default();
+        let named = crate::api::reading::shared(readings, contracts)
+            .into_iter()
+            .map(|(index, plan)| {
+                let ty = contracts
+                    .get(index)
                     .map_or("", |contract| contract.rust_name().as_str());
-                let name = RustIdent::method(&["reading".to_owned(), of.to_owned()]);
-                let name = namer.unique(name).as_str().to_uppercase();
-                (*index, format_ident!("{name}"))
-            })
-            .collect();
-        Self { plans, names }
+                let name = taken.unique(RustIdent::method(&["reading".to_owned(), ty.to_owned()]));
+                let name = name.as_str().to_uppercase();
+                (index, (format_ident!("{name}"), plan))
+            });
+        Self(named.collect())
     }
 
     fn render(&self) -> TokenStream {
-        let statics = self.names.iter().filter_map(|(index, name)| {
-            let plan = self.value(self.plans.get(index)?);
-            Some(quote! { static #name: support::Reading = #plan; })
+        let statics = self.0.values().map(|(name, plan)| {
+            let plan = self.value(plan);
+            quote! { static #name: support::Reading = #plan; }
         });
         quote! { #(#statics)* }
     }
@@ -1051,7 +1046,7 @@ impl SharedReadings {
                 quote! { support::Reading::Whole(#row) }
             }
             Reading::Shared(index) => {
-                let name = self.names.get(index);
+                let name = self.0.get(index).map(|(name, _)| name);
                 quote! { #name }
             }
         }
@@ -1251,9 +1246,11 @@ fn body_extraction(
             // so the seam converts — or the generated crate does not compile.
             let read = match config.formats.bytes {
                 crate::config::BytesRepr::Bytes => quote! {
-                    |body| support::byte_body(body).map(::bytes::Bytes::from)
+                    |body| ::std::result::Result::Ok(::bytes::Bytes::from(support::byte_body(body)))
                 },
-                crate::config::BytesRepr::Vec => quote! { support::byte_body },
+                crate::config::BytesRepr::Vec => quote! {
+                    |body| ::std::result::Result::Ok(support::byte_body(body))
+                },
             };
             (
                 accepts.clone().unwrap_or_else(|| content_type.clone()),

@@ -192,7 +192,7 @@ impl Incoming {
                 .headers
                 .get(::axum::http::header::CONTENT_TYPE)
                 .cloned(),
-            bytes: bytes.to_vec(),
+            bytes,
         })
     }
 }
@@ -200,7 +200,7 @@ impl Incoming {
 /// A request's body, and the `Content-Type` that came with it.
 pub struct Received {
     content_type: Option<::axum::http::HeaderValue>,
-    bytes: Vec<u8>,
+    bytes: ::axum::body::Bytes,
 }
 
 /// A body the description marked required, read by `decode`.
@@ -217,11 +217,11 @@ pub struct Received {
 pub async fn required_body<T>(
     incoming: Incoming,
     operation: &'static str,
-    decode: impl FnOnce(Received) -> Result<T, RequestError>,
+    decode: impl FnOnce(&Received) -> Result<T, RequestError>,
 ) -> Result<T, Rejection> {
     let received = incoming.received(operation).await?;
     let is_empty = received.bytes.is_empty();
-    decode(received).map_err(|source| {
+    decode(&received).map_err(|source| {
         if is_empty {
             Rejection::MissingBody { operation }
         } else {
@@ -237,13 +237,13 @@ pub async fn required_body<T>(
 pub async fn optional_body<T>(
     incoming: Incoming,
     operation: &'static str,
-    decode: impl FnOnce(Received) -> Result<T, RequestError>,
+    decode: impl FnOnce(&Received) -> Result<T, RequestError>,
 ) -> Result<Option<T>, Rejection> {
     let received = incoming.received(operation).await?;
     if received.bytes.is_empty() {
         return Ok(None);
     }
-    let body = decode(received).map_err(|source| invalid_body(operation, &source))?;
+    let body = decode(&received).map_err(|source| invalid_body(operation, &source))?;
     Ok(Some(body))
 }
 
@@ -280,7 +280,7 @@ const BODY_LIMIT: usize = 2 * 1024 * 1024;
 ///
 /// # Errors
 /// When the body is not JSON, or does not match the description.
-pub fn json_body<T: ::serde::de::DeserializeOwned>(received: Received) -> Result<T, RequestError> {
+pub fn json_body<T: ::serde::de::DeserializeOwned>(received: &Received) -> Result<T, RequestError> {
     Ok(::serde_json::from_slice(&received.bytes)?)
 }
 
@@ -291,7 +291,7 @@ pub fn json_body<T: ::serde::de::DeserializeOwned>(received: Received) -> Result
 /// # Errors
 /// When the body's members do not match the description.
 pub fn form_body<T: ::serde::de::DeserializeOwned>(
-    received: Received,
+    received: &Received,
     specs: &[super::style::FormSpec],
     reading: &super::serve::Reading,
 ) -> Result<T, RequestError> {
@@ -309,7 +309,7 @@ pub fn form_body<T: ::serde::de::DeserializeOwned>(
 /// # Errors
 /// When the body is not well-formed multipart, or does not match the description.
 pub fn multipart_body<T: ::serde::de::DeserializeOwned>(
-    received: Received,
+    received: &Received,
     specs: &[super::multipart::PartSpec],
     reading: &super::serve::Reading,
 ) -> Result<T, RequestError> {
@@ -328,16 +328,14 @@ pub fn multipart_body<T: ::serde::de::DeserializeOwned>(
 ///
 /// # Errors
 /// When the body is not valid UTF-8.
-pub fn text_body(received: Received) -> Result<String, RequestError> {
-    Ok(::std::string::String::from_utf8(received.bytes)?)
+pub fn text_body(received: &Received) -> Result<String, RequestError> {
+    Ok(::std::string::String::from_utf8(received.bytes.to_vec())?)
 }
 
 /// A body the description said nothing about the shape of.
-///
-/// # Errors
-/// Never: any bytes are such a body.
-pub fn byte_body(received: Received) -> Result<Vec<u8>, RequestError> {
-    Ok(received.bytes)
+#[must_use]
+pub fn byte_body(received: &Received) -> Vec<u8> {
+    received.bytes.to_vec()
 }
 
 /// The headers one response arm answers with, gathered before any of them is attached.
@@ -704,7 +702,7 @@ mod tests {
     fn an_empty_body_is_absent_where_it_is_optional_or_does_not_decode() {
         let operation = "createPet";
         let empty = || incoming_with(None);
-        let bytes = super::required_body(empty(), operation, super::byte_body);
+        let bytes = super::required_body(empty(), operation, |body| Ok(super::byte_body(body)));
         assert_eq!(ready(bytes)??, Vec::<u8>::new());
         let text = super::required_body(empty(), operation, super::text_body);
         assert_eq!(ready(text)??, "");
@@ -718,7 +716,7 @@ mod tests {
             Err(super::Rejection::MissingBody { operation })
         );
 
-        let optional = super::optional_body(empty(), operation, super::byte_body);
+        let optional = super::optional_body(empty(), operation, |body| Ok(super::byte_body(body)));
         assert_eq!(ready(optional)??, None);
 
         let sent = |body: &'static str| super::Incoming {
