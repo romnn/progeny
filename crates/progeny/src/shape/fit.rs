@@ -202,7 +202,7 @@ impl<'a> Fit<'a> {
         };
         for field in &structure.fields {
             let Some(present) = object.get(&field.wire) else {
-                if field.required {
+                if field.required && field.only().is_none() {
                     return Some(format!(
                         "{} leaves out `{}`, which the schema requires",
                         self.subject, field.wire

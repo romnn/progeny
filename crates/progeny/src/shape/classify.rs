@@ -476,7 +476,7 @@ fn object(view: &View) -> Shape {
         .map(|(name, key)| Field {
             wire: name.clone(),
             shape: ShapeRef::Key(key.clone()),
-            required: view.required.contains(name),
+            required: view.required.contains(name) || view.required_one_way.contains(name),
             docs: view.property_docs.get(name).cloned().unwrap_or_default(),
             default: view.property_defaults.get(name).cloned(),
             read_only: view.read_only.contains(name),
@@ -2231,13 +2231,9 @@ fn sole_member(
     let (Some((name, payload)), None) = (properties.next(), properties.next()) else {
         return None;
     };
-    // An access marker on the member is a fact about the direction it travels, which a variant
-    // has nowhere to record, so a marked member stays a struct field.
     let sole = kind_of(resolved, view) == Some(Kind::Object)
         && view.required.len() == 1
         && view.required.contains(name)
-        && !view.read_only.contains(name)
-        && !view.write_only.contains(name)
         && view.additional.is_none()
         && view.uniform_pattern.is_none()
         && view.items.is_none()

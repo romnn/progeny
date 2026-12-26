@@ -33,6 +33,7 @@ use super::{
     Capture, ContractKind, FieldContract, Form, Namer, Presence, RustIdent, SkipRule, TypeIndex,
     TypeRef,
 };
+use crate::config::Decoding;
 use crate::shape::Docs;
 
 /// Everything twinning decided: the twins it added, and the strict index each stands for.
@@ -42,12 +43,20 @@ pub(super) struct Twinned {
     pub(super) twins: BTreeMap<TypeIndex, TypeIndex>,
 }
 
-/// Decide every type's form, appending a read twin where a type needs one.
+/// Decide every type's form, appending a read twin where a type needs one, and which members each
+/// type demands.
 ///
 /// `reach` is indexed like `types`.
 /// New twins are pushed onto the end of `types`, so every index the caller already holds
 /// stays valid.
-pub(super) fn run(types: &mut Vec<Provisional>, reach: &[Reach]) -> Twinned {
+/// Under strict decoding every type keeps the one form.
+pub(super) fn run(types: &mut Vec<Provisional>, reach: &[Reach], decoding: Decoding) -> Twinned {
+    if decoding == Decoding::Strict {
+        for (contract, &at) in types.iter_mut().zip(reach) {
+            relax(contract, at);
+        }
+        return Twinned::default();
+    }
     let differs = differs(types);
     let twinned: Vec<TypeIndex> = (0..types.len())
         .filter(|&index| {
@@ -87,7 +96,20 @@ pub(super) fn run(types: &mut Vec<Provisional>, reach: &[Reach]) -> Twinned {
     }
     // Every read form — a response-only type rewritten in place, or a fresh twin — names the read
     // forms of what it holds and takes the lenient shape.
-    for contract in types.iter_mut() {
+    for (index, contract) in types.iter_mut().enumerate() {
+        // A type with a twin is the request's half, and its twin the response's.
+        let read = Reach {
+            request: false,
+            response: true,
+        };
+        let at = match contract.form {
+            Form::Strict { twin: Some(_) } => Reach {
+                request: true,
+                response: false,
+            },
+            _ => reach.get(index).copied().unwrap_or(read),
+        };
+        relax(contract, at);
         if !matches!(contract.form, Form::Lenient { .. }) {
             continue;
         }
@@ -101,8 +123,8 @@ pub(super) fn run(types: &mut Vec<Provisional>, reach: &[Reach]) -> Twinned {
 
 /// The types whose read form has a different shape from their strict form.
 ///
-/// A struct differs on its own when it has a required member or its read form gains a capture
-/// member; anything holding a differing type differs through it.
+/// A struct differs on its own when it has a required member, be it in one direction, or its read
+/// form gains a capture member; anything holding a differing type differs through it.
 /// Monotone, so the loop settles.
 fn differs(types: &[Provisional]) -> BTreeSet<usize> {
     let mut differing: BTreeSet<usize> = types
@@ -111,9 +133,10 @@ fn differs(types: &[Provisional]) -> BTreeSet<usize> {
         .filter(|(_, contract)| match &contract.kind {
             ContractKind::Struct { fields } => {
                 gains_capture(fields)
-                    || fields
-                        .iter()
-                        .any(|field| field.presence == Presence::Required && !field.is_capture())
+                    || fields.iter().any(|field| {
+                        (field.presence == Presence::Required && !field.is_capture())
+                            || field.one_way.is_some()
+                    })
             }
             ContractKind::Enum { .. }
             | ContractKind::TaggedEnum { .. }
@@ -144,6 +167,35 @@ fn differs(types: &[Provisional]) -> BTreeSet<usize> {
         if !changed {
             return differing;
         }
+    }
+}
+
+/// Stop demanding the members that a type travelling as `at` says need not carry.
+///
+/// OpenAPI applies `required` to a `readOnly` member in responses alone, and to a `writeOnly` one
+/// in requests alone.
+/// Such a member should not be there at all in the other direction, so its `null` is not told from
+/// an absent member.
+fn relax(contract: &mut Provisional, at: Reach) {
+    let ContractKind::Struct { fields } = &mut contract.kind else {
+        return;
+    };
+    for field in fields {
+        let demanded = field
+            .one_way
+            .is_none_or(|only| (!at.request || only.sent()) && (!at.response || only.received()));
+        if demanded {
+            continue;
+        }
+        field.skip_serializing_if = SkipRule::WhenNone;
+        field.presence = match field.presence {
+            Presence::Required => {
+                field.ty =
+                    TypeRef::Option(Box::new(std::mem::replace(&mut field.ty, TypeRef::Unit)));
+                Presence::Optional
+            }
+            _ => Presence::OptionalNullable,
+        };
     }
 }
 
@@ -185,6 +237,7 @@ pub(super) fn capture_member(used: &mut Namer) -> FieldContract {
         wire_name: String::new(),
         ty: TypeRef::Map(Box::new(TypeRef::Value)),
         presence: Presence::Required,
+        one_way: None,
         default: None,
         skip_serializing_if: SkipRule::Never,
         capture: Some(Capture::Undeclared),
@@ -265,6 +318,64 @@ mod tests {
 
     fn form_of(contracts: &Contracts, name: &str) -> eyre::Result<Form> {
         Ok(named(contracts, name)?.form())
+    }
+
+    /// `required` on a `readOnly` member holds for a type only responses carry, on a `writeOnly`
+    /// one for a type only requests carry, and on neither for one type that serves both.
+    #[test_util::test]
+    fn an_access_marker_confines_required_to_one_direction() {
+        let user = |name: &str| {
+            json!({
+                "type": "object",
+                "required": ["id", "note", "password", "plain", "stamp"],
+                "title": name,
+                "properties": {
+                    "id": {"type": "integer", "readOnly": true},
+                    "note": {"type": "string", "readOnly": true, "writeOnly": true},
+                    "password": {"type": "string", "writeOnly": true},
+                    "plain": {"type": "string"},
+                    "stamp": {"type": ["string", "null"], "readOnly": true},
+                },
+            })
+        };
+        let demanded = |contracts: &Contracts, index| {
+            let ContractKind::Struct { fields } = contracts.get(index)?.kind() else {
+                return None;
+            };
+            let names = fields
+                .iter()
+                .filter(|field| !field.is_capture())
+                .filter(|field| matches!(field.presence, Presence::Required | Presence::Nullable))
+                .map(|field| field.wire_name.as_str());
+            Some(names.collect::<Vec<_>>().join(" "))
+        };
+        let schemas = json!({"Sent": user("Sent"), "Got": user("Got")});
+        for (decoding, both) in [
+            (Decoding::Strict, ["note plain", "note plain"]),
+            (
+                Decoding::Lenient,
+                ["note password plain", "id note plain stamp"],
+            ),
+        ] {
+            let config = Config {
+                decoding,
+                ..Config::default()
+            };
+            let (contracts, _) = contracts_of(document("Sent", "Got", &schemas), &config)?;
+            let of =
+                |name| Ok::<_, eyre::Report>(demanded(&contracts, index_of(&contracts, name)?));
+            assert_eq!(of("Sent")?.as_deref(), Some("note password plain"));
+            assert_eq!(of("Got")?.as_deref(), Some("id note plain stamp"));
+
+            let (contracts, _) = contracts_of(document("Sent", "Sent", &schemas), &config)?;
+            let strict = index_of(&contracts, "Sent")?;
+            let read = match contracts.get(strict).map(super::super::TypeContract::form) {
+                Some(Form::Strict { twin: Some(twin) }) => twin,
+                _ => strict,
+            };
+            assert_eq!(demanded(&contracts, strict).as_deref(), Some(both[0]));
+            assert_eq!(demanded(&contracts, read).as_deref(), Some(both[1]));
+        }
     }
 
     /// A derive the configuration names stays on the type a caller builds, and the read twin

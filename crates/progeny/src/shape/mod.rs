@@ -48,6 +48,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::diag::{Ctx, Diagnostic, JsonPointer};
+use crate::doc::Direction;
 use crate::resolve::ResolvedDocument;
 use crate::schema::SchemaId;
 
@@ -410,6 +411,8 @@ pub(crate) struct Field {
     /// The property name, exactly as it appears on the wire.
     pub(crate) wire: String,
     pub(crate) shape: ShapeRef,
+    /// Whether `required` lists the member, which OpenAPI applies to responses alone where the
+    /// member is [`Self::read_only`], and to requests alone where it is [`Self::write_only`].
     pub(crate) required: bool,
     pub(crate) docs: Docs,
     /// The declared default, still unvalidated: the contract layer checks it against the type and
@@ -417,6 +420,18 @@ pub(crate) struct Field {
     pub(crate) default: Option<Value>,
     pub(crate) read_only: bool,
     pub(crate) write_only: bool,
+}
+
+impl Field {
+    /// The one direction the member travels in, when the document confines it to one.
+    pub(crate) fn only(&self) -> Option<Direction> {
+        match (self.read_only, self.write_only) {
+            (true, false) => Some(Direction::Received),
+            (false, true) => Some(Direction::Sent),
+            // Both together say that it never travels, which no document means.
+            (false, false) | (true, true) => None,
+        }
+    }
 }
 
 /// One branch of a union, with the name the document suggests for it.

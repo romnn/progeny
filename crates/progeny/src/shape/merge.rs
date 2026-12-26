@@ -156,7 +156,13 @@ pub(crate) struct View {
     pub(crate) constant: Option<Value>,
     /// Every declared property, with the key its schemas merge into.
     pub(crate) properties: BTreeMap<String, ShapeKey>,
+    /// The members every payload carries, whichever way it travels.
     pub(crate) required: BTreeSet<String>,
+    /// The members `required` lists and an access marker confines to one direction.
+    ///
+    /// OpenAPI applies `required` to them in that direction only, so a payload may lack them, and
+    /// they tell no two branches of a union apart.
+    pub(crate) required_one_way: BTreeSet<String>,
     /// Per-property annotations, read from the position that carries them.
     pub(crate) property_docs: BTreeMap<String, Docs>,
     pub(crate) property_defaults: BTreeMap<String, Value>,
@@ -241,6 +247,14 @@ pub(crate) fn view(resolved: &ResolvedDocument, key: &ShapeKey) -> View {
 
     for (name, ids) in properties {
         view.properties.insert(name, merged_key(resolved, &ids));
+    }
+    // In JSON Schema the markers are annotations, and `required` holds whatever they say.
+    if resolved.bundle_roots().is_empty() {
+        let (one_way, always) = std::mem::take(&mut view.required)
+            .into_iter()
+            .partition(|name| view.read_only.contains(name) || view.write_only.contains(name));
+        view.required = always;
+        view.required_one_way = one_way;
     }
     if !additional.is_empty() {
         view.additional = Some(merged_key(resolved, &additional));
