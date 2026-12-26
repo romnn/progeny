@@ -198,6 +198,23 @@ paths:
       responses:
         "204":
           description: Search saved
+  /users:
+    post:
+      operationId: createUser
+      description: The service gives the id, and never says the password again.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/User"
+      responses:
+        "201":
+          description: The user as the service keeps it
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
   /rejection-probe/{id}:
     post:
       operationId: rejectionProbe
@@ -280,6 +297,22 @@ components:
       type: array
       items:
         $ref: "#/components/schemas/Pet"
+    User:
+      type: object
+      required:
+        - id
+        - name
+        - password
+      properties:
+        id:
+          type: integer
+          format: int64
+          readOnly: true
+        name:
+          type: string
+        password:
+          type: string
+          writeOnly: true
     PetPage:
       type: object
       required:

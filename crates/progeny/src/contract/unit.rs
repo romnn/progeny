@@ -23,7 +23,8 @@ use crate::shape::ShapeKey;
 
 /// Make every tag-only branch a unit variant, and drop the empty types that held them.
 ///
-/// `reach` is each type's direction, renumbered with the types, as `by_shape`, `multipart` and `collapses` are.
+/// `reach` is each type's direction, renumbered with the types, as `by_shape`, `multipart` and
+/// `collapses` are.
 pub(super) fn run(
     types: Vec<Provisional>,
     config: &Config,
