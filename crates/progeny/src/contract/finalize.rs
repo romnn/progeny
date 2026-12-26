@@ -190,22 +190,26 @@ fn asked_derives(
 ///
 /// They can all take them, because a type supports a derive only where what it holds does.
 fn derive_what_types_hold(types: &[Provisional], derives: &mut [BTreeSet<Derive>]) {
-    let mut pending: Vec<usize> = (0..types.len()).collect();
-    while let Some(index) = pending.pop() {
-        let (Some(contract), Some(outer)) = (types.get(index), derives.get(index).cloned()) else {
+    let mut pending: Vec<(usize, Derive)> = Vec::new();
+    for (index, derives) in derives.iter().enumerate() {
+        // Every type has the base ones.
+        let added = derives.iter().filter(|derive| !BASE.contains(derive));
+        pending.extend(added.map(|&derive| (index, derive)));
+    }
+    while let Some((index, derive)) = pending.pop() {
+        let Some(contract) = types.get(index) else {
             continue;
         };
-        for derive in outer {
-            let mut held = Vec::new();
-            for ty in contract.kind.references() {
-                needing(derive, ty, &mut held);
-            }
-            for held in held {
-                if let Some(inner) = derives.get_mut(held.index())
-                    && inner.insert(derive)
-                {
-                    pending.push(held.index());
-                }
+        let mut held = Vec::new();
+        for ty in contract.kind.references() {
+            needing(derive, ty, &mut held);
+        }
+        for index in held.into_iter().map(TypeIndex::index) {
+            if derives
+                .get_mut(index)
+                .is_some_and(|inner| inner.insert(derive))
+            {
+                pending.push((index, derive));
             }
         }
     }

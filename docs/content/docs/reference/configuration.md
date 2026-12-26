@@ -83,7 +83,7 @@ unknown-fields = "ignore"
 CreatePetRequest = "deny"
 ```
 
-An entry has to name an object whose undeclared members the description leaves open. A union, an enum, an alias, an object with `additionalProperties` of its own, or one with a union beside its members is an error, which names the types to list instead where there are any.
+An entry has to name an object whose undeclared members the description leaves open. A union, an enum, an alias, an object whose `additionalProperties` forbids them or gives them a type, or one with a union beside its members is an error. For a union or an alias it names the types to list instead.
 
 ## Types
 

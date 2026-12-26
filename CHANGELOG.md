@@ -49,7 +49,7 @@
   that a named one holds. `eq`, `ord` and `partial-ord` bring the derives they need. The example in the
   documentation generated a crate that did not compile.
 - **Breaking: a `type-unknown-fields` entry that cannot apply is an error,** such as one for a union, an
-  enum, an alias or an object with `additionalProperties`. So is a `json-schema` or `extra-derives`
+  enum, an alias or an object with `additionalProperties: false`. So is a `json-schema` or `extra-derives`
   selector that names an alias of no generated type.
 
 ## v0.3.0

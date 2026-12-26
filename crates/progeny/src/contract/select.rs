@@ -122,9 +122,14 @@ pub(super) fn unknown_fields(types: &[Provisional], key: &str) -> Result<(), Rej
     if named.iter().any(|contract| contract.open) {
         return Ok(());
     }
+    // What a union or an alias names reads the same members, where an object's members hold others.
     let mut held = Vec::new();
-    for ty in named.iter().flat_map(|contract| contract.kind.references()) {
-        ty.named(&mut held);
+    for contract in named {
+        if !matches!(contract.kind, ContractKind::Struct { .. }) {
+            for ty in contract.kind.references() {
+                ty.named(&mut held);
+            }
+        }
     }
     let held: BTreeSet<String> = held
         .into_iter()

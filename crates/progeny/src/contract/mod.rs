@@ -1835,10 +1835,10 @@ mod tests {
                 .derives()
                 .contains(&crate::config::Derive::Eq)
         );
-        assert!(
-            !named(&contracts, "Fuzzy")?
-                .derives()
-                .contains(&crate::config::Derive::Eq)
+        // Nor does it leave behind the `PartialEq` that `Eq` would have needed.
+        assert_eq!(
+            named(&contracts, "Fuzzy")?.derives(),
+            [crate::config::Derive::Clone, crate::config::Derive::Debug]
         );
         assert!(
             diagnostics
@@ -1927,8 +1927,8 @@ mod tests {
             Ok::<_, eyre::Report>([added("Order")?, added("Pet")?, added("Kind")?])
         };
         assert_eq!(
-            of(&[Derive::PartialEq], "Pet", &[Derive::Hash])?,
-            ["PartialEq", "PartialEq Hash", "PartialEq Hash"]
+            of(&[Derive::PartialEq], "Order", &[Derive::Hash])?,
+            ["PartialEq Hash", "PartialEq Hash", "PartialEq Hash"]
         );
         assert_eq!(
             of(&[], "Pet", &[Derive::Ord])?,
@@ -1942,26 +1942,6 @@ mod tests {
         assert_eq!(of(&[], "Order", &[Derive::Default])?, ["Default", "", ""]);
         // An alias has the derives of what it names, here a standard map.
         assert_eq!(of(&[], "Tags", &[Derive::Eq])?, ["", "", ""]);
-    }
-
-    /// A derive that a type cannot have does not leave behind the ones it would have needed.
-    #[test_util::test]
-    fn a_derive_that_is_left_off_brings_nothing() {
-        use crate::config::Derive;
-
-        let config = Config {
-            derives: [Derive::Eq].into(),
-            ..Config::default()
-        };
-        let document = with_schemas(json!({
-            "Size": {"type": "object", "properties": {"width": {"type": "number"}}},
-        }));
-        let (contracts, diagnostics) = contracts_of(document, &config)?;
-        assert_eq!(
-            named(&contracts, "Size")?.derives(),
-            [Derive::Clone, Derive::Debug]
-        );
-        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     }
 
     /// Only an object that the description leaves open has undeclared members to decide about.
@@ -1978,8 +1958,9 @@ mod tests {
         ]);
         let mut closed = object("number");
         closed["additionalProperties"] = json!(false);
-        let mut beside_a_union = object("id");
-        beside_a_union["anyOf"] = branches.clone();
+        let beside_a_union = json!({
+            "type": "object", "properties": {"id": {"type": "string"}}, "anyOf": branches,
+        });
         let document = with_schemas(json!({
             "Card": object("number"),
             "Cash": object("amount"),
