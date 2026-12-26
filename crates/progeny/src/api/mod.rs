@@ -615,16 +615,18 @@ pub(crate) mod tests {
         document["components"] = json!({"schemas": {
             "Branch": {"$ref": "#/components/schemas/T/anyOf/1"},
             "Member": {"$ref": "#/components/schemas/T/allOf/0/properties/a"},
+            "Within": {"$ref": "#/components/schemas/T/anyOf/0/anyOf/1"},
             "T": {
                 "nullable": true,
                 "allOf": [{"type": "object", "properties": {"a": {"type": "boolean"}}}],
-                "anyOf": [{"type": "integer"}, {"type": "string"}],
+                "anyOf": [{"anyOf": [{"type": "integer"}, {"type": "number"}]}, {"type": "string"}],
             },
         }});
         let (_, contracts, _) = model_and_contracts(document, &Config::default())?;
         for (name, expected) in [
             ("Branch", contract::TypeRef::String),
             ("Member", contract::TypeRef::Bool),
+            ("Within", contract::TypeRef::F64),
         ] {
             let mut types = contracts.types().iter();
             let alias = types

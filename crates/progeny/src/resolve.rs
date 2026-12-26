@@ -29,6 +29,7 @@ use crate::doc::{
     Callback, Components, Document, Example, Header, MaybeRef, MediaType, Operation, Parameter,
     ParsedDocument, PathItem, RequestBody, Response,
 };
+use crate::normalize::{Move, moved_address};
 use crate::schema::{Schema, SchemaId, SchemaStore, cycles::Sccs};
 
 /// A document whose references have been resolved.
@@ -153,17 +154,8 @@ fn item<'a, T: Referable>(document: &'a Document, node: &'a MaybeRef<T>) -> Opti
 
 /// Resolve every reference in the document.
 pub(crate) fn resolve(mut parsed: ParsedDocument, ctx: &mut Ctx) -> ResolvedDocument {
-    let Materialized {
-        schemas: materialized,
-        aliases,
-    } = materialize(&mut parsed, ctx);
-    let mut index = Index::build(&parsed.schemas, &parsed.repeats);
-    // A position normalization moved is the schema it moved, one identity under both pointers.
-    for (written, rewritten) in aliases {
-        if let Some(&id) = index.addresses.get(&rewritten) {
-            index.addresses.insert(written, id);
-        }
-    }
+    let materialized = materialize(&mut parsed, ctx);
+    let index = Index::build(&parsed);
     let mut counts = Counts::default();
     let mut targets = BTreeMap::new();
     let mut edges = Vec::new();
@@ -261,7 +253,7 @@ pub(crate) fn resolve(mut parsed: ParsedDocument, ctx: &mut Ctx) -> ResolvedDocu
 /// A mapping value that names nothing is left out rather than reported here: what a broken mapping
 /// costs depends on whether the union it belongs to is carried by its tag at all, which only the
 /// shape layer knows.
-fn discriminator_targets(index: &Index, parsed: &ParsedDocument) -> BTreeMap<String, SchemaId> {
+fn discriminator_targets(index: &Index<'_>, parsed: &ParsedDocument) -> BTreeMap<String, SchemaId> {
     // A bare name is a component's, wherever the component's schema sits: a bundle's components
     // name schemas at their own pointers.
     let components = parsed
@@ -283,8 +275,9 @@ fn discriminator_targets(index: &Index, parsed: &ParsedDocument) -> BTreeMap<Str
             }
             // The two spellings OpenAPI allows: a `$ref`, and the bare name of a schema component.
             let id = match written.strip_prefix('#') {
-                Some(fragment) => JsonPointer::from_fragment(fragment)
-                    .and_then(|pointer| index.addresses.get(&pointer.to_string()).copied()),
+                Some(fragment) => {
+                    JsonPointer::from_fragment(fragment).and_then(|pointer| index.at(&pointer))
+                }
                 None => components.and_then(|schemas| schemas.get(written)).copied(),
             };
             if let Some(id) = id {
@@ -314,9 +307,10 @@ const MAX_MATERIALIZE_ROUNDS: usize = 8;
 /// The reference is the evidence: the model holds the node either way, and something reading it as
 /// a schema is what says it is one. Nothing is materialized speculatively, so a document whose
 /// uninterpreted members are genuinely not schemas is untouched.
-fn materialize(parsed: &mut ParsedDocument, ctx: &mut Ctx) -> Materialized {
+///
+/// Returns each schema parsed, with the name its position gives it.
+fn materialize(parsed: &mut ParsedDocument, ctx: &mut Ctx) -> Vec<(SchemaId, String)> {
     let mut materialized = Vec::new();
-    let mut aliases: Vec<(String, String)> = Vec::new();
     for _ in 0..MAX_MATERIALIZE_ROUNDS {
         let known: BTreeSet<String> = parsed
             .schemas
@@ -348,14 +342,10 @@ fn materialize(parsed: &mut ParsedDocument, ctx: &mut Ctx) -> Materialized {
             let Some(pointer) = JsonPointer::from_fragment(fragment) else {
                 continue;
             };
-            // Where a rewrite moved the position first: another schema may stand there now.
-            if let Some(rewritten) = crate::normalize::moved_address(&pointer, &parsed.moves)
-                && known.contains(&rewritten)
+            let moved = moved_address(&pointer, &parsed.moves);
+            if known.contains(&pointer.to_string())
+                || moved.is_some_and(|moved| known.contains(&moved))
             {
-                aliases.push((pointer.to_string(), rewritten));
-                continue;
-            }
-            if known.contains(&pointer.to_string()) {
                 continue;
             }
             if !holds_schema(&parsed.document, pointer.tokens()) {
@@ -367,10 +357,7 @@ fn materialize(parsed: &mut ParsedDocument, ctx: &mut Ctx) -> Materialized {
                 .push(parsed.schemas.address(id).child("$ref"));
         }
         if wanted.is_empty() {
-            return Materialized {
-                schemas: materialized,
-                aliases,
-            };
+            return materialized;
         }
         // What this round has registered so far, so a target an earlier one in the round already
         // read, where it sits or where a rewrite moved it, is not read twice.
@@ -379,13 +366,10 @@ fn materialize(parsed: &mut ParsedDocument, ctx: &mut Ctx) -> Materialized {
             let Some(pointer) = JsonPointer::parse(address) else {
                 continue;
             };
-            if registered.contains(address) {
-                continue;
-            }
-            if let Some(rewritten) = crate::normalize::moved_address(&pointer, &parsed.moves)
-                && registered.contains(&rewritten)
+            let moved = moved_address(&pointer, &parsed.moves);
+            if registered.contains(address)
+                || moved.is_some_and(|moved| registered.contains(&moved))
             {
-                aliases.push((address.clone(), rewritten));
                 continue;
             }
             let before = parsed.schemas.len();
@@ -405,10 +389,7 @@ fn materialize(parsed: &mut ParsedDocument, ctx: &mut Ctx) -> Materialized {
         }
         report_materialized(parsed.bundle_dialect.is_some(), wanted, ctx);
     }
-    Materialized {
-        schemas: materialized,
-        aliases,
-    }
+    materialized
 }
 
 /// Report each reference that a position nothing parsed was read for, as the repair it is.
@@ -453,14 +434,6 @@ fn read_target(
     at_pointer(ctx, pointer.tokens(), |ctx| {
         crate::schema::parse::schema(value, &mut parsed.schemas, ctx).ok()
     })
-}
-
-/// What [`materialize`] read, and the pointers it found already read under another.
-struct Materialized {
-    /// Each schema parsed, with the name its position gives it.
-    schemas: Vec<(SchemaId, String)>,
-    /// Pointers into a position normalization rewrote, each with the pointer it rewrote it to.
-    aliases: Vec<(String, String)>,
 }
 
 /// Whether the document holds something a schema could be read out of at `tokens`.
@@ -545,23 +518,26 @@ impl Reason {
 }
 
 /// Everything a reference can be resolved against, built once per document.
-struct Index {
-    /// Every schema by the position it was written at.
+struct Index<'a> {
+    /// Every schema by the position it is at.
     addresses: BTreeMap<String, SchemaId>,
+    /// The positions that normalization moved, which a reference names as they were written.
+    moves: &'a [Move],
     /// Every `$id`, and whether it is unique.
     ids: BTreeMap<String, Option<SchemaId>>,
     /// Every `$anchor`, and whether it is unique.
     anchors: BTreeMap<String, Option<SchemaId>>,
 }
 
-impl Index {
-    /// Index every schema in `store`, a schema `repeats` maps under the schema it repeats.
-    fn build(store: &SchemaStore, repeats: &BTreeMap<SchemaId, SchemaId>) -> Self {
+impl<'a> Index<'a> {
+    /// Index every schema of the document, one that repeats another under that one.
+    fn build(parsed: &'a ParsedDocument) -> Self {
+        let store = &parsed.schemas;
         let mut addresses = BTreeMap::new();
         let mut ids = BTreeMap::new();
         let mut anchors = BTreeMap::new();
         for (written, schema) in store.iter() {
-            let id = repeats.get(&written).copied().unwrap_or(written);
+            let id = parsed.repeats.get(&written).copied().unwrap_or(written);
             addresses.insert(store.address(written).to_string(), id);
             let Schema::Object(object) = schema else {
                 continue;
@@ -580,9 +556,21 @@ impl Index {
         }
         Self {
             addresses,
+            moves: &parsed.moves,
             ids,
             anchors,
         }
+    }
+
+    /// The schema that the document wrote at `pointer`.
+    ///
+    /// Where a rewrite moved it comes first, because another schema may stand at `pointer` now.
+    fn at(&self, pointer: &JsonPointer) -> Option<SchemaId> {
+        let moved = moved_address(pointer, self.moves);
+        moved
+            .and_then(|moved| self.addresses.get(&moved))
+            .or_else(|| self.addresses.get(&pointer.to_string()))
+            .copied()
     }
 
     /// Resolve one reference string, repairing the two misspellings real documents make.
@@ -656,11 +644,7 @@ impl Index {
                 Some(id) => join(store.address(id), &pointer),
                 None => pointer,
             };
-            return self
-                .addresses
-                .get(&address.to_string())
-                .copied()
-                .ok_or(Reason::Missing);
+            return self.at(&address).ok_or(Reason::Missing);
         }
         match self.anchors.get(fragment) {
             Some(Some(id)) => Ok(*id),
@@ -688,10 +672,7 @@ impl Index {
                 |&id| matches!(store.get(id), Schema::Object(object) if object.id.is_some()),
             );
             if declares {
-                return self
-                    .addresses
-                    .get(&join(&scope, &pointer).to_string())
-                    .copied();
+                return self.at(&join(&scope, &pointer));
             }
             scope.pop();
         }

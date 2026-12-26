@@ -415,7 +415,7 @@ struct Walk<'a> {
     /// draft it and its subschemas are read by.
     bundle: bool,
     /// The `type` that each component schema of a 3.0 document is written with, by the reference
-    /// that names it.
+    /// that names it, except for one that admits `null` itself.
     component_types: BTreeMap<String, Value>,
     /// Each position a rewrite moved, in the order the walk moved them.
     moves: Vec<Move>,
@@ -713,7 +713,12 @@ impl Walk<'_> {
     /// This is how 3.0 tools write a nullable reference, because a 3.0 `$ref` has no siblings:
     /// `{"type": "object", "nullable": true, "allOf": [{"$ref": X}]}`.
     /// With the `type` in place the `null` would go there, and `X` would take it away again.
+    /// A component keeps it, because a schema that extends one must not become nullable too.
     fn drop_repeated_type(&self, map: &mut Map<String, Value>) {
+        if matches!(self.at.tokens(), [first, second, _] if first == "components" && second == "schemas")
+        {
+            return;
+        }
         let Some(Value::Array(members)) = map.get("allOf") else {
             return;
         };
@@ -1083,7 +1088,8 @@ fn report_dialect(ctx: &mut Ctx, at: JsonPointer, declared: &str) {
     ));
 }
 
-/// The `type` that each component schema declares, by the reference that names it.
+/// The `type` that each component schema declares, by the reference that names it, except for one
+/// that admits `null` itself.
 fn component_types(root: &Map<String, Value>) -> BTreeMap<String, Value> {
     let schemas = root
         .get("components")
@@ -1092,6 +1098,7 @@ fn component_types(root: &Map<String, Value>) -> BTreeMap<String, Value> {
     schemas
         .into_iter()
         .flatten()
+        .filter(|(_, schema)| schema.get("nullable") != Some(&Value::Bool(true)))
         .filter_map(|(name, schema)| {
             let at = JsonPointer::root().child("components").child("schemas");
             Some((at.child(name).to_reference(), schema.get("type")?.clone()))
@@ -1360,41 +1367,57 @@ mod tests {
         );
     }
 
-    /// A `type` that says something else than the schema in the `allOf`, or that has a constraint
-    /// beside it, stays.
+    /// Everything but a `type` that a nullable use of one schema repeats stays as it is: one that
+    /// says something else, one with a constraint beside it, one around a schema that is nullable
+    /// itself, and a component.
     #[test_util::test]
-    fn a_type_that_repeats_the_one_of_a_nullable_all_of_is_dropped() {
-        let normalized = |schema: Value| {
+    fn a_type_that_repeats_the_one_of_a_nullable_reference_is_dropped() {
+        let used = |schema: Value| {
             let document = json!({
                 "openapi": "3.0.3",
                 "paths": {},
-                "components": {"schemas": {"S": schema, "T": {"type": "number"}}},
+                "components": {"schemas": {
+                    "Nullable": {"type": "number", "nullable": true},
+                    "S": {"properties": {"used": schema}},
+                    "T": {"type": "number"},
+                }},
             });
-            normalize(document, &mut Ctx::new())
-                .map(|normalized| normalized.value["components"]["schemas"]["S"].clone())
+            normalize(document, &mut Ctx::new()).map(|normalized| {
+                normalized.value["components"]["schemas"]["S"]["properties"]["used"].clone()
+            })
         };
         let reference = json!([{"$ref": "#/components/schemas/T"}]);
         assert_eq!(
-            normalized(json!({
+            used(json!({
                 "type": "number", "nullable": true, "title": "t", "x-note": 1, "allOf": reference,
             }))?,
             json!({"title": "t", "x-note": 1, "anyOf": [{"allOf": reference}, {"type": "null"}]})
         );
         assert_eq!(
-            normalized(json!({
+            used(json!({
                 "type": "object", "nullable": true, "allOf": [{"type": "object", "title": "t"}],
             }))?,
             json!({"anyOf": [{"allOf": [{"type": "object", "title": "t"}]}, {"type": "null"}]})
         );
+
         assert_eq!(
-            normalized(json!({"type": "integer", "nullable": true, "allOf": reference}))?,
+            used(json!({"type": "integer", "nullable": true, "allOf": reference}))?,
             json!({"type": ["integer", "null"], "allOf": reference})
         );
         assert_eq!(
-            normalized(json!({
-                "type": "number", "nullable": true, "minimum": 1, "allOf": reference,
-            }))?,
+            used(json!({"type": "number", "nullable": true, "minimum": 1, "allOf": reference}))?,
             json!({"type": ["number", "null"], "minimum": 1, "allOf": reference})
+        );
+        let nullable = json!([{"$ref": "#/components/schemas/Nullable"}]);
+        assert_eq!(
+            used(json!({"type": "number", "nullable": true, "allOf": nullable}))?,
+            json!({"type": ["number", "null"], "allOf": nullable})
+        );
+        assert_eq!(
+            normalized_schema(&json!({
+                "type": "object", "nullable": true, "allOf": [{"type": "object"}],
+            }))?,
+            json!({"type": ["object", "null"], "allOf": [{"type": "object"}]})
         );
     }
 
