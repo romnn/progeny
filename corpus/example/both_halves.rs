@@ -44,6 +44,8 @@ struct Seen {
     search: Option<serde_json::Value>,
     /// The form of the last saved search, as JSON.
     saved_search: Option<serde_json::Value>,
+    /// The user of the last create, as JSON.
+    user: Option<serde_json::Value>,
     /// Every reply handler that ran, in order, with what it was handed.
     replies: Vec<String>,
 }
@@ -490,6 +492,18 @@ impl server::Api for Double {
         }
     }
 
+    async fn create_user(&self, _context: (), body: types::User) -> server::CreateUserResponse {
+        self.record(|seen| seen.user = Some(serde_json::json!(body)));
+        server::CreateUserResponse::Created {
+            body: Box::new(types::read::User {
+                id: Some(7),
+                name: Some(body.name),
+                ..Default::default()
+            }),
+            headers: Default::default(),
+        }
+    }
+
     async fn rejection_probe(
         &self,
         _context: (),
@@ -693,6 +707,10 @@ impl server::Api for Gatekeeper {
 
     async fn save_search(&self, _: Caller, body: types::SavedSearch) -> server::SaveSearchResponse {
         self.inner.save_search((), body).await
+    }
+
+    async fn create_user(&self, _: Caller, body: types::User) -> server::CreateUserResponse {
+        self.inner.create_user((), body).await
     }
 
     async fn rejection_probe(
@@ -963,6 +981,25 @@ async fn a_value_or_a_list_and_a_nested_filter_survive_the_round_trip() {
             .await?;
         assert_eq!(double.seen().search, Some(search));
     }
+}
+
+/// A create leaves out the id that the service gives, and the reply the password, which both have
+/// to be there in the other direction. Neither is refused or reported.
+#[test_util::test]
+async fn a_member_required_in_one_direction_is_left_out_in_the_other() {
+    use serde_json::json;
+
+    let (double, client) = serving().await?;
+    let sent = json!({"name": "rex", "password": "secret"});
+    let created = client
+        .create_user(client::CreateUserParams {
+            body: serde_json::from_value(sent.clone())?,
+        })
+        .send()
+        .await?;
+    assert_eq!(double.seen().user, Some(sent));
+    assert!(created.degradations().is_empty(), "{created:?}");
+    assert_eq!(json!(created.into_value()), json!({"id": 7, "name": "rex"}));
 }
 
 /// A form's member in brackets arrives, and a form with nothing set, which is no bytes at all, is

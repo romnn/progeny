@@ -21,15 +21,15 @@ use serde_json::Value;
 
 use super::name::{self, Namer, RustIdent};
 use super::{
-    Capture, ContractKind, FieldContract, Form, KeyedVariant, Presence, SkipRule, StringVariant,
-    TagRoutes, TaggedVariant, TypeIndex, TypeRef, VariantContract,
+    Capture, ContractKind, FieldContract, Form, KeyedVariant, OneWay, Presence, SkipRule,
+    StringVariant, TagRoutes, TaggedVariant, TypeIndex, TypeRef, VariantContract,
 };
 use crate::config::{Config, UnknownFields};
 use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer};
 use crate::resolve::ResolvedDocument;
 use crate::schema::cycles::Sccs;
 use crate::shape::{
-    Docs, Extra, Fit, Format, Scalar, Shape, ShapeKey, ShapeRef, Shapes, TagStyle, Union,
+    Docs, Extra, Fit, Format, Required, Scalar, Shape, ShapeKey, ShapeRef, Shapes, TagStyle, Union,
 };
 
 /// One property whose directional distinction was collapsed onto the single shared type.
@@ -727,10 +727,11 @@ impl Lower<'_> {
             // `Option` around it reads a present `null` as absent.
             // A required one holds the `null` in its own type and needs no `Option`.
             let nullable = self.optional_behind_aliases(&field.shape)
-                || (!field.required && self.holds_null(&field.shape));
+                || (field.required == Required::Never && self.holds_null(&field.shape));
             // What collapsing the member onto one `Option` costs: an `Option` of a type that holds
             // `null` itself can still write one out.
-            let collapse = if self.carries_null(&field.shape) {
+            let carries_null = self.carries_null(&field.shape);
+            let collapse = if carries_null {
                 CollapseKind::NullReadsAbsent
             } else {
                 CollapseKind::Presence
@@ -748,28 +749,34 @@ impl Lower<'_> {
             // crosses the *other* direction is the API model's knowledge, so the fact is recorded
             // here and priced there — the same split the presence collapse below uses. Dropping
             // the markers with no record made a `readOnly` member a silent fidelity gap.
-            if field.read_only {
-                self.collapses.push(Collapse {
-                    owner: index,
-                    at: position.clone(),
-                    kind: CollapseKind::ReadOnly,
-                });
+            for (marked, kind) in [
+                (field.read_only, CollapseKind::ReadOnly),
+                (field.write_only, CollapseKind::WriteOnly),
+            ] {
+                if marked {
+                    self.collapses.push(Collapse {
+                        owner: index,
+                        at: position.clone(),
+                        kind,
+                    });
+                }
             }
-            if field.write_only {
-                self.collapses.push(Collapse {
-                    owner: index,
-                    at: position.clone(),
-                    kind: CollapseKind::WriteOnly,
-                });
-            }
+            let required = field.required != Required::Never;
             let (presence, ty, skip) =
-                self.field_presence(field.required, nullable, collapse, inner, index, position);
+                self.field_presence(required, nullable, collapse, inner, index, position);
             let default = self.default(field, &origin, ctx);
             fields.push(FieldContract {
                 rust_name: unique_field(&mut used, &field.wire),
                 wire_name: field.wire.clone(),
                 ty,
                 presence,
+                one_way: match field.required {
+                    Required::In(only) => Some(OneWay {
+                        only,
+                        holds_null: carries_null,
+                    }),
+                    Required::Never | Required::Always => None,
+                },
                 default,
                 skip_serializing_if: skip,
                 capture: None,
@@ -814,6 +821,7 @@ impl Lower<'_> {
                 wire_name: String::new(),
                 ty: TypeRef::Map(Box::new(element)),
                 presence: Presence::Required,
+                one_way: None,
                 default: None,
                 skip_serializing_if: SkipRule::Never,
                 capture: Some(capture),
@@ -857,6 +865,7 @@ impl Lower<'_> {
             wire_name: String::new(),
             ty: self.reference(flattened, key, ctx),
             presence: Presence::Required,
+            one_way: None,
             default: None,
             skip_serializing_if: SkipRule::Never,
             capture: Some(Capture::Union),
@@ -1064,7 +1073,7 @@ impl Lower<'_> {
         // A `null` default on an optional member says the server assumes nothing when the member
         // is absent. The generated field is an `Option` precisely because the member may be
         // absent, so `null` deserializes into it whatever the property's own schema says.
-        if default.is_null() && !field.required {
+        if default.is_null() && field.required == Required::Never {
             return Some(default.clone());
         }
         let Some(reason) = Fit::new(self.shapes, "the default").through(default, &field.shape)
@@ -1582,7 +1591,7 @@ fn body_struct<'a>(shapes: &'a Shapes, key: &ShapeKey) -> Option<&'a crate::shap
 ///
 /// The skip rule tells the two optional-and-nullable spellings apart: [`SkipRule::WhenOmitted`]
 /// belongs to the three-state presence type, and [`SkipRule::WhenNone`] to the collapsed `Option`.
-fn spelled(presence: Presence, skip: SkipRule, inner: TypeRef) -> TypeRef {
+pub(super) fn spelled(presence: Presence, skip: SkipRule, inner: TypeRef) -> TypeRef {
     match (presence, skip) {
         (Presence::Required | Presence::Nullable, _) => inner,
         (Presence::Optional, _) => TypeRef::Option(Box::new(inner)),

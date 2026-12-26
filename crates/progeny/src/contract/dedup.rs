@@ -297,11 +297,12 @@ fn fingerprint(contract: &Provisional) -> String {
 fn field_print(out: &mut String, field: &FieldContract) {
     let _ = write!(
         out,
-        "|{}={}:{:?}:{:?}:{:?}:{:?}:{:?}",
+        "|{}={}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
         field.rust_name,
         field.wire_name,
         field.ty,
         field.presence,
+        field.one_way,
         field.skip_serializing_if,
         field.capture,
         field.default,

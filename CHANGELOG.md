@@ -51,6 +51,11 @@
   parameter, response, request body, header or path item of another operation, such as
   `#/paths/~1a/get/parameters/0`, and with percent-encoded names such as `Foo%20Bar`. They were
   reported as `dangling-ref`.
+- **Breaking: a required `readOnly` member is demanded of responses only, and a `writeOnly` one of
+  requests only.** A create request can leave out the `id` that the service gives, and the generated
+  server accepts it. One type for both ways, which strict decoding has, holds such a member as an `Option`,
+  or as a `Presence` where it can be `null`. A union is no longer told apart by one, which can make it
+  arbitrary JSON.
 
 ## v0.3.0
 

@@ -31,6 +31,7 @@ use serde_json::Value;
 
 use crate::config::{Config, Derive, UnknownFields};
 use crate::diag::{Ctx, JsonPointer};
+use crate::doc::Direction;
 use crate::resolve::ResolvedDocument;
 pub(crate) use crate::shape::Format;
 use crate::shape::{Docs, IntType, ShapeKey, Shapes};
@@ -484,6 +485,14 @@ impl ContractKind {
     }
 }
 
+/// A direction that `required` holds in, for a member that OpenAPI demands in one alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OneWay {
+    pub(crate) only: Direction,
+    /// Whether the member can hold a `null` that is a value of its type, as arbitrary JSON does.
+    pub(crate) holds_null: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FieldContract {
     pub(crate) rust_name: RustIdent,
@@ -491,6 +500,12 @@ pub(crate) struct FieldContract {
     pub(crate) wire_name: String,
     pub(crate) ty: TypeRef,
     pub(crate) presence: Presence,
+    /// The one direction in which `presence` demands the member, where `readOnly` or `writeOnly`
+    /// confines `required` to one.
+    ///
+    /// Once [`twin::run`] knows which way a type travels, `presence` demands it only in types that
+    /// travel in this direction alone.
+    pub(crate) one_way: Option<OneWay>,
     /// Validated against `ty`, or dropped with a diagnostic. A default that does not typecheck is
     /// worse than no default.
     pub(crate) default: Option<Value>,
@@ -884,33 +899,30 @@ pub(crate) fn build(
         &mut lowered.collapses,
     );
     // Which direction each type travels is a fact about the document, read here so the forms
-    // exist before anything is frozen; under strict decoding every type keeps its one form.
-    let mut reach = match config.decoding {
-        crate::config::Decoding::Lenient => Some(reach::run(
-            resolved,
-            &lowered.by_shape,
-            |ty| {
-                multipart_body(
-                    ty,
-                    &lowered.multipart,
-                    &|index| deduped.get(index.index()).map(|contract| &contract.kind),
-                    &mut std::collections::BTreeSet::new(),
-                )
-                .unwrap_or_else(|| ty.clone())
-            },
-            |index| {
-                let mut reached = Vec::new();
-                if let Some(contract) = deduped.get(index.index()) {
-                    for ty in contract.kind.references() {
-                        ty.named(&mut reached);
-                    }
+    // exist before anything is frozen.
+    let mut reach = reach::run(
+        resolved,
+        &lowered.by_shape,
+        |ty| {
+            multipart_body(
+                ty,
+                &lowered.multipart,
+                &|index| deduped.get(index.index()).map(|contract| &contract.kind),
+                &mut std::collections::BTreeSet::new(),
+            )
+            .unwrap_or_else(|| ty.clone())
+        },
+        |index| {
+            let mut reached = Vec::new();
+            if let Some(contract) = deduped.get(index.index()) {
+                for ty in contract.kind.references() {
+                    ty.named(&mut reached);
                 }
-                reached
-            },
-            deduped.len(),
-        )),
-        crate::config::Decoding::Strict => None,
-    };
+            }
+            reached
+        },
+        deduped.len(),
+    );
     // Before the forms, because a tag-only branch is a unit variant only where no read form would
     // give its payload something to hold.
     let mut deduped = unit::run(
@@ -920,23 +932,15 @@ pub(crate) fn build(
         &mut lowered.multipart,
         &mut lowered.collapses,
         &lowered.tag_branches,
-        reach.as_mut(),
+        &mut reach,
     );
-    let twinned = match &reach {
-        Some(reach) => twin::run(&mut deduped, reach),
-        None => twin::Twinned::default(),
-    };
+    let twinned = twin::run(&mut deduped, &reach, config.decoding);
     // A response type leaves off a named derive for its multipart form only where a request
     // sends that form; one lowered from an unused `requestBodies` entry promises nothing.
     let sent: BTreeMap<TypeIndex, TypeIndex> = lowered
         .multipart
         .iter()
-        .filter(|(form, _)| {
-            reach
-                .as_ref()
-                .and_then(|reach| reach.get(form.index()))
-                .is_some_and(|reach| reach.request)
-        })
+        .filter(|(form, _)| reach.get(form.index()).is_some_and(|reach| reach.request))
         .map(|(&form, &ordinary)| (form, ordinary))
         .collect();
     let mut contracts = finalize::run(deduped, config, &sent, ctx)?;

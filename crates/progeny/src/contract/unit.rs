@@ -18,14 +18,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::lower::{Collapse, Provisional};
 use super::reach::Reach;
 use super::{ContractKind, TypeIndex, TypeRef};
-use crate::config::{Config, UnknownFields};
+use crate::config::{Config, Decoding, UnknownFields};
 use crate::shape::ShapeKey;
 
 /// Make every tag-only branch a unit variant, and drop the empty types that held them.
 ///
-/// `reach` is each type's direction under lenient decoding, and `None` under strict decoding,
-/// where no type has a read form.
-/// It is renumbered with the types, as `by_shape`, `multipart` and `collapses` are.
+/// `reach` is each type's direction, renumbered with the types, as `by_shape`, `multipart` and
+/// `collapses` are.
 pub(super) fn run(
     types: Vec<Provisional>,
     config: &Config,
@@ -33,15 +32,9 @@ pub(super) fn run(
     multipart: &mut BTreeMap<TypeIndex, TypeIndex>,
     collapses: &mut Vec<Collapse>,
     tag_branches: &BTreeSet<ShapeKey>,
-    reach: Option<&mut Vec<Reach>>,
+    reach: &mut Vec<Reach>,
 ) -> Vec<Provisional> {
-    let units = units(
-        &types,
-        config,
-        by_shape,
-        tag_branches,
-        reach.as_deref().map(Vec::as_slice),
-    );
+    let units = units(&types, config, by_shape, tag_branches, reach);
     if units.is_empty() {
         return types;
     }
@@ -54,7 +47,7 @@ fn units(
     config: &Config,
     by_shape: &BTreeMap<ShapeKey, TypeRef>,
     tag_branches: &BTreeSet<ShapeKey>,
-    reach: Option<&[Reach]>,
+    reach: &[Reach],
 ) -> BTreeSet<TypeIndex> {
     // Candidates: empty structs that ignore undeclared members, that no response reaches under
     // lenient decoding, and that neither the document nor the configuration talks about by name.
@@ -62,9 +55,8 @@ fn units(
         .iter()
         .enumerate()
         .filter(|(index, contract)| {
-            let read = reach
-                .and_then(|reach| reach.get(*index))
-                .is_some_and(|at| at.response);
+            let read = config.decoding == Decoding::Lenient
+                && reach.get(*index).is_some_and(|at| at.response);
             matches!(&contract.kind, ContractKind::Struct { fields } if fields.is_empty())
                 && contract.unknown_fields == UnknownFields::Ignore
                 && contract.component.is_none()
@@ -118,7 +110,7 @@ fn remove(
     by_shape: &mut BTreeMap<ShapeKey, TypeRef>,
     multipart: &mut BTreeMap<TypeIndex, TypeIndex>,
     collapses: &mut Vec<Collapse>,
-    reach: Option<&mut Vec<Reach>>,
+    reach: &mut Vec<Reach>,
 ) -> Vec<Provisional> {
     let is_unit = |ty: &TypeRef| matches!(ty, TypeRef::Named(index) if units.contains(index));
     for contract in &mut types {
@@ -165,14 +157,12 @@ fn remove(
             .map(TypeIndex)
             .is_ok_and(|index| !units.contains(&index))
     };
-    if let Some(reach) = reach {
-        let mut index = 0;
-        reach.retain(|_| {
-            let keep = kept(index);
-            index += 1;
-            keep
-        });
-    }
+    let mut index = 0;
+    reach.retain(|_| {
+        let keep = kept(index);
+        index += 1;
+        keep
+    });
     types
         .into_iter()
         .enumerate()

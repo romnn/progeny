@@ -759,7 +759,7 @@ fn from_impl(
     }
 }
 
-/// A struct's conversion: every member from its strict counterpart, the required ones wrapped,
+/// A struct's conversion: every member from its strict counterpart, the ones it demands wrapped,
 /// and the capture member the read form added left empty.
 fn struct_conversion(
     contract: &TypeContract,
@@ -779,7 +779,7 @@ fn struct_conversion(
             return quote! { #deprecated #member: ::std::default::Default::default(), };
         };
         let converted = convert(quote! { value.#member }, &source.ty, contracts);
-        if field.presence == Presence::Required && !field.is_capture() {
+        if source.presence == Presence::Required && !source.is_capture() {
             quote! { #deprecated #member: Some(#converted), }
         } else {
             quote! { #deprecated #member: #converted, }

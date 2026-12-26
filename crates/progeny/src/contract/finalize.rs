@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::dedup::references_mut;
 use super::lower::Provisional;
 use super::{
-    ContractKind, Contracts, DeserStrategy, Form, Format, Presence, TypeContract, TypeIndex,
-    TypeRef,
+    ContractKind, Contracts, DeserStrategy, Form, Format, Presence, SkipRule, TypeContract,
+    TypeIndex, TypeRef,
 };
 use crate::config::{Config, Derive, MapKind, SerdeImpl, UnknownFields};
 use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, RejectError, RejectKind};
@@ -248,6 +248,7 @@ fn decide(
 ///
 /// A required member that may be `null` is read and written as an `Option`, `None` for the
 /// `null`, and is kept as it is in a read form rather than made optional.
+/// One that is required in the other direction only is an `Option` as well, `None` for both.
 /// Lowering spells its type as the nullable shape it names, which is an `Option` itself or an
 /// alias of one; two passes can take that `Option` away afterwards.
 /// A cycle of wrappers whose only way out is `null` becomes `()`, and a recursive alias becomes a
@@ -263,9 +264,12 @@ fn reopen_nullable_members(types: &mut [Provisional]) {
             continue;
         };
         for (position, field) in fields.iter().enumerate() {
-            if field.presence == Presence::Nullable
-                && !matches!(unaliased(types, &field.ty), TypeRef::Option(_))
-            {
+            let an_option = match field.presence {
+                Presence::Nullable => true,
+                Presence::OptionalNullable => field.skip_serializing_if == SkipRule::WhenNone,
+                Presence::Required | Presence::Optional => false,
+            };
+            if an_option && !matches!(unaliased(types, &field.ty), TypeRef::Option(_)) {
                 closed.push((owner, position));
             }
         }

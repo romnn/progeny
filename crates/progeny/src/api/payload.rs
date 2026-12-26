@@ -827,7 +827,7 @@ impl Collect<'_> {
                     _ => false,
                 };
         }
-        if !field.required {
+        if field.required == crate::shape::Required::Never {
             return false;
         }
         if !lenient {

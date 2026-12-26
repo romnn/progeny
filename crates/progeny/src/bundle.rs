@@ -1082,7 +1082,9 @@ mod tests {
         let bundle = json!({"definitions": {"Root": {
             "type": "object",
             "required": ["id"],
-            "properties": {"id": {"type": "string"}, "note": {"type": ["string", "null"]}},
+            // An annotation in JSON Schema, where `required` holds whichever way a value goes.
+            "properties": {"id": {"type": "string", "readOnly": true},
+                           "note": {"type": ["string", "null"]}},
         }}});
         let mut input = received(&[]);
         input.roots[0].direction = Direction::Both;
@@ -1100,6 +1102,7 @@ mod tests {
             collapse.detail()
         );
         assert!(types(&output).contains("pub mod read"));
+        assert!(types(&output).contains("pub id: String,"));
         let strict = Config {
             decoding: crate::config::Decoding::Strict,
             ..Config::default()

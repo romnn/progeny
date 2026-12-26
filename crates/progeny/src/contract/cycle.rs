@@ -643,6 +643,7 @@ mod tests {
             wire_name: name.to_owned(),
             ty,
             presence: Presence::Optional,
+            one_way: None,
             default: None,
             skip_serializing_if: SkipRule::WhenNone,
             capture,

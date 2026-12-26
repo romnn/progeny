@@ -102,7 +102,7 @@ fn aliases(resolved: &ResolvedDocument, branches: &[ShapeKey], values: &[Value])
 
 /// Whether a branch is the `null` type, the one branch a union's reading peels off as an
 /// `Option` rather than counting it.
-fn is_null(resolved: &ResolvedDocument, branch: &ShapeKey) -> bool {
+pub(super) fn is_null(resolved: &ResolvedDocument, branch: &ShapeKey) -> bool {
     branch.parts().iter().any(|&part| {
         matches!(resolved.schema(part.id()), Schema::Object(object)
         if object.types.as_ref().is_some_and(|types| {

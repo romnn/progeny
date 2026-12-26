@@ -20,7 +20,8 @@
 use serde_json::Value;
 
 use super::{
-    Extra, Keyed, Scalar, Shape, ShapeKey, ShapeRef, Shapes, Struct, Tag, TagStyle, Trail, Union,
+    Extra, Keyed, Required, Scalar, Shape, ShapeKey, ShapeRef, Shapes, Struct, Tag, TagStyle,
+    Trail, Union,
 };
 
 /// The checker: the shape table, and the word the reasons call the value being judged.
@@ -202,7 +203,7 @@ impl<'a> Fit<'a> {
         };
         for field in &structure.fields {
             let Some(present) = object.get(&field.wire) else {
-                if field.required {
+                if field.required == Required::Always {
                     return Some(format!(
                         "{} leaves out `{}`, which the schema requires",
                         self.subject, field.wire
