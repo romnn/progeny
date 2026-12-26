@@ -582,7 +582,7 @@ This emits `<name>-types`, `<name>-client`, and `<name>-server`. The types crate
 (only the gates of [JSON Schema and extra derives](#json-schema-and-extra-derives), when configured)
 and the two edge crates depend on its exact generated version, so Cargo feature unification cannot pull
 client or server dependencies into a types-only consumer. Publish in dependency order: types first,
-then client and server. The generated workspace README repeats its concrete names and pins.
+then client and server.
 
 The boundary trades time for memory. Across the eight-document quick tier, three sequential
 hand-written crates take 61% more wall time than one crate, while cutting the worst rustc peak by

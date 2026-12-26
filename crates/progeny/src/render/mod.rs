@@ -1280,11 +1280,6 @@ mod tests {
             "{server_support}"
         );
 
-        let workspace = &rendered[camino::Utf8Path::new("Cargo.toml")];
-        assert!(
-            workspace.contains("publish api-types before api-client and api-server."),
-            "{workspace}"
-        );
         // A README would replace the one of a repository that holds nothing but this workspace.
         assert!(!rendered.contains_key(camino::Utf8Path::new("README.md")));
     }

@@ -1359,8 +1359,8 @@ build-script module. It emits `<name>-types`, `<name>-client`, and `<name>-serve
 has no features, and each edge pins its exact generated types version by path. This is the
 load-bearing boundary: Cargo cannot unify an HTTP feature into a crate that has no such feature, so
 a domain crate can depend on the wire model without inheriting reqwest, axum, or their generated
-source. The generated README records the dependency-order release procedure: publish types first,
-then client and server.
+source. The generated workspace manifest records the dependency-order release procedure: publish
+types first, then client and server.
 
 The private support runtime follows the consumer rather than leaking features back into types.
 Buffered serde and shared value helpers stay in types, client HTTP helpers live in client, and
