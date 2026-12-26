@@ -86,16 +86,17 @@ impl BaselineUse {
     /// Scans each item under its own gate, those of an inline module included.
     fn items(&mut self, items: &[syn::Item], gate: Option<&str>) {
         for item in items {
+            if let syn::Item::Mod(module) = item
+                && let Some((_, items)) = &module.content
+            {
+                let mut attributes = module.attrs.iter();
+                let own = attributes.find_map(|attribute| cfg_feature(&attribute.meta));
+                self.items(items, own.as_deref().or(gate));
+                continue;
+            }
             let tokens = item.to_token_stream();
             let own = item_gate(&tokens);
-            let gate = own.as_deref().or(gate);
-            match item {
-                syn::Item::Mod(syn::ItemMod {
-                    content: Some((_, items)),
-                    ..
-                }) => self.items(items, gate),
-                _ => self.tokens(tokens, gate),
-            }
+            self.tokens(tokens, own.as_deref().or(gate));
         }
     }
 
