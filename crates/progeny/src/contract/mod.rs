@@ -1968,7 +1968,7 @@ mod tests {
             "Order": beside_a_union,
             "Payment": {"oneOf": branches},
             "State": {"type": "string", "enum": ["on", "off"]},
-            "Tags": {"type": "object", "additionalProperties": {"type": "string"}},
+            "Tags": {"type": "object", "additionalProperties": {"$ref": "#/components/schemas/Card"}},
         }));
         let refused = |name: &str| {
             let config = Config {
@@ -1981,15 +1981,17 @@ mod tests {
                 .map(|error| error.to_string())
         };
         assert_eq!(refused("Card"), None);
-        for name in ["Closed", "Order", "Payment", "State", "Tags"] {
+        for (name, end) in [
+            ("Closed", "the description leaves open"),
+            ("Order", "the description leaves open"),
+            ("Payment", "name its objects instead: `Card`, `Cash`"),
+            ("State", "the description leaves open"),
+            ("Tags", "the description leaves open"),
+        ] {
             let why = refused(name).unwrap_or_default();
             assert!(why.contains(&format!("names `{name}`")), "{name}: {why}");
+            assert!(why.ends_with(end), "{name}: {why}");
         }
-        let why = refused("Payment").unwrap_or_default();
-        assert!(
-            why.ends_with("name what it holds instead: `Card`, `Cash`"),
-            "{why}"
-        );
     }
 
     #[test_util::test]

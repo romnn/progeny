@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 
 use super::lower::Provisional;
-use super::{ContractKind, Form, Gate, GatedDerives};
+use super::{ContractKind, Form, Gate, GatedDerives, TypeRef};
 use crate::config::{
     Address, Config, Decoding, FormFilter, Selector, SerdeAttributes, TypeSelection,
 };
@@ -122,16 +122,20 @@ pub(super) fn unknown_fields(types: &[Provisional], key: &str) -> Result<(), Rej
     if named.iter().any(|contract| contract.open) {
         return Ok(());
     }
-    // What a union or an alias names reads the same members, where an object's members hold others.
-    let mut held = Vec::new();
+    // The branches of a union and what an alias names read the same members, where the members of an
+    // object or a map hold others.
+    let mut read_the_same = Vec::new();
     for contract in named {
         if !matches!(contract.kind, ContractKind::Struct { .. }) {
-            for ty in contract.kind.references() {
-                ty.named(&mut held);
-            }
+            read_the_same.extend(contract.kind.references().into_iter().filter_map(
+                |ty| match ty {
+                    TypeRef::Named(index) => Some(*index),
+                    _ => None,
+                },
+            ));
         }
     }
-    let held: BTreeSet<String> = held
+    let instead: Vec<String> = read_the_same
         .into_iter()
         .filter_map(|index| types.get(index.index()))
         .filter(|contract| contract.open)
@@ -140,11 +144,10 @@ pub(super) fn unknown_fields(types: &[Provisional], key: &str) -> Result<(), Rej
             format!("`{}`", contract.component.clone().unwrap_or_else(origin))
         })
         .collect();
-    let instead = if held.is_empty() {
+    let instead = if instead.is_empty() {
         String::new()
     } else {
-        let held: Vec<String> = held.into_iter().collect();
-        format!("; name what it holds instead: {}", held.join(", "))
+        format!("; name its objects instead: {}", instead.join(", "))
     };
     Err(RejectError::new(
         RejectKind::UnsatisfiableConfig,
