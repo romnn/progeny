@@ -71,6 +71,9 @@ pub enum BreakageClass {
     /// break is supplied, which is the only way to read the document at all, and clip chomping
     /// then keeps one newline the document did not write.
     MissingFinalLineBreak,
+    /// A key that one mapping writes more than once, such as a second `/pets` under `paths`.
+    /// The last value is the one read, and what the earlier ones declare is discarded.
+    RepeatedKey,
     /// A number the document states that the model cannot hold at all: YAML `.inf` / `.nan`,
     /// or, without the `exact-numbers` feature, one beyond the range of an `f64`.
     NonFiniteNumber,
@@ -220,6 +223,7 @@ impl BreakageClass {
         match self {
             Self::MalformedMember => "malformed-member",
             Self::MissingFinalLineBreak => "missing-final-line-break",
+            Self::RepeatedKey => "repeated-key",
             Self::NonFiniteNumber => "non-finite-number",
             Self::InexactNumber => "inexact-number",
             Self::UnsupportedDialect => "unsupported-dialect",
@@ -335,6 +339,7 @@ impl BreakageClass {
             // a distinct set of document locations a reader has to look at, with no useful count to
             // report instead.
             Self::MissingFinalLineBreak
+            | Self::RepeatedKey
             | Self::DiscriminatorEdgeCase
             | Self::ConnectionUpgrade
             | Self::RepeatedStatus

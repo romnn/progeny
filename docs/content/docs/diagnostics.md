@@ -42,6 +42,7 @@ The catalogue is closed, with no catch-all: a newly observed way for description
 | --- | --- |
 | {{< def "class-malformed-member" >}}malformed-member{{< /def >}} | A member progeny interprets held a value of the wrong shape; it is preserved verbatim and not read. |
 | {{< def "class-missing-final-line-break" >}}missing-final-line-break{{< /def >}} | A YAML document ending inside a block scalar without a line break. |
+| {{< def "class-repeated-key" >}}repeated-key{{< /def >}} | A key one mapping writes more than once, such as a second `/pets` under `paths`; the last value is the one read, and what the earlier ones declare is discarded. |
 | {{< def "class-non-finite-number" >}}non-finite-number{{< /def >}} | A number the model cannot hold: YAML `.inf`/`.nan`, or one beyond an `f64` without `exact-numbers`. |
 | {{< def "class-inexact-number" >}}inexact-number{{< /def >}} | A number held only as its nearest value, without `exact-numbers`. |
 | {{< def "class-unsupported-dialect" >}}unsupported-dialect{{< /def >}} | A `$schema` naming a dialect progeny does not implement; interpreted as 2020-12. |

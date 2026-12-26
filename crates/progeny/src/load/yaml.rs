@@ -34,12 +34,13 @@
 //! invariant is actually asking for. It is the only such boundary in the crate, and it is the
 //! reason a fuzz target exists from the first stage rather than the last.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use libyaml_safer::{EventData, ScalarStyle};
 use serde_json::{Map, Number, Value};
 
 use super::number::{self, Held};
+use super::repeated_key;
 use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer, RejectError, RejectKind};
 
 /// How deeply a document may nest.
@@ -50,6 +51,13 @@ use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer, RejectErr
 /// diagnostic. `serde_json` imposes the same limit on the JSON side by default, so this keeps the
 /// two formats answering alike. Real documents nest an order of magnitude less than this.
 const MAX_DEPTH: usize = 128;
+
+/// How many values the aliases of a document may add to it.
+///
+/// An alias is resolved by copying, so a list of aliases of a list of aliases grows with every
+/// level, and a few hundred bytes can ask for more memory than any machine has.
+/// A description uses aliases to repeat a parameter or a response, which adds some thousand values.
+const MAX_ALIASED_VALUES: usize = 1_000_000;
 
 /// The keywords where a number is an assertion about instances rather than an annotation.
 ///
@@ -80,6 +88,7 @@ pub(crate) fn load(text: &str, ctx: &mut Ctx) -> Result<Value, RejectError> {
         ctx,
         frames: Vec::new(),
         anchors: BTreeMap::new(),
+        aliased_values: 0,
         root: None,
         supplied_break,
         last_scalar_was_block: false,
@@ -125,6 +134,8 @@ struct Loader<'a> {
     frames: Vec<Frame>,
     /// Completed nodes by anchor name, for aliases to copy.
     anchors: BTreeMap<String, Anchored>,
+    /// How many values aliases have added so far.
+    aliased_values: usize,
     root: Option<Value>,
     /// Whether the final line break had to be supplied.
     supplied_break: bool,
@@ -180,7 +191,7 @@ impl Loader<'_> {
             EventData::Alias { anchor } => self.alias(&anchor)?,
             EventData::SequenceStart { anchor, .. } => {
                 self.reject_collection_key("a sequence")?;
-                self.check_depth()?;
+                self.check_depth(1)?;
                 self.frames.push(Frame::Sequence {
                     anchor,
                     items: Vec::new(),
@@ -189,7 +200,7 @@ impl Loader<'_> {
             }
             EventData::MappingStart { anchor, .. } => {
                 self.reject_collection_key("a mapping")?;
-                self.check_depth()?;
+                self.check_depth(1)?;
                 self.frames.push(Frame::Mapping {
                     anchor,
                     entries: Vec::new(),
@@ -290,6 +301,20 @@ impl Loader<'_> {
             };
             self.begin_key(name, "", ScalarStyle::Plain, None);
         } else {
+            if let Anchored::Node { value, .. } = &anchored {
+                let extent = Extent::of(value);
+                self.check_depth(extent.depth)?;
+                self.aliased_values = self.aliased_values.saturating_add(extent.values);
+                if self.aliased_values > MAX_ALIASED_VALUES {
+                    return Err(RejectError::new(
+                        RejectKind::Unparsable,
+                        format!(
+                            "the document's aliases repeat more than {MAX_ALIASED_VALUES} values"
+                        ),
+                    )
+                    .at(self.location()));
+                }
+            }
             self.place_anchored(anchored);
         }
         Ok(())
@@ -321,8 +346,9 @@ impl Loader<'_> {
         }
     }
 
-    fn check_depth(&self) -> Result<(), RejectError> {
-        if self.frames.len() >= MAX_DEPTH {
+    /// Reject a document that would nest too deeply with `added` more levels at this place.
+    fn check_depth(&self, added: usize) -> Result<(), RejectError> {
+        if self.frames.len() + added > MAX_DEPTH {
             return Err(RejectError::new(
                 RejectKind::Unparsable,
                 format!("the document nests more than {MAX_DEPTH} levels deep"),
@@ -396,10 +422,16 @@ impl Loader<'_> {
 
     fn build_mapping(&mut self, entries: Vec<(String, Value)>, merges: Vec<Value>) -> Value {
         let mut map = Map::new();
-        // Duplicate keys keep the last value, matching what every JSON parser does with them
-        // and therefore what every other generator sees.
+        // A repeated key keeps its last value, as it does in JSON.
+        let mut repeats = BTreeSet::new();
         for (key, value) in entries {
-            map.insert(key, value);
+            if map.insert(key.clone(), value).is_some() {
+                repeats.insert(key);
+            }
+        }
+        for key in repeats {
+            let location = self.location().child(key);
+            self.ctx.report(repeated_key(location));
         }
         for source in merges {
             self.merge_into(&mut map, source);
@@ -559,6 +591,39 @@ impl Anchored {
         match self {
             Self::Node { key, .. } => key.clone(),
             Self::Rounded { key, .. } | Self::Dropped { key, .. } => Some(key.clone()),
+        }
+    }
+}
+
+/// How much of a document a value takes.
+#[derive(Clone, Copy)]
+struct Extent {
+    /// How many collections nest in it, itself included.
+    depth: usize,
+    /// How many values it holds, itself included.
+    values: usize,
+}
+
+impl Extent {
+    fn of(value: &Value) -> Self {
+        let collection = Self {
+            depth: 1,
+            values: 1,
+        };
+        let with = |all: Self, member: &Value| {
+            let member = Self::of(member);
+            Self {
+                depth: all.depth.max(member.depth + 1),
+                values: all.values.saturating_add(member.values),
+            }
+        };
+        match value {
+            Value::Array(items) => items.iter().fold(collection, with),
+            Value::Object(members) => members.values().fold(collection, with),
+            _ => Self {
+                depth: 0,
+                values: 1,
+            },
         }
     }
 }
@@ -1008,6 +1073,48 @@ mod tests {
         assert_eq!(
             value,
             json!({"shared": ["a", "b"], "first": ["a", "b"], "second": ["a", "b"]})
+        );
+    }
+
+    /// An alias nests as deeply as what it stands for, and a document may nest just as deeply
+    /// through aliases as in place.
+    #[test_util::test]
+    fn aliases_count_for_what_they_hold() {
+        let nested = |levels: usize, inner: &str| {
+            format!("{}{inner}{}", "[".repeat(levels), "]".repeat(levels))
+        };
+        // The mapping around both, 64 levels, and the 63 or 64 that the alias adds.
+        let first = nested(63, "leaf");
+        for (levels, fits) in [(64, true), (65, false)] {
+            let text = format!("a: &a {first}\nb: {}\n", nested(levels, "*a"));
+            let loaded = load(&text, &mut Ctx::new());
+            assert_eq!(loaded.is_ok(), fits, "{levels}");
+            if let Err(error) = loaded {
+                assert_eq!(error.kind(), RejectKind::Unparsable);
+                assert!(error.detail().contains("nests more than"), "{error}");
+                let location = error.location().map(ToString::to_string);
+                assert_eq!(location, Some(format!("/b{}", "/0".repeat(levels))));
+            }
+        }
+    }
+
+    /// Nine lists of nine aliases each stand for 9⁹ strings, in less than 500 bytes.
+    #[test_util::test]
+    fn aliases_that_multiply_are_rejected() {
+        let mut text = "l0: &l0 [a, a, a, a, a, a, a, a, a]\n".to_owned();
+        for level in 1..9 {
+            let aliases = vec![format!("*l{}", level - 1); 9].join(", ");
+            text.push_str(&format!("l{level}: &l{level} [{aliases}]\n"));
+        }
+        assert!(text.len() < 500);
+        let error = load(&text, &mut Ctx::new())
+            .err()
+            .ok_or_eyre("the document is far too large")?;
+        assert_eq!(error.kind(), RejectKind::Unparsable);
+        assert!(error.detail().contains("aliases repeat"), "{error}");
+        assert_eq!(
+            error.location().map(ToString::to_string).as_deref(),
+            Some("/l6/0")
         );
     }
 

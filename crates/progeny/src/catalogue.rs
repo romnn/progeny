@@ -259,6 +259,10 @@ fn wiring(class: BreakageClass) -> Wiring {
             "a YAML document whose bytes end inside a block scalar, which is a property of the \
              bytes rather than of the model; the loader's own tests hold it",
         ),
+        BreakageClass::RepeatedKey => Wiring::Arrives(
+            "a key written twice in one mapping, which a fixture held as a value cannot write; the \
+             loader's own tests hold it",
+        ),
         BreakageClass::InvalidExample => Wiring::Fixture(paths(json!({
             "/pets": {
                 "get": {
