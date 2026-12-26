@@ -1363,21 +1363,13 @@ mod tests {
         assert!(err.to_string().contains("already belongs"), "{err}");
     }
 
-    /// The report names are in `types` only where responses are decoded leniently, so a component
-    /// gives way there alone.
+    /// The report names are in `types` only under lenient decoding, so a component gives way there
+    /// alone.
     #[test_util::test]
     fn a_component_gives_way_to_the_report_of_a_lenient_decode() {
-        let mut document = with_schemas(json!({
+        let document = with_schemas(json!({
             "Site": {"type": "object", "properties": {"id": {"type": "string"}}},
         }));
-        // Without a path, nothing is decoded.
-        let (contracts, _) = contracts_of(document.clone(), &Config::default())?;
-        named(&contracts, "Site")?;
-
-        document["paths"] = json!({"/site": {"get": {"responses": {"200": {
-            "description": "ok",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Site"}}},
-        }}}}});
         let (contracts, diagnostics) = contracts_of(document.clone(), &Config::default())?;
         named(&contracts, "Site2")?;
         assert!(

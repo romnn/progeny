@@ -17,7 +17,6 @@ use crate::config::{Config, Pagination};
 use crate::contract::{ContractKind, Contracts, Presence, RustIdent, TypeIndex, TypeRef};
 use crate::diag::{JsonPointer, RejectError, RejectKind};
 
-use super::style::ParamShape;
 use super::{Location, OperationContract};
 
 /// One operation's validated pagination, in the terms the renderer needs.
@@ -186,18 +185,6 @@ fn resolve(
         ));
     }
 
-    // An empty list or object can leave nothing on the wire, which asks for the first page again.
-    if cursor.style.shape() != ParamShape::Primitive && !cursor.style.content() {
-        return Err(reject(
-            &at,
-            format!(
-                "`{}` sends its cursor as `{}`, which can be a list or an object; an empty one is \
-                 sent as nothing, and the stream would start over",
-                operation.rust_name, declared.cursor_param
-            ),
-        ));
-    }
-
     let optional = (!cursor.required).then_some(Wrap::Option);
     Ok(PaginationContract {
         cursor_param: cursor.rust_name.clone(),
@@ -288,7 +275,17 @@ fn walk(
     operation: &OperationContract,
     what: &str,
 ) -> Result<Walked, RejectError> {
-    let (_, mut current) = unwrapped(from, contracts);
+    let (wraps, mut current) = unwrapped(from, contracts);
+    if !wraps.is_empty() {
+        return Err(reject(
+            at,
+            format!(
+                "`{}` declares its {what} at `{path}`, and answers with a page that can be `null`, \
+                 which has no members",
+                operation.rust_name
+            ),
+        ));
+    }
     let mut presence = Presence::Required;
     let mut steps = Vec::new();
     for (depth, segment) in path.split('.').enumerate() {
@@ -562,18 +559,19 @@ mod tests {
         assert!(error.contains("always present"), "{error}");
     }
 
-    /// Sent as one query pair per element, an empty list is no cursor at all.
+    /// A page that can be `null` would leave the stream nothing to read a member of.
     #[test_util::test]
-    fn a_cursor_that_can_be_sent_as_nothing_is_refused() {
-        let list = json!({"type": "array", "items": {"type": "string"}});
+    fn a_page_that_can_be_null_is_refused() {
         let mut document = document();
-        document["paths"]["/pets"]["get"]["parameters"][0]["schema"] = list.clone();
-        document["components"]["schemas"]["Page"]["properties"]["next"] = list;
+        document["components"]["schemas"]["MaybePage"] =
+            json!({"anyOf": [{"$ref": "#/components/schemas/Page"}, {"type": "null"}]});
+        document["paths"]["/pets"]["get"]["responses"]["200"]["content"]["application/json"]["schema"] =
+            json!({"$ref": "#/components/schemas/MaybePage"});
         let error = build_on(document, declaring("cursor", "next", "items"))
             .err()
             .ok_or_eyre("the test expects this operation to fail")?;
         let error = error.to_string();
-        assert!(error.contains("start over"), "{error}");
+        assert!(error.contains("page that can be `null`"), "{error}");
     }
 
     #[test_util::test]
