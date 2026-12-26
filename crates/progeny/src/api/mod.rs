@@ -606,6 +606,39 @@ pub(crate) mod tests {
         Value::Object(root)
     }
 
+    /// `nullable` moves an `anyOf` and an `allOf` into a branch of an `anyOf` of its own, and a
+    /// reference to a position in one still finds what the document wrote there.
+    #[test_util::test]
+    fn a_reference_into_a_nullable_composition_finds_what_was_written() {
+        let mut document = with_paths(json!({}));
+        document["openapi"] = json!("3.0.3");
+        document["components"] = json!({"schemas": {
+            "Branch": {"$ref": "#/components/schemas/T/anyOf/0/anyOf/1"},
+            "Later": {"$ref": "#/components/schemas/T/anyOf/1"},
+            "Member": {"$ref": "#/components/schemas/T/allOf/0/properties/a"},
+            "T": {
+                "nullable": true,
+                "allOf": [{"type": "object", "properties": {"a": {"type": "boolean"}}}],
+                "anyOf": [{"anyOf": [{"type": "integer"}, {"type": "number"}]}, {"type": "string"}],
+            },
+        }});
+        let (_, contracts, _) = model_and_contracts(document, &Config::default())?;
+        for (name, expected) in [
+            ("Branch", contract::TypeRef::F64),
+            ("Later", contract::TypeRef::String),
+            ("Member", contract::TypeRef::Bool),
+        ] {
+            let mut types = contracts.types().iter();
+            let alias = types
+                .find(|contract| contract.rust_name().as_str() == name)
+                .ok_or_eyre("the component has a type")?;
+            assert_eq!(
+                alias.kind(),
+                &contract::ContractKind::Alias { target: expected }
+            );
+        }
+    }
+
     #[test_util::test]
     fn an_operation_is_named_after_its_operation_id() {
         let (model, diagnostics) = model_of(with_paths(json!({

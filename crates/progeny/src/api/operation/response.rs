@@ -120,7 +120,7 @@ impl Build<'_> {
         ctx: &mut Ctx,
     ) -> ResponseArm {
         let name = RustIdent::variant(&status_name(status));
-        let Some(response) = self.resolved.response(node) else {
+        let Some(response) = self.resolved.item(node) else {
             // The decision `miro` forces, made rather than discovered: a dangling *document-level*
             // reference degrades the position it is at, never the operation around it. 612 of these
             // in one document, and skipping an operation per reference would delete the API.

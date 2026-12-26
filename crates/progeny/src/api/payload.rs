@@ -156,7 +156,7 @@ fn request_content<'a>(
     else {
         return Vec::new();
     };
-    let Some(body) = resolved.request_body(node) else {
+    let Some(body) = resolved.item(node) else {
         return Vec::new();
     };
     body.content.iter().flatten().collect()
@@ -175,7 +175,7 @@ fn response_content<'a>(
         .statuses
         .iter()
         .filter_map(|(status, node)| {
-            let response = resolved.response(node)?;
+            let response = resolved.item(node)?;
             Some((
                 status.as_str(),
                 response.content.iter().flatten().collect::<Vec<_>>(),
@@ -198,7 +198,7 @@ fn document_operation<'a>(
         _ => return None,
     };
     let item = resolved.document().paths.as_ref()?.items.get(route)?;
-    let item = resolved.path_item(item)?;
+    let item = resolved.item(item)?;
     item.operations()
         .find_map(|(name, operation)| (name.slug() == method).then_some(operation))
 }

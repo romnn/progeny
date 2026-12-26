@@ -74,7 +74,7 @@ pub(super) fn run(
         .into_iter()
         .flatten();
     for (route, item) in paths {
-        let Some(item) = resolved.path_item(item) else {
+        let Some(item) = resolved.item(item) else {
             continue;
         };
         build.path_item(item, route, &mut operations, ctx);

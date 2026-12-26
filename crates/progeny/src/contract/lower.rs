@@ -1388,7 +1388,7 @@ fn parameter_positions(
     positions: &mut WirePositions,
     node: &crate::doc::MaybeRef<crate::doc::Parameter>,
 ) {
-    let Some(parameter) = resolved.parameter(node) else {
+    let Some(parameter) = resolved.item(node) else {
         return;
     };
     if let Some(id) = parameter.schema {
@@ -1404,7 +1404,7 @@ fn response_positions(
     positions: &mut WirePositions,
     node: &crate::doc::MaybeRef<crate::doc::Response>,
 ) {
-    if let Some(response) = resolved.response(node) {
+    if let Some(response) = resolved.item(node) {
         other_content(resolved, positions, response.content.as_ref());
         // Response headers are shape roots with named types even though no renderer puts them
         // on a wire yet; the retype must already treat them as foreign positions so that making
@@ -1420,7 +1420,7 @@ fn header_positions(
     positions: &mut WirePositions,
     node: &crate::doc::MaybeRef<crate::doc::Header>,
 ) {
-    let Some(header) = resolved.header(node) else {
+    let Some(header) = resolved.item(node) else {
         return;
     };
     if let Some(id) = header.schema {
@@ -1453,7 +1453,7 @@ fn wire_positions(resolved: &ResolvedDocument) -> WirePositions {
         .chain(document.webhooks.as_ref());
     for items in routes {
         for item in items.values() {
-            let Some(item) = resolved.path_item(item) else {
+            let Some(item) = resolved.item(item) else {
                 continue;
             };
             for node in item.parameters.iter().flatten() {
@@ -1464,7 +1464,7 @@ fn wire_positions(resolved: &ResolvedDocument) -> WirePositions {
                     parameter_positions(resolved, &mut positions, node);
                 }
                 if let Some(node) = &operation.request_body
-                    && let Some(body) = resolved.request_body(node)
+                    && let Some(body) = resolved.item(node)
                 {
                     split_content(resolved, &mut positions, body.content.as_ref());
                 }
@@ -1486,7 +1486,7 @@ fn wire_positions(resolved: &ResolvedDocument) -> WirePositions {
     }
     if let Some(components) = &document.components {
         for (_, node) in components.request_bodies.iter().flatten() {
-            if let Some(body) = resolved.request_body(node) {
+            if let Some(body) = resolved.item(node) {
                 split_content(resolved, &mut positions, body.content.as_ref());
             }
         }

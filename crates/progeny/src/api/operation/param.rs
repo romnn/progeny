@@ -34,7 +34,7 @@ impl Build<'_> {
             .flatten()
             .chain(operation.parameters.iter().flatten());
         for node in listed {
-            let Some(parameter) = self.resolved.parameter(node) else {
+            let Some(parameter) = self.resolved.item(node) else {
                 continue;
             };
             let name = parameter.name.clone().unwrap_or_default();

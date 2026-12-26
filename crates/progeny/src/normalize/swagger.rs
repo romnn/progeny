@@ -14,7 +14,7 @@
 //! A member the rewrite reads and finds the wrong shape stays where it was, among the members
 //! nothing interprets, and the rewrite goes on as though it were absent.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
@@ -58,12 +58,16 @@ pub(super) fn upgrade(mut root: Map<String, Value>, ctx: &mut Ctx) -> Map<String
     let produces = typed(&mut root, "produces", ctx, "an array of strings", strings);
     let parameters = typed(&mut root, "parameters", ctx, "an object", object);
     let responses = typed(&mut root, "responses", ctx, "an object", object);
+    let written = json!({
+        "parameters": parameters.unwrap_or_default(),
+        "responses": responses.unwrap_or_default(),
+        "paths": root.get("paths"),
+    });
     let mut upgrade = Upgrade {
         ctx,
         consumes: consumes.unwrap_or_default(),
         produces: produces.unwrap_or_default(),
-        parameters: parameters.unwrap_or_default(),
-        responses: responses.unwrap_or_default(),
+        written,
         host,
         base_path,
         schemes: schemes.unwrap_or_default(),
@@ -112,9 +116,9 @@ struct Upgrade<'a> {
     /// The media types of an operation that declares none of its own.
     consumes: Vec<String>,
     produces: Vec<String>,
-    /// The top-level parameters and responses, copied into each place that references one.
-    parameters: Map<String, Value>,
-    responses: Map<String, Value>,
+    /// The top-level parameters and responses and the paths as they were written, from which each
+    /// place that references a parameter or a response gets a copy.
+    written: Value,
     /// What every server URL is built from.
     host: Option<String>,
     base_path: Option<String>,
@@ -126,8 +130,7 @@ struct Upgrade<'a> {
 struct Declared {
     /// The position of the parameter, or of the reference to it.
     source: JsonPointer,
-    /// The parameter, taken from the top-level `parameters` when the document references one
-    /// there.
+    /// The parameter, taken from where the document references it.
     parameter: Map<String, Value>,
 }
 
@@ -206,7 +209,7 @@ impl Upgrade<'_> {
     /// Returns `None` for a list that is not an array of objects, which stays where it is for the
     /// parameter reader to report.
     fn parameter_list(
-        &self,
+        &mut self,
         node: &mut Map<String, Value>,
         at: &JsonPointer,
     ) -> Option<Vec<Declared>> {
@@ -222,10 +225,24 @@ impl Upgrade<'_> {
             .into_iter()
             .enumerate()
             .filter_map(|(index, parameter)| match parameter {
-                Value::Object(parameter) => Some(Declared {
-                    source: at.child("parameters").child(index.to_string()),
-                    parameter: inlined(parameter, "parameters", &self.parameters),
-                }),
+                Value::Object(parameter) => {
+                    let source = at.child("parameters").child(index.to_string());
+                    let parameter = inlined(parameter, "parameters", &self.written);
+                    let reference = parameter.get("$ref").and_then(Value::as_str);
+                    // Not left for resolution, which could find another parameter at a position
+                    // that the conversion gave it.
+                    if reference.and_then(local_pointer).is_some() {
+                        self.ctx.report(Diagnostic::new(
+                            BreakageClass::DanglingRef,
+                            Action::Degrade,
+                            source.child("$ref"),
+                            "`$ref` addresses no parameter in this document, so nothing reads \
+                             the node it stands for",
+                        ));
+                        return None;
+                    }
+                    Some(Declared { source, parameter })
+                }
                 // Unreachable: the guard above checked every element.
                 _ => None,
             })
@@ -459,8 +476,8 @@ impl Upgrade<'_> {
         let Value::Object(map) = response else {
             return;
         };
-        *map = inlined(std::mem::take(map), "responses", &self.responses);
-        // A reference that names no top-level response is resolved, and reported, as any other.
+        *map = inlined(std::mem::take(map), "responses", &self.written);
+        // A reference that names no response is resolved, and reported, as any other.
         if map.contains_key("$ref") {
             return;
         }
@@ -826,7 +843,7 @@ impl Upgrade<'_> {
                         .iter()
                         .fold(component_schemas(), |at, token| at.child(token));
                     if let Value::Object(map) = value {
-                        map.insert("$ref".to_owned(), Value::String(format!("#{rewritten}")));
+                        map.insert("$ref".to_owned(), Value::String(rewritten.to_reference()));
                     }
                 }
                 _ => {
@@ -939,7 +956,7 @@ impl Upgrade<'_> {
         let mapping = descendants
             .iter()
             .map(|name| {
-                let target = format!("#{}", component_schemas().child(name.clone()));
+                let target = component_schemas().child(name.clone()).to_reference();
                 (name.clone(), Value::String(target))
             })
             .collect();
@@ -1043,22 +1060,27 @@ impl Upgrade<'_> {
     }
 }
 
-/// The entry a reference names among the top-level parameters or responses, or the node itself
-/// when it names none there.
-fn inlined(
-    node: Map<String, Value>,
-    section: &str,
-    entries: &Map<String, Value>,
-) -> Map<String, Value> {
-    let found = node
+/// The parameter or response, which `section` says, that a reference ends up at in the document as
+/// it was `written`, or the last node on the way.
+///
+/// Read there and not in the rewritten document, where an operation's parameters have other
+/// positions.
+fn inlined(mut node: Map<String, Value>, section: &str, written: &Value) -> Map<String, Value> {
+    let mut followed = BTreeSet::new();
+    while let Some(pointer) = node
         .get("$ref")
         .and_then(Value::as_str)
         .and_then(local_pointer)
-        .and_then(|pointer| match pointer.tokens() {
-            [first, name] if first == section => entries.get(name)?.as_object().cloned(),
-            _ => None,
-        });
-    found.unwrap_or(node)
+        && let [.., named, _] = pointer.tokens()
+        && named == section
+        && let Some(found) = written
+            .pointer(&pointer.to_string())
+            .and_then(Value::as_object)
+        && followed.insert(pointer)
+    {
+        node = found.clone();
+    }
+    node
 }
 
 /// The definitions that extend `base` through `allOf`, directly or through one another.
@@ -1076,9 +1098,7 @@ fn descendants(schemas: &Map<String, Value>, base: &str) -> Vec<String> {
                 .into_iter()
                 .flatten()
                 .filter_map(|branch| branch.get("$ref")?.as_str())
-                // The rewritten spelling is a pointer already, and decoding it again would read
-                // a definition named `A%20B` as `A B`.
-                .filter_map(|reference| JsonPointer::parse(reference.strip_prefix('#')?))
+                .filter_map(local_pointer)
                 .any(|pointer| match pointer.tokens() {
                     [components, section, parent]
                         if components == "components" && section == "schemas" =>
@@ -1230,41 +1250,10 @@ fn component_schemas() -> JsonPointer {
     JsonPointer::root().child("components").child("schemas")
 }
 
-/// The position a reference names in this document, read as RFC 6901 §6 says: the fragment's
-/// percent-encoding is decoded before its pointer is.
-///
-/// `None` for a reference into another document, and for one that is not a JSON Pointer.
+/// The position a reference names in this document, or `None` for a reference into another one and
+/// for one that is not a JSON Pointer.
 fn local_pointer(reference: &str) -> Option<JsonPointer> {
-    let fragment = reference.strip_prefix('#')?;
-    JsonPointer::parse(&percent_decoded(fragment)?)
-}
-
-/// `text` with each `%` escape replaced by the byte it stands for, when the result is UTF-8.
-fn percent_decoded(text: &str) -> Option<String> {
-    let mut bytes = Vec::with_capacity(text.len());
-    let mut rest = text.as_bytes();
-    while let Some((&first, tail)) = rest.split_first() {
-        let escaped = match tail {
-            [high, low, ..] if first == b'%' => hex(*high)
-                .zip(hex(*low))
-                .map(|(high, low)| (high << 4) | low),
-            _ => None,
-        };
-        if let Some(byte) = escaped {
-            bytes.push(byte);
-            rest = tail.get(2..).unwrap_or_default();
-        } else {
-            bytes.push(first);
-            rest = tail;
-        }
-    }
-    String::from_utf8(bytes).ok()
-}
-
-fn hex(digit: u8) -> Option<u8> {
-    char::from(digit)
-        .to_digit(16)
-        .and_then(|value| u8::try_from(value).ok())
+    JsonPointer::from_fragment(reference.strip_prefix('#')?)
 }
 
 #[cfg(test)]
@@ -1431,9 +1420,9 @@ mod tests {
     }
 
     /// A definition named `A%20B` is referenced as `#/definitions/A%2520B`, and its rewritten
-    /// reference names it as it is spelled, which is not `A B`.
+    /// reference still names it, and not `A B`.
     #[test_util::test]
-    fn a_rewritten_reference_is_not_decoded_twice() {
+    fn a_rewritten_reference_is_encoded_again() {
         let (converted, diagnostics) = upgraded(json!({
             "swagger": "2.0",
             "paths": {},
@@ -1446,7 +1435,7 @@ mod tests {
         let schemas = &converted["components"]["schemas"];
         assert_eq!(
             schemas["Child"]["allOf"][0],
-            json!({"$ref": "#/components/schemas/A%20B"})
+            json!({"$ref": "#/components/schemas/A%2520B"})
         );
         // `Child` extends `A%20B`, so `A B` has no descendant to map.
         assert_eq!(
@@ -1619,14 +1608,13 @@ mod tests {
         let (converted, diagnostics) = upgraded(document)?;
         let item = &converted["paths"]["/a"];
         assert_eq!(item.get("parameters"), None);
-        // The operation's own `q` replaces the path item's, and a reference that names no
-        // top-level parameter is left for resolution to report.
+        // The operation's own `q` replaces the path item's, and a reference to no parameter leaves
+        // the list.
         assert_eq!(
             item["get"]["parameters"],
             json!([
                 {"name": "page", "in": "query", "schema": {"type": "integer"}},
                 {"name": "q", "in": "query", "schema": {"type": "integer"}},
-                {"$ref": "#/parameters/Missing"},
             ])
         );
         assert_eq!(
@@ -1636,7 +1624,46 @@ mod tests {
                 {"name": "q", "in": "query", "schema": {"type": "string"}},
             ])
         );
+        assert_eq!(
+            found(&diagnostics),
+            ["degrade: dangling-ref at /paths/~1a/get/parameters/1/$ref"]
+        );
+    }
+
+    /// A bundler writes a shared parameter or response out at its first use and points every other
+    /// use there, at the position it has in the Swagger document: before the path item's
+    /// parameters are in the operation's list, and with a body in it.
+    #[test_util::test]
+    fn a_reference_to_a_parameter_or_response_of_another_operation_is_followed() {
+        let first = json!({
+            "parameters": [{"name": "trace", "in": "header", "type": "string"}],
+            "post": {
+                "parameters": [
+                    {"name": "pet", "in": "body", "schema": {"type": "string"}},
+                    {"name": "limit", "in": "query", "type": "integer"},
+                ],
+                "responses": {"200": {"description": "the first"}},
+            },
+        });
+        let second = json!({"post": {
+            "parameters": [
+                {"$ref": "#/paths/~1first/post/parameters/0"},
+                {"$ref": "#/paths/~1first/post/parameters/1"},
+            ],
+            "responses": {"200": {"$ref": "#/paths/~1first/post/responses/200"}},
+        }});
+        let (converted, diagnostics) = upgraded(json!({
+            "swagger": "2.0",
+            "consumes": ["application/json"],
+            "paths": {"/first": first, "/second": second},
+        }))?;
         assert_eq!(diagnostics, []);
+        let first = &converted["paths"]["/first"]["post"];
+        let second = &converted["paths"]["/second"]["post"];
+        assert_eq!(second["requestBody"], first["requestBody"]);
+        assert_eq!(second["parameters"], json!([first["parameters"][1]]));
+        assert_eq!(second["parameters"][0]["name"], "limit");
+        assert_eq!(second["responses"], first["responses"]);
     }
 
     /// An operation's list that is not one of parameters is left for the parameter reader, and

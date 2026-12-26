@@ -37,7 +37,7 @@ impl Build<'_> {
     ) -> Option<BodyVariants> {
         let node = operation.request_body.as_ref()?;
         let at = at.child("requestBody");
-        let Some(body) = self.resolved.request_body(node) else {
+        let Some(body) = self.resolved.item(node) else {
             // A request body reference that resolves to nothing. The operation keeps its body and
             // sends arbitrary JSON, which is the same rule a dangling response gets and for the
             // same reason: the position degrades, the operation stays.

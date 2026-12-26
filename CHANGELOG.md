@@ -43,6 +43,10 @@
 - **An empty body is no longer missing where it is a value,** such as a required file without bytes
   or a required form with nothing set, which the generated server refused with a `400`. An optional
   multipart body that is left out is `None`, also without a `Content-Type`.
+- **References into other parts of the document are followed,** as bundlers write them: to a
+  parameter, response, request body, header or path item of another operation, such as
+  `#/paths/~1a/get/parameters/0`, and with percent-encoded names such as `Foo%20Bar`. They were
+  reported as `dangling-ref`.
 
 ## v0.3.0
 

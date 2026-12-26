@@ -104,17 +104,17 @@ impl Walk<'_> {
                 self.push(*id, vec![name.clone()], RootKind::Named);
             }
             for (name, body) in components.request_bodies.iter().flatten() {
-                if let Some(body) = self.resolved.request_body(body) {
+                if let Some(body) = self.resolved.item(body) {
                     self.content(body.content.as_ref(), std::slice::from_ref(name));
                 }
             }
             for (name, response) in components.responses.iter().flatten() {
-                if let Some(response) = self.resolved.response(response) {
+                if let Some(response) = self.resolved.item(response) {
                     self.response(response, std::slice::from_ref(name));
                 }
             }
             for (name, parameter) in components.parameters.iter().flatten() {
-                if let Some(parameter) = self.resolved.parameter(parameter) {
+                if let Some(parameter) = self.resolved.item(parameter) {
                     if let Some(id) = parameter.schema {
                         self.push(id, vec![name.clone()], RootKind::Named);
                     }
@@ -122,7 +122,7 @@ impl Walk<'_> {
                 }
             }
             for (name, header) in components.headers.iter().flatten() {
-                if let Some(header) = self.resolved.header(header) {
+                if let Some(header) = self.resolved.item(header) {
                     if let Some(id) = header.schema {
                         self.push(id, vec![name.clone()], RootKind::Named);
                     }
@@ -140,7 +140,7 @@ impl Walk<'_> {
             .flatten();
         let webhooks = document.webhooks.as_ref().into_iter().flatten();
         for (route, item) in paths.chain(webhooks) {
-            if let Some(item) = self.resolved.path_item(item) {
+            if let Some(item) = self.resolved.item(item) {
                 self.path_item(item, route);
             }
         }
@@ -159,7 +159,7 @@ impl Walk<'_> {
     fn operation(&mut self, operation: &Operation, name: &[String]) {
         self.parameters(operation.parameters.as_deref(), name);
         if let Some(body) = &operation.request_body
-            && let Some(body) = self.resolved.request_body(body)
+            && let Some(body) = self.resolved.item(body)
         {
             self.content(body.content.as_ref(), &extend(name, "body"));
         }
@@ -170,7 +170,7 @@ impl Walk<'_> {
                 .map(|(status, response)| (status.as_str(), response))
                 .chain(responses.default.as_ref().map(|it| ("default", it)))
             {
-                if let Some(response) = self.resolved.response(response) {
+                if let Some(response) = self.resolved.item(response) {
                     let hint = extend(&extend(name, "response"), status);
                     self.response(response, &hint);
                 }
@@ -184,7 +184,7 @@ impl Walk<'_> {
         name: &[String],
     ) {
         for parameter in parameters.into_iter().flatten() {
-            let Some(parameter) = self.resolved.parameter(parameter) else {
+            let Some(parameter) = self.resolved.item(parameter) else {
                 continue;
             };
             // The parameter's own name, which is what a reader recognizes — the index in the array
@@ -203,7 +203,7 @@ impl Walk<'_> {
     fn response(&mut self, response: &crate::doc::Response, name: &[String]) {
         self.content(response.content.as_ref(), name);
         for (header, node) in response.headers.iter().flatten() {
-            if let Some(node) = self.resolved.header(node) {
+            if let Some(node) = self.resolved.item(node) {
                 let hint = extend(name, header);
                 if let Some(id) = node.schema {
                     self.push(id, hint.clone(), self.kind);

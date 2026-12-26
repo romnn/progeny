@@ -618,7 +618,7 @@ impl Walk<'_> {
         if self.dialect_30 {
             // Before `nullable` runs on the branches themselves and takes the evidence away.
             self.repair_null_branches(map);
-            nullable(map);
+            nullable(map, &self.at, &mut self.moves);
             exclusive_bounds(map);
             example(map);
             string_format(map);
@@ -1000,7 +1000,7 @@ fn is_bare_nullable(map: &Map<String, Value>) -> bool {
 /// Adding `"null"` to `type` alone would be a silent narrowing wherever an enum is also present:
 /// in 3.1 an instance must satisfy both, so `type: [string, "null"]` with `enum: [a, b]` rejects
 /// the very `null` the document was asking to allow.
-fn nullable(map: &mut Map<String, Value>) {
+fn nullable(map: &mut Map<String, Value>, at: &JsonPointer, moves: &mut Vec<Move>) {
     match map.get("nullable") {
         Some(Value::Bool(true)) => {}
         // `nullable: false` is 3.1's default and says nothing there.
@@ -1039,9 +1039,15 @@ fn nullable(map: &mut Map<String, Value>) {
         // conjunct does not narrow the null branch away.
         None => {
             let mut composition = Map::new();
-            for keyword in ["$ref", "allOf", "oneOf", "anyOf"] {
+            let branch = at.child("anyOf").child("0");
+            // `anyOf` first, because the others go to a position within one.
+            for keyword in ["anyOf", "$ref", "allOf", "oneOf"] {
                 if let Some(member) = map.remove(keyword) {
                     composition.insert(keyword.to_owned(), member);
+                    moves.push(Move {
+                        from: at.child(keyword),
+                        to: branch.child(keyword),
+                    });
                 }
             }
             if !composition.is_empty() {
