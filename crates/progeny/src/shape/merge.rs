@@ -248,7 +248,7 @@ pub(crate) fn view(resolved: &ResolvedDocument, key: &ShapeKey) -> View {
 
     if view.conflict.is_none()
         && let Some(types) = &mut view.types
-        && keeps_null(resolved, key)
+        && restores_null(resolved, key)
     {
         types.insert(TypeName::Null);
     }
@@ -304,53 +304,37 @@ pub(crate) fn view(resolved: &ResolvedDocument, key: &ShapeKey) -> View {
     view
 }
 
-/// Whether a key admits `null` although a schema it composes does not list it.
+/// Whether a key admits `null` although the types of its parts, intersected, do not.
 ///
 /// Tools write a nullable reference as `type: [object, "null"]`, or 3.0's `type: object` with
 /// `nullable: true`, beside an `allOf` with the reference.
 /// Read to the letter, the referenced schema's `type: object` refuses the `null` again, and the
 /// `null` the document writes would say nothing.
 ///
-/// So a schema's own `type` decides over those of its `$ref` and `allOf`.
-/// The key admits `null` where every part that no other part composes lists it, which leaves the
-/// `null` of a base out of a subtype that says `type: object` itself.
-/// A key holds each schema once, so one that is named both beside a nullable reference and by it
+/// So the `type` of a schema that lists `null` decides over those of its `$ref` and `allOf`, and
+/// the key admits `null` where every part whose `type` refuses it is composed by such a schema.
+/// A subtype that says `type: object` itself over a nullable base refuses it.
+/// A key holds each schema once, so one that is named both by a nullable reference and beside it
 /// counts as composed.
-pub(super) fn keeps_null(resolved: &ResolvedDocument, key: &ShapeKey) -> bool {
-    let lists_null = |id: SchemaId| {
-        matches!(resolved.schema(id), Schema::Object(object)
-            if object.types.iter().flat_map(|types| types.iter()).any(|name| *name == TypeName::Null))
+pub(super) fn restores_null(resolved: &ResolvedDocument, key: &ShapeKey) -> bool {
+    let lists_null = |id: SchemaId| match resolved.schema(id) {
+        Schema::Object(object) => {
+            let types = object.types.as_ref()?;
+            Some(types.iter().any(|name| *name == TypeName::Null))
+        }
+        Schema::Bool(_) => None,
     };
-    let ids: Vec<SchemaId> = key.parts().iter().map(|part| part.id()).collect();
-    if !ids.iter().copied().any(lists_null) {
+    let ids = || key.parts().iter().map(|part| part.id());
+    let mut refusing = ids().filter(|&id| lists_null(id) == Some(false)).peekable();
+    if refusing.peek().is_none() {
         return false;
     }
-    let mut composed = BTreeSet::new();
-    let mut stack = ids.clone();
-    while let Some(id) = stack.pop() {
-        for member in composes(resolved, id) {
-            if composed.insert(member) {
-                stack.push(member);
-            }
-        }
-    }
-    let outermost: Vec<SchemaId> = (ids.into_iter())
-        .filter(|id| !composed.contains(id))
+    let composed: BTreeSet<SchemaId> = ids()
+        .filter(|&id| lists_null(id) == Some(true))
+        .flat_map(|id| key_of(resolved, id).parts().to_vec())
+        .map(Part::id)
         .collect();
-    !outermost.is_empty() && outermost.into_iter().all(lists_null)
-}
-
-/// The schemas a schema's `$ref` and `allOf` name.
-fn composes(resolved: &ResolvedDocument, id: SchemaId) -> Vec<SchemaId> {
-    let members = match resolved.schema(id) {
-        Schema::Object(object) => object.all_of.as_deref().unwrap_or_default(),
-        Schema::Bool(_) => &[],
-    };
-    resolved
-        .follow(id)
-        .into_iter()
-        .chain(members.iter().copied())
-        .collect()
+    refusing.all(|id| composed.contains(&id))
 }
 
 /// The keyword of a union that says only which of a schema's own members are present, as

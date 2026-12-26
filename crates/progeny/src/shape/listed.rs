@@ -204,10 +204,7 @@ pub(super) fn admits(
     if depth > MAX_DEPTH {
         return Admission::Unknown;
     }
-    if value.is_null() && super::merge::keeps_null(resolved, key) {
-        return Admission::Yes;
-    }
-    key.parts().iter().fold(Admission::Yes, |admission, &part| {
+    let admission = key.parts().iter().fold(Admission::Yes, |admission, &part| {
         admission.and(match resolved.schema(part.id()) {
             Schema::Bool(admits) => {
                 if *admits {
@@ -218,7 +215,12 @@ pub(super) fn admits(
             }
             Schema::Object(object) => object_admits(resolved, object, part, value, depth),
         })
-    })
+    });
+    // The merged view reads such a key as nullable, so its `null` is not surely refused.
+    if admission == Admission::No && value.is_null() && super::merge::restores_null(resolved, key) {
+        return Admission::Unknown;
+    }
+    admission
 }
 
 /// Whether one schema object admits a value, as much of it as `part` reads.

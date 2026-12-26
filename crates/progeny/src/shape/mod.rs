@@ -1343,10 +1343,12 @@ mod tests {
                 "type": ["object", "null"],
                 "allOf": [user, {"type": "object", "properties": {"id": {"type": "string"}}}],
             },
+            // A schema that says nothing about the type refuses no `null`.
+            "Described": {"allOf": [{"$ref": "#/components/schemas/Reference"}, {"minProperties": 1}]},
             // What composes a nullable schema and says `object` itself admits none.
             "Subtype": {"type": "object", "allOf": [{"$ref": "#/components/schemas/Reference"}]},
         })))?;
-        for name in ["Reference", "Enumerated", "Extended"] {
+        for name in ["Reference", "Enumerated", "Extended", "Described"] {
             let shape = shape_of(&shapes, name)?;
             assert!(matches!(shape, Shape::Optional(_)), "{name}: {shape:?}");
         }
