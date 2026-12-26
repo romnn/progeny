@@ -669,7 +669,7 @@ fn answer_assertions(answer: &progeny::harness::ProbeAnswer) -> TokenStream {
         quote! { let #payload = response.value(); }
     };
     quote! {
-        assert_eq!(response.raw_body().is_none_or(<[u8]>::is_empty), #empty);
+        assert_eq!(response.raw_body().map(<[u8]>::is_empty), Some(#empty));
         assert!(!response.is_degraded(), "{:?}", response.degradations());
         #payload
         #body
