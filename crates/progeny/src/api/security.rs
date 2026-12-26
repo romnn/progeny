@@ -83,7 +83,7 @@ pub(crate) fn schemes(resolved: &ResolvedDocument, ctx: &mut Ctx) -> Vec<Credent
     };
     let mut schemes = Vec::new();
     for (name, node) in declared {
-        let Some(scheme) = resolved.security_scheme(node) else {
+        let Some(scheme) = resolved.item(node) else {
             continue;
         };
         let Some(place) = place(name, scheme, ctx) else {

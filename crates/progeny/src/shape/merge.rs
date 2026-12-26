@@ -68,12 +68,49 @@ pub(crate) fn key_of(resolved: &ResolvedDocument, id: SchemaId) -> ShapeKey {
             }
         }
     }
+    drop_repeated_types(resolved, &mut parts);
     if parts.is_empty() || (truncated && !parts.contains(&Part::full(id))) {
         // Nothing constrains the value, or not everything that does was reached: the key holds the
         // schema itself, which classifies as "any" alone.
         parts.push(Part::full(id));
     }
     ShapeKey::new(parts)
+}
+
+/// Drops each part that says nothing but a `type` another part says too.
+///
+/// Many tools write `type: object` beside the `allOf` that holds a reference, which adds nothing to
+/// the reference and must not copy its type.
+fn drop_repeated_types(resolved: &ResolvedDocument, parts: &mut Vec<Part>) {
+    let types = |part: &Part| match resolved.schema(part.id) {
+        Schema::Object(object) => object.types.as_ref().map(|types| (&**object, types)),
+        Schema::Bool(_) => None,
+    };
+    let repeats = |part: &Part, other: &Part| {
+        let (Some((object, admitted)), Some((_, narrower))) = (types(part), types(other)) else {
+            return false;
+        };
+        let only_types = SchemaObject {
+            types: None,
+            ..object.clone()
+        };
+        !constrains(&only_types)
+            && narrower
+                .iter()
+                .all(|name| admitted.iter().any(|it| it == name))
+    };
+    let mut index = 0;
+    while let Some(part) = parts.get(index) {
+        let repeated = parts
+            .iter()
+            .enumerate()
+            .any(|(at, other)| at != index && repeats(part, other));
+        if repeated {
+            parts.remove(index);
+        } else {
+            index += 1;
+        }
+    }
 }
 
 /// The key of the shape all of these schemas describe together.

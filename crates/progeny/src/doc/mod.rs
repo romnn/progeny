@@ -13,6 +13,7 @@
 //! back as it was — rather than rejected at the edge, which would be the harshest possible
 //! response to the most common defect.
 
+pub(crate) mod node;
 pub(crate) mod parse;
 // Serializing the model back to a value is what makes the round-trip property checkable, and
 // today the corpus harness is its only caller.

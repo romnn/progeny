@@ -1259,6 +1259,33 @@ mod tests {
         assert!(child.fields.iter().all(|field| field.required));
     }
 
+    /// Many tools write `type: object` beside the `allOf` that holds a reference, which says
+    /// nothing the reference does not, so the two share one type.
+    #[test_util::test]
+    fn a_type_the_reference_says_too_does_not_copy_it() {
+        let beside = |types: Value, target: &str| json!({"type": types, "allOf": [{"$ref": format!("#/components/schemas/{target}")}]});
+        let (shapes, _) = shapes_of(with_schemas(json!({
+            "Pet": {"type": "object", "properties": {"id": {"type": "string"}}},
+            "Untyped": {"properties": {"id": {"type": "string"}}},
+            "Holder": {"type": "object", "properties": {
+                "narrower": beside(json!("object"), "Untyped"),
+                "plain": {"$ref": "#/components/schemas/Pet"},
+                "same": beside(json!("object"), "Pet"),
+                "wider": beside(json!(["object", "null"]), "Pet"),
+            }},
+        })))?;
+        let Shape::Struct(holder) = shape_of(&shapes, "Holder")? else {
+            panic!("expected a struct");
+        };
+        let shared: Vec<&str> = holder
+            .fields
+            .iter()
+            .filter(|field| field.shape == holder.fields[1].shape)
+            .map(|field| field.wire.as_str())
+            .collect();
+        assert_eq!(shared, ["plain", "same", "wider"]);
+    }
+
     #[test_util::test]
     fn a_property_two_branches_disagree_about_is_merged_one_level_down() {
         let (shapes, diagnostics) = shapes_of(with_schemas(json!({

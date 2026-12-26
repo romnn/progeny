@@ -59,6 +59,20 @@ impl JsonPointer {
         Some(Self { tokens })
     }
 
+    /// The pointer a URI fragment holds, whose percent-encoding is decoded first, as RFC 6901 §6
+    /// says.
+    ///
+    /// `None` for a fragment that is not a pointer, such as the name of an anchor.
+    pub(crate) fn from_fragment(fragment: &str) -> Option<Self> {
+        Self::parse(&percent_decoded(fragment)?)
+    }
+
+    /// The `$ref` to this position from within the document, which [`Self::from_fragment`] reads
+    /// back.
+    pub(crate) fn to_reference(&self) -> String {
+        format!("#{}", self.to_string().replace('%', "%25"))
+    }
+
     pub(crate) fn push(&mut self, token: impl Into<String>) {
         self.tokens.push(token.into());
     }
@@ -77,6 +91,34 @@ impl fmt::Display for JsonPointer {
         }
         Ok(())
     }
+}
+
+/// `text` with each `%` escape replaced by the byte it stands for, when the result is UTF-8.
+fn percent_decoded(text: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&first, tail)) = rest.split_first() {
+        let escaped = match tail {
+            [high, low, ..] if first == b'%' => hex(*high)
+                .zip(hex(*low))
+                .map(|(high, low)| (high << 4) | low),
+            _ => None,
+        };
+        if let Some(byte) = escaped {
+            bytes.push(byte);
+            rest = tail.get(2..).unwrap_or_default();
+        } else {
+            bytes.push(first);
+            rest = tail;
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn hex(digit: u8) -> Option<u8> {
+    char::from(digit)
+        .to_digit(16)
+        .and_then(|value| u8::try_from(value).ok())
 }
 
 #[cfg(test)]
@@ -108,6 +150,27 @@ mod tests {
             let text = pointer.to_string();
             assert_eq!(JsonPointer::parse(&text), Some(pointer), "text: {text:?}");
         }
+    }
+
+    #[test]
+    fn a_fragment_is_decoded_before_its_pointer_is() {
+        let read = |fragment| JsonPointer::from_fragment(fragment).map(|it| it.to_string());
+        for (fragment, expected) in [
+            ("/paths/~1a~1%7Bid%7D/get", "/paths/~1a~1{id}/get"),
+            ("/schemas/Page%3CUser%3E", "/schemas/Page<User>"),
+            ("/schemas/caf%C3%A9", "/schemas/café"),
+            ("/schemas/100%", "/schemas/100%"),
+            ("/schemas/a%7E1b", "/schemas/a~1b"),
+        ] {
+            assert_eq!(read(fragment).as_deref(), Some(expected));
+        }
+        assert_eq!(read("anchor"), None);
+        assert_eq!(read("/schemas/%FF"), None);
+
+        let encoded = JsonPointer::root().child("A%20B/c~d");
+        let reference = encoded.to_reference();
+        assert_eq!(reference, "#/A%2520B~1c~0d");
+        assert_eq!(JsonPointer::from_fragment(&reference[1..]), Some(encoded));
     }
 
     #[test]

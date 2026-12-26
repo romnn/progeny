@@ -7,8 +7,8 @@
 //! `#/components/schemas/Pet` points.
 //!
 //! It sits after both models rather than inside either, because it needs both: a schema `$ref`
-//! resolves to a [`SchemaId`], and a document-level `$ref` resolves to a component of the
-//! document tree. (The layout sketch in the plan filed it under `schema/`; the module-layer lint
+//! resolves to a [`SchemaId`], and a document-level `$ref` resolves to a node of the document
+//! tree. (The layout sketch in the plan filed it under `schema/`; the module-layer lint
 //! is what caught that resolution cannot live to the left of the document model it reads.)
 //!
 //! **Scope, decided by measurement.** The corpus holds 0 external-file references, 0 `$dynamicRef`
@@ -24,9 +24,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer};
+use crate::doc::node::Referable;
 use crate::doc::{
     Callback, Components, Document, Example, Header, MaybeRef, MediaType, Operation, Parameter,
-    ParsedDocument, PathItem, Reference, RequestBody, Response, SecurityScheme,
+    ParsedDocument, PathItem, RequestBody, Response,
 };
 use crate::schema::{Schema, SchemaId, SchemaStore, cycles::Sccs};
 
@@ -41,9 +42,6 @@ pub(crate) struct ResolvedDocument {
     /// Where each schema's reference points. A schema with a reference and no entry here is one
     /// whose reference resolved to nothing, which the shape layer reads as "accept anything".
     targets: BTreeMap<SchemaId, SchemaId>,
-    /// Each document-level reference string, mapped to the component name it ends up naming after
-    /// any chain of references is followed.
-    component_targets: BTreeMap<(Section, String), String>,
     /// The schemas parsed out of positions the document walk did not read, and the names the
     /// positions gave them. Kept so the shape layer can name them the way it names any other
     /// entry in a section of `components`, rather than after the pointer that reached them.
@@ -75,7 +73,7 @@ pub struct Counts {
     pub external: usize,
     /// `$dynamicRef`s, resolved as though they were `$ref`s.
     pub dynamic: usize,
-    /// Document-level references, to components rather than to schemas.
+    /// Document-level references, to a response, a parameter and the like rather than to a schema.
     pub component_references: usize,
     /// Document-level references that resolved to nothing.
     pub dangling_components: usize,
@@ -131,66 +129,29 @@ impl ResolvedDocument {
         self.counts
     }
 
-    /// The component name a document-level reference ends up naming, in the section the
-    /// reader belongs to.
-    ///
-    /// Keyed by section as well as by the written string: `#/components/parameters/Trace`
-    /// used from a parameter position and from a response-header position are two different
-    /// questions, and answering the second with the first's registration would silently read
-    /// a same-named entry out of the wrong section.
-    fn component_target(&self, node: &Reference, section: Section) -> Option<&String> {
-        self.component_targets
-            .get(&(section, node.target.as_deref()?.to_owned()))
+    /// The node itself, or the one its reference ends up at; `None` for a reference to nothing,
+    /// which was reported when the document was resolved.
+    pub(crate) fn item<'a, T: Referable>(&'a self, node: &'a MaybeRef<T>) -> Option<&'a T> {
+        item(self.document(), node)
     }
 }
 
-/// Read a component through a reference, or read it directly.
+/// Follow a node's references, wherever in the document they lead, to the node at their end.
 ///
-/// One of these per referable node type. They are separate functions rather than one generic one
-/// because each has to name its own section of `components`, and a generic version would have to
-/// be handed the section by the caller — which is the mistake: the caller knowing which section a
-/// `MaybeRef<Response>` lives in is how a reference to the wrong section becomes invisible.
-macro_rules! component_reader {
-    ($name:ident, $ty:ty, $section:ident, $variant:ident) => {
-        impl ResolvedDocument {
-            pub(crate) fn $name<'a>(&'a self, node: &'a MaybeRef<$ty>) -> Option<&'a $ty> {
-                match node {
-                    MaybeRef::Item(item) => Some(item),
-                    MaybeRef::Reference(reference) => {
-                        let name = self.component_target(reference, Section::$variant)?;
-                        match self
-                            .parsed
-                            .document
-                            .components
-                            .as_ref()?
-                            .$section
-                            .as_ref()?
-                            .get(name)?
-                        {
-                            MaybeRef::Item(item) => Some(item),
-                            // The stored target is the end of the chain, so this cannot be
-                            // another reference unless the chain looped — in which case there is
-                            // no item to read and the diagnostic for it was already recorded.
-                            MaybeRef::Reference(_) => None,
-                        }
-                    }
-                }
-            }
-        }
-    };
+/// The type of the node decides what a reference may address: one from a response's header to a
+/// parameter is a reference to nothing.
+fn item<'a, T: Referable>(document: &'a Document, node: &'a MaybeRef<T>) -> Option<&'a T> {
+    let mut node = node;
+    for _ in 0..MAX_CHAIN {
+        let reference = match node {
+            MaybeRef::Item(item) => return Some(item),
+            MaybeRef::Reference(reference) => reference,
+        };
+        let fragment = reference.target.as_deref()?.strip_prefix('#')?;
+        node = T::of(document.node(&JsonPointer::from_fragment(fragment)?)?)?;
+    }
+    None
 }
-
-component_reader!(response, Response, responses, Responses);
-component_reader!(parameter, Parameter, parameters, Parameters);
-component_reader!(header, Header, headers, Headers);
-component_reader!(request_body, RequestBody, request_bodies, RequestBodies);
-component_reader!(path_item, PathItem, path_items, PathItems);
-component_reader!(
-    security_scheme,
-    SecurityScheme,
-    security_schemes,
-    SecuritySchemes
-);
 
 /// Resolve every reference in the document.
 pub(crate) fn resolve(mut parsed: ParsedDocument, ctx: &mut Ctx) -> ResolvedDocument {
@@ -271,13 +232,11 @@ pub(crate) fn resolve(mut parsed: ParsedDocument, ctx: &mut Ctx) -> ResolvedDocu
     let discriminator_targets = discriminator_targets(&index, &parsed);
 
     let mut walk = Walk {
-        components: parsed.document.components.as_ref(),
-        targets: BTreeMap::new(),
+        document: &parsed.document,
         ctx,
         counts: &mut counts,
     };
-    walk.document(&parsed.document);
-    let component_targets = walk.targets;
+    walk.document();
 
     // Reported rather than consumed: how recursive a document is says something worth knowing about
     // it, but the cycles that *decide* anything are the ones in the generated type graph, and merging
@@ -292,7 +251,6 @@ pub(crate) fn resolve(mut parsed: ParsedDocument, ctx: &mut Ctx) -> ResolvedDocu
     ResolvedDocument {
         parsed,
         targets,
-        component_targets,
         materialized,
         discriminator_targets,
         #[cfg(any(feature = "harness", test))]
@@ -327,7 +285,8 @@ fn discriminator_targets(index: &Index, parsed: &ParsedDocument) -> BTreeMap<Str
             }
             // The two spellings OpenAPI allows: a `$ref`, and the bare name of a schema component.
             let id = match written.strip_prefix('#') {
-                Some(pointer) => index.addresses.get(pointer).copied(),
+                Some(fragment) => JsonPointer::from_fragment(fragment)
+                    .and_then(|pointer| index.addresses.get(&pointer.to_string()).copied()),
                 None => components.and_then(|schemas| schemas.get(written)).copied(),
             };
             if let Some(id) = id {
@@ -388,7 +347,7 @@ fn materialize(parsed: &mut ParsedDocument, ctx: &mut Ctx) -> Materialized {
             if !base.is_empty() || !fragment.starts_with('/') {
                 continue;
             }
-            let Some(pointer) = JsonPointer::parse(fragment) else {
+            let Some(pointer) = JsonPointer::from_fragment(fragment) else {
                 continue;
             };
             if known.contains(&pointer.to_string()) {
@@ -653,7 +612,7 @@ impl Index {
         // a diagnostic.
         if reason != Reason::External
             && let Some(fragment) = fragment_of(written)
-            && let Some(pointer) = JsonPointer::parse(fragment)
+            && let Some(pointer) = JsonPointer::from_fragment(fragment)
             && let Folded::One(id) = self.folded_get(&pointer.to_string().to_lowercase())
         {
             return Found::After(id, "it differs from a real address only in letter case");
@@ -686,7 +645,7 @@ impl Index {
             return within.ok_or(Reason::Unreadable);
         };
         if fragment.is_empty() || fragment.starts_with('/') {
-            let Some(pointer) = JsonPointer::parse(fragment) else {
+            let Some(pointer) = JsonPointer::from_fragment(fragment) else {
                 return Err(Reason::Unreadable);
             };
             // A pointer is read from the document root even inside a nested `$id` scope, unless
@@ -723,7 +682,7 @@ impl Index {
         let ("", Some(fragment)) = split(written) else {
             return None;
         };
-        let pointer = JsonPointer::parse(fragment).filter(|pointer| !pointer.is_root())?;
+        let pointer = JsonPointer::from_fragment(fragment).filter(|pointer| !pointer.is_root())?;
         let mut scope = store.address(at).clone();
         while !scope.is_root() {
             let declares = self.addresses.get(&scope.to_string()).is_some_and(
@@ -808,131 +767,43 @@ fn join(base: &JsonPointer, relative: &JsonPointer) -> JsonPointer {
     joined
 }
 
-/// The document walk that finds every reference to a component.
+/// The document walk that finds every reference to a node other than a schema.
 struct Walk<'a> {
-    components: Option<&'a Components>,
-    targets: BTreeMap<(Section, String), String>,
+    document: &'a Document,
     ctx: &'a mut Ctx,
     counts: &'a mut Counts,
 }
 
-/// The sections of `components` a document-level reference can address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Section {
-    Responses,
-    Parameters,
-    Headers,
-    RequestBodies,
-    Examples,
-    Links,
-    Callbacks,
-    PathItems,
-    SecuritySchemes,
-}
-
-impl Section {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Responses => "responses",
-            Self::Parameters => "parameters",
-            Self::Headers => "headers",
-            Self::RequestBodies => "requestBodies",
-            Self::Examples => "examples",
-            Self::Links => "links",
-            Self::Callbacks => "callbacks",
-            Self::PathItems => "pathItems",
-            Self::SecuritySchemes => "securitySchemes",
-        }
-    }
-}
-
-/// One step along a chain of component references.
-enum Step<'a> {
-    /// The section holds the named component, and it is a component rather than a reference.
-    Item,
-    /// It holds another reference, to this target.
-    Indirect(&'a str),
-    /// It holds nothing under that name.
-    Absent,
-}
-
 impl Walk<'_> {
-    /// Resolve one reference to a component, recording where the chain ends.
-    fn reference(&mut self, node: &Reference, section: Section, at: &JsonPointer) {
-        *self.counts = Counts {
-            component_references: self.counts.component_references + 1,
-            ..*self.counts
-        };
-        let Some(written) = node.target.as_deref() else {
-            return;
-        };
-        if self.targets.contains_key(&(section, written.to_owned())) {
-            return;
-        }
-        if let Some(name) = self.chase(written, section) {
-            self.targets.insert((section, written.to_owned()), name);
-        } else {
-            {
-                self.counts.dangling_components += 1;
-                self.ctx.report(Diagnostic::new(
-                    BreakageClass::DanglingRef,
-                    Action::Degrade,
-                    at.child("$ref"),
-                    format!(
-                        "`$ref` does not address a component under `#/components/{}`, so nothing \
-                         reads the node it stands for",
-                        section.name()
-                    ),
-                ));
-            }
-        }
-    }
-
-    /// Follow a chain of component references to the name at its end.
-    fn chase(&self, written: &str, section: Section) -> Option<String> {
-        let mut at = written.to_owned();
-        for _ in 0..MAX_CHAIN {
-            let name = component_name(&at, section)?;
-            match self.step(section, name) {
-                Step::Item => return Some(name.to_owned()),
-                Step::Indirect(next) => at = next.to_owned(),
-                Step::Absent => return None,
-            }
-        }
-        None
-    }
-
-    fn step(&self, section: Section, name: &str) -> Step<'_> {
-        let Some(components) = self.components else {
-            return Step::Absent;
-        };
-        match section {
-            Section::Responses => step(components.responses.as_ref(), name),
-            Section::Parameters => step(components.parameters.as_ref(), name),
-            Section::Headers => step(components.headers.as_ref(), name),
-            Section::RequestBodies => step(components.request_bodies.as_ref(), name),
-            Section::Examples => step(components.examples.as_ref(), name),
-            Section::Links => step(components.links.as_ref(), name),
-            Section::Callbacks => step(components.callbacks.as_ref(), name),
-            Section::PathItems => step(components.path_items.as_ref(), name),
-            Section::SecuritySchemes => step(components.security_schemes.as_ref(), name),
-        }
-    }
-
-    fn maybe_ref<T>(
+    /// Report a node that is a reference to nothing, or walk what it holds with `inner`.
+    fn maybe_ref<T: Referable>(
         &mut self,
         node: &MaybeRef<T>,
-        section: Section,
         at: &JsonPointer,
-        item: impl FnOnce(&mut Self, &T, &JsonPointer),
+        inner: impl FnOnce(&mut Self, &T, &JsonPointer),
     ) {
-        match node {
-            MaybeRef::Reference(reference) => self.reference(reference, section, at),
-            MaybeRef::Item(inner) => item(self, inner, at),
+        let reference = match node {
+            MaybeRef::Item(node) => return inner(self, node, at),
+            MaybeRef::Reference(reference) => reference,
+        };
+        self.counts.component_references += 1;
+        if reference.target.is_some() && item(self.document, node).is_none() {
+            self.counts.dangling_components += 1;
+            self.ctx.report(Diagnostic::new(
+                BreakageClass::DanglingRef,
+                Action::Degrade,
+                at.child("$ref"),
+                format!(
+                    "`$ref` addresses no {} in this document, so nothing reads the node it stands \
+                     for",
+                    T::NAME
+                ),
+            ));
         }
     }
 
-    fn document(&mut self, document: &Document) {
+    fn document(&mut self) {
+        let document = self.document;
         let root = JsonPointer::root();
         for (section, items) in [
             ("paths", document.paths.as_ref().map(|paths| &paths.items)),
@@ -941,7 +812,7 @@ impl Walk<'_> {
             let at = root.child(section);
             for (key, item) in items.into_iter().flatten() {
                 let at = at.child(key.clone());
-                self.maybe_ref(item, Section::PathItems, &at, Self::path_item);
+                self.maybe_ref(item, &at, Self::path_item);
             }
         }
         if let Some(components) = document.components.as_ref() {
@@ -953,39 +824,39 @@ impl Walk<'_> {
         let at = JsonPointer::root().child("components");
         for (name, item) in components.responses.iter().flatten() {
             let at = at.child("responses").child(name.clone());
-            self.maybe_ref(item, Section::Responses, &at, Self::response);
+            self.maybe_ref(item, &at, Self::response);
         }
         for (name, item) in components.parameters.iter().flatten() {
             let at = at.child("parameters").child(name.clone());
-            self.maybe_ref(item, Section::Parameters, &at, Self::parameter);
+            self.maybe_ref(item, &at, Self::parameter);
         }
         for (name, item) in components.headers.iter().flatten() {
             let at = at.child("headers").child(name.clone());
-            self.maybe_ref(item, Section::Headers, &at, Self::header);
+            self.maybe_ref(item, &at, Self::header);
         }
         for (name, item) in components.request_bodies.iter().flatten() {
             let at = at.child("requestBodies").child(name.clone());
-            self.maybe_ref(item, Section::RequestBodies, &at, Self::request_body);
+            self.maybe_ref(item, &at, Self::request_body);
         }
         for (name, item) in components.callbacks.iter().flatten() {
             let at = at.child("callbacks").child(name.clone());
-            self.maybe_ref(item, Section::Callbacks, &at, Self::callback);
+            self.maybe_ref(item, &at, Self::callback);
         }
         for (name, item) in components.path_items.iter().flatten() {
             let at = at.child("pathItems").child(name.clone());
-            self.maybe_ref(item, Section::PathItems, &at, Self::path_item);
+            self.maybe_ref(item, &at, Self::path_item);
         }
         for (name, item) in components.examples.iter().flatten() {
             let at = at.child("examples").child(name.clone());
-            self.maybe_ref(item, Section::Examples, &at, |_, _, _| {});
+            self.maybe_ref(item, &at, |_, _, _| {});
         }
         for (name, item) in components.links.iter().flatten() {
             let at = at.child("links").child(name.clone());
-            self.maybe_ref(item, Section::Links, &at, |_, _, _| {});
+            self.maybe_ref(item, &at, |_, _, _| {});
         }
         for (name, item) in components.security_schemes.iter().flatten() {
             let at = at.child("securitySchemes").child(name.clone());
-            self.maybe_ref(item, Section::SecuritySchemes, &at, |_, _, _| {});
+            self.maybe_ref(item, &at, |_, _, _| {});
         }
     }
 
@@ -1000,7 +871,7 @@ impl Walk<'_> {
         self.parameters(operation.parameters.as_deref(), at);
         if let Some(body) = &operation.request_body {
             let at = at.child("requestBody");
-            self.maybe_ref(body, Section::RequestBodies, &at, Self::request_body);
+            self.maybe_ref(body, &at, Self::request_body);
         }
         if let Some(responses) = &operation.responses {
             let at = at.child("responses");
@@ -1011,12 +882,12 @@ impl Walk<'_> {
                 .chain(responses.default.as_ref().map(|it| ("default", it)))
             {
                 let at = at.child(status);
-                self.maybe_ref(response, Section::Responses, &at, Self::response);
+                self.maybe_ref(response, &at, Self::response);
             }
         }
         for (name, callback) in operation.callbacks.iter().flatten() {
             let at = at.child("callbacks").child(name.clone());
-            self.maybe_ref(callback, Section::Callbacks, &at, Self::callback);
+            self.maybe_ref(callback, &at, Self::callback);
         }
     }
 
@@ -1024,7 +895,7 @@ impl Walk<'_> {
         let at = at.child("parameters");
         for (index, parameter) in parameters.into_iter().flatten().enumerate() {
             let at = at.child(index.to_string());
-            self.maybe_ref(parameter, Section::Parameters, &at, Self::parameter);
+            self.maybe_ref(parameter, &at, Self::parameter);
         }
         self.repeated_parameters(parameters.unwrap_or_default(), &at);
     }
@@ -1072,21 +943,11 @@ impl Walk<'_> {
         }
     }
 
-    /// A parameter's name and location, through the component the walk resolved its reference to;
+    /// A parameter's name and location, through its reference;
     /// `None` for one that has no name, or whose reference addresses no parameter, which is
     /// reported where it is read.
     fn identity<'p>(&'p self, parameter: &'p MaybeRef<Parameter>) -> Option<(&'p str, &'p str)> {
-        let parameter = match parameter {
-            MaybeRef::Item(parameter) => parameter,
-            MaybeRef::Reference(reference) => {
-                let written = reference.target.clone()?;
-                let name = self.targets.get(&(Section::Parameters, written))?;
-                match self.components?.parameters.as_ref()?.get(name)? {
-                    MaybeRef::Item(parameter) => parameter,
-                    MaybeRef::Reference(_) => return None,
-                }
-            }
-        };
+        let parameter = item(self.document, parameter)?;
         let name = parameter.name.as_deref().filter(|name| !name.is_empty())?;
         Some((name, parameter.location.as_deref()?))
     }
@@ -1110,14 +971,14 @@ impl Walk<'_> {
         self.content(response.content.as_ref(), at);
         for (name, link) in response.links.iter().flatten() {
             let at = at.child("links").child(name.clone());
-            self.maybe_ref(link, Section::Links, &at, |_, _, _| {});
+            self.maybe_ref(link, &at, |_, _, _| {});
         }
     }
 
     fn callback(&mut self, callback: &Callback, at: &JsonPointer) {
         for (expression, item) in &callback.expressions {
             let at = at.child(expression.clone());
-            self.maybe_ref(item, Section::PathItems, &at, Self::path_item);
+            self.maybe_ref(item, &at, Self::path_item);
         }
     }
 
@@ -1125,7 +986,7 @@ impl Walk<'_> {
         let at = at.child("headers");
         for (name, header) in headers.into_iter().flatten() {
             let at = at.child(name.clone());
-            self.maybe_ref(header, Section::Headers, &at, Self::header);
+            self.maybe_ref(header, &at, Self::header);
         }
     }
 
@@ -1137,7 +998,7 @@ impl Walk<'_> {
         let at = at.child("examples");
         for (name, example) in examples.into_iter().flatten() {
             let at = at.child(name.clone());
-            self.maybe_ref(example, Section::Examples, &at, |_, _, _| {});
+            self.maybe_ref(example, &at, |_, _, _| {});
         }
     }
 
@@ -1152,37 +1013,6 @@ impl Walk<'_> {
             }
         }
     }
-}
-
-/// Whether a section holds this name, and whether what it holds is another reference.
-fn step<'a, T>(section: Option<&'a BTreeMap<String, MaybeRef<T>>>, name: &str) -> Step<'a> {
-    match section.and_then(|entries| entries.get(name)) {
-        Some(MaybeRef::Item(_)) => Step::Item,
-        Some(MaybeRef::Reference(reference)) => match reference.target.as_deref() {
-            Some(target) => Step::Indirect(target),
-            None => Step::Absent,
-        },
-        None => Step::Absent,
-    }
-}
-
-/// The component name a document-level reference addresses, if it addresses one at all.
-///
-/// Document-level references are `#/components/{section}/{name}` and nothing else: unlike a
-/// schema, a Response Object has no addressable interior, so a pointer into one is not a
-/// reference progeny can honour.
-fn component_name(written: &str, section: Section) -> Option<&str> {
-    let fragment = written.strip_prefix("#")?;
-    let mut tokens = fragment.strip_prefix('/')?.split('/');
-    if tokens.next()? != "components" || tokens.next()? != section.name() {
-        return None;
-    }
-    let name = tokens.next()?;
-    // A deeper pointer addresses something inside a component, which has no meaning here.
-    if tokens.next().is_some() {
-        return None;
-    }
-    Some(name)
 }
 
 #[cfg(test)]
@@ -1580,11 +1410,75 @@ mod tests {
             .get("200")
             .ok_or_eyre("test fixture should contain this value")?;
         assert_eq!(
-            resolved
-                .response(arm)
-                .and_then(|it| it.description.as_deref()),
+            resolved.item(arm).and_then(|it| it.description.as_deref()),
             Some("the real one")
         );
+    }
+
+    /// `swagger-cli bundle` writes a shared node where it is first used and references that place
+    /// from the others, with the braces of a path percent-encoded.
+    #[test_util::test]
+    fn a_node_is_referenced_at_the_place_it_was_first_used() {
+        let content = json!({"application/json": {"schema": {"type": "string"}}});
+        let first = json!({
+            "parameters": [{"name": "id", "in": "path", "required": true}],
+            "post": {
+                "parameters": [{"name": "q", "in": "query"}],
+                "requestBody": {"content": content},
+                "responses": {
+                    "200": {"description": "d", "headers": {"X-A": {"schema": {}}}},
+                    "default": {"description": "e"},
+                },
+                "callbacks": {"done": {"{$url}": {"get": {"responses": {}}}}},
+            },
+        });
+        let at = |rest: &str| json!({"$ref": format!("#/paths/~1a~1%7Bid%7D{rest}")});
+        let second = json!({
+            "parameters": [at("/parameters/0")],
+            "post": {
+                "parameters": [at("/post/parameters/0")],
+                "requestBody": at("/post/requestBody"),
+                "responses": {
+                    "200": at("/post/responses/200"),
+                    "201": {
+                        "description": "d",
+                        "headers": {"X-B": at("/post/responses/200/headers/X-A")},
+                    },
+                    "default": at("/post/responses/default"),
+                },
+                "callbacks": {"done": at("/post/callbacks/done")},
+            },
+        });
+        let (resolved, diagnostics) = resolve_document(json!({
+            "openapi": "3.1.0",
+            "paths": {"/a/{id}": first, "/b/{id}": second, "/c/{id}": at("")},
+        }))?;
+        assert_eq!(diagnostics, []);
+        assert_eq!(resolved.counts().component_references, 8);
+
+        let (resolved, _) = resolve_document(json!({
+            "openapi": "3.1.0",
+            "paths": {
+                "/a/{id}": first,
+                "/b": at("/post"),
+                "/c": at("/post/responses/200"),
+                "/d": at("/post/parameters/7"),
+            },
+        }))?;
+        assert_eq!(resolved.counts().dangling_components, 3);
+    }
+
+    /// A name with characters a URI cannot hold is referenced with them percent-encoded.
+    #[test_util::test]
+    fn a_schema_reference_is_percent_decoded() {
+        let (resolved, diagnostics) = resolve_document(with_schemas(json!({
+            "Page<User>": {"type": "object"},
+            "Foo Bar": {"type": "object"},
+            "A": {"$ref": "#/components/schemas/Page%3CUser%3E"},
+            "B": {"$ref": "#/components/schemas/Foo%20Bar"},
+        })))?;
+        assert_eq!(diagnostics, []);
+        assert_eq!(resolved.counts().resolved, 2);
     }
 
     #[test_util::test]
@@ -1597,16 +1491,13 @@ mod tests {
         }))?;
         assert_eq!(resolved.counts().dangling_components, 1);
         assert_eq!(diagnostics.len(), 1);
-        assert!(diagnostics[0].detail().contains("#/components/responses"));
+        assert!(diagnostics[0].detail().contains("no response"));
     }
 
     #[test_util::test]
     fn one_reference_string_used_from_two_sections_is_two_questions() {
-        // The same `$ref` string, read as a parameter (legal) and as a response header (a
-        // different section). Registering the string once, unkeyed by section, suppressed the
-        // header side's dangling diagnostic — and with a same-named entry under
-        // `components.headers` the header read silently answered with the *wrong section's*
-        // node.
+        // The same `$ref` string, read as a parameter, which it names, and as a response header,
+        // which it does not, although `components.headers` has an entry of that name.
         let (resolved, diagnostics) = resolve_document(json!({
             "openapi": "3.1.0",
             "paths": {
@@ -1631,7 +1522,7 @@ mod tests {
         assert!(
             diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.detail().contains("#/components/headers")),
+                .any(|diagnostic| diagnostic.detail().contains("no header")),
             "{diagnostics:?}"
         );
     }

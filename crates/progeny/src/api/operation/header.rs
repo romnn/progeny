@@ -58,7 +58,7 @@ impl Build<'_> {
                 continue;
             }
             // A dangling reference was reported where it was resolved, and claims no name.
-            let Some(header) = self.resolved.header(node) else {
+            let Some(header) = self.resolved.item(node) else {
                 continue;
             };
             // Never repaired into a name that is one: that would be a different header.

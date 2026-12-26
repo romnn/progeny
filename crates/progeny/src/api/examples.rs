@@ -75,7 +75,7 @@ impl Check<'_> {
             .into_iter()
             .flatten()
         {
-            let Some(item) = self.resolved.path_item(item) else {
+            let Some(item) = self.resolved.item(item) else {
                 continue;
             };
             self.path_item(item, &at.child(route.clone()), ctx);
@@ -90,7 +90,7 @@ impl Check<'_> {
 
     fn operation(&self, operation: &Operation, at: &JsonPointer, ctx: &mut Ctx) {
         if let Some(node) = &operation.request_body
-            && let Some(body) = self.resolved.request_body(node)
+            && let Some(body) = self.resolved.item(node)
         {
             self.content(body.content.as_ref(), &at.child("requestBody"), ctx);
         }
@@ -99,7 +99,7 @@ impl Check<'_> {
         };
         let at = at.child("responses");
         for (status, node) in &responses.statuses {
-            if let Some(response) = self.resolved.response(node) {
+            if let Some(response) = self.resolved.item(node) {
                 self.content(response.content.as_ref(), &at.child(status.clone()), ctx);
             }
         }

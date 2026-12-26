@@ -826,7 +826,7 @@ impl Upgrade<'_> {
                         .iter()
                         .fold(component_schemas(), |at, token| at.child(token));
                     if let Value::Object(map) = value {
-                        map.insert("$ref".to_owned(), Value::String(format!("#{rewritten}")));
+                        map.insert("$ref".to_owned(), Value::String(rewritten.to_reference()));
                     }
                 }
                 _ => {
@@ -939,7 +939,7 @@ impl Upgrade<'_> {
         let mapping = descendants
             .iter()
             .map(|name| {
-                let target = format!("#{}", component_schemas().child(name.clone()));
+                let target = component_schemas().child(name.clone()).to_reference();
                 (name.clone(), Value::String(target))
             })
             .collect();
@@ -1076,9 +1076,7 @@ fn descendants(schemas: &Map<String, Value>, base: &str) -> Vec<String> {
                 .into_iter()
                 .flatten()
                 .filter_map(|branch| branch.get("$ref")?.as_str())
-                // The rewritten spelling is a pointer already, and decoding it again would read
-                // a definition named `A%20B` as `A B`.
-                .filter_map(|reference| JsonPointer::parse(reference.strip_prefix('#')?))
+                .filter_map(local_pointer)
                 .any(|pointer| match pointer.tokens() {
                     [components, section, parent]
                         if components == "components" && section == "schemas" =>
@@ -1230,41 +1228,10 @@ fn component_schemas() -> JsonPointer {
     JsonPointer::root().child("components").child("schemas")
 }
 
-/// The position a reference names in this document, read as RFC 6901 §6 says: the fragment's
-/// percent-encoding is decoded before its pointer is.
-///
-/// `None` for a reference into another document, and for one that is not a JSON Pointer.
+/// The position a reference names in this document, or `None` for a reference into another one and
+/// for one that is not a JSON Pointer.
 fn local_pointer(reference: &str) -> Option<JsonPointer> {
-    let fragment = reference.strip_prefix('#')?;
-    JsonPointer::parse(&percent_decoded(fragment)?)
-}
-
-/// `text` with each `%` escape replaced by the byte it stands for, when the result is UTF-8.
-fn percent_decoded(text: &str) -> Option<String> {
-    let mut bytes = Vec::with_capacity(text.len());
-    let mut rest = text.as_bytes();
-    while let Some((&first, tail)) = rest.split_first() {
-        let escaped = match tail {
-            [high, low, ..] if first == b'%' => hex(*high)
-                .zip(hex(*low))
-                .map(|(high, low)| (high << 4) | low),
-            _ => None,
-        };
-        if let Some(byte) = escaped {
-            bytes.push(byte);
-            rest = tail.get(2..).unwrap_or_default();
-        } else {
-            bytes.push(first);
-            rest = tail;
-        }
-    }
-    String::from_utf8(bytes).ok()
-}
-
-fn hex(digit: u8) -> Option<u8> {
-    char::from(digit)
-        .to_digit(16)
-        .and_then(|value| u8::try_from(value).ok())
+    JsonPointer::from_fragment(reference.strip_prefix('#')?)
 }
 
 #[cfg(test)]
@@ -1431,9 +1398,9 @@ mod tests {
     }
 
     /// A definition named `A%20B` is referenced as `#/definitions/A%2520B`, and its rewritten
-    /// reference names it as it is spelled, which is not `A B`.
+    /// reference still names it, and not `A B`.
     #[test_util::test]
-    fn a_rewritten_reference_is_not_decoded_twice() {
+    fn a_rewritten_reference_is_encoded_again() {
         let (converted, diagnostics) = upgraded(json!({
             "swagger": "2.0",
             "paths": {},
@@ -1446,7 +1413,7 @@ mod tests {
         let schemas = &converted["components"]["schemas"];
         assert_eq!(
             schemas["Child"]["allOf"][0],
-            json!({"$ref": "#/components/schemas/A%20B"})
+            json!({"$ref": "#/components/schemas/A%2520B"})
         );
         // `Child` extends `A%20B`, so `A B` has no descendant to map.
         assert_eq!(

@@ -50,13 +50,13 @@ pub(super) fn run(
         }
     };
     let parameter_keys = |node: &MaybeRef<Parameter>| {
-        resolved.parameter(node).map_or_else(Vec::new, |parameter| {
+        resolved.item(node).map_or_else(Vec::new, |parameter| {
             value_keys(resolved, parameter.schema, parameter.content.as_ref())
         })
     };
     // A header's value is read the way a parameter's is.
     let header_keys = |node: &MaybeRef<Header>| {
-        resolved.header(node).map_or_else(Vec::new, |header| {
+        resolved.item(node).map_or_else(Vec::new, |header| {
             value_keys(resolved, header.schema, header.content.as_ref())
         })
     };
@@ -71,7 +71,7 @@ pub(super) fn run(
         .into_iter()
         .flatten();
     for (_, item) in items {
-        let Some(item) = resolved.path_item(item) else {
+        let Some(item) = resolved.item(item) else {
             continue;
         };
         for node in item.parameters.iter().flatten() {
@@ -90,7 +90,7 @@ pub(super) fn run(
             // A multipart body carries its own form where it has one, and the type the other
             // media types send is reached only where something else reaches it.
             if let Some(node) = &operation.request_body
-                && let Some(body) = resolved.request_body(node)
+                && let Some(body) = resolved.item(node)
             {
                 for (media_type, entry) in body.content.iter().flatten() {
                     let Some(id) = entry.schema else { continue };
@@ -112,7 +112,7 @@ pub(super) fn run(
                     .chain(responses.default.as_ref())
             });
             for node in arms {
-                let Some(response) = resolved.response(node) else {
+                let Some(response) = resolved.item(node) else {
                     continue;
                 };
                 for key in content_keys(resolved, response.content.as_ref(), true) {
