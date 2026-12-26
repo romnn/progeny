@@ -12,21 +12,62 @@
 //! rebuilt from the wire — an array split or repeated, an object rebuilt from `deepObject` or a
 //! flat `form` spelling — and every compound below that level was written as one JSON text, which
 //! is read once as [`Reading::Spelled`].
+//! The exception is an object within a `deepObject`, whose members go on in brackets.
 //!
 //! Aliases, newtypes and flattened unions add no level, so the plan follows them by name, and a
 //! name it meets again on the same path is a cycle, which reads as [`Reading::Spelled`].
 
-use crate::api::{PartKind, PartSpec};
+use crate::api::{FormSpec, PartKind, PartSpec, Style};
 use crate::contract::{
     Capture, ContractKind, Contracts, FieldContract, TypeContract, TypeIndex, TypeRef,
 };
 
+/// Which compounds the wire spells out, so that they arrive rebuilt rather than as JSON text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Levels {
+    /// So many within each other, lists and objects alike.
+    Counted(u8),
+    /// Every object, however deep, and no list: the brackets of a `deepObject`.
+    Brackets,
+}
+
 /// The compound levels a parameter rebuilds from the wire: its own.
-const PARAMETER_LEVELS: u8 = 1;
+const PARAMETER_LEVELS: Levels = Levels::Counted(1);
 
 /// The compound levels a form or multipart body rebuilds from the wire: the body's own object,
 /// and each declared member's own level.
-const BODY_LEVELS: u8 = 2;
+const BODY_LEVELS: Levels = Levels::Counted(2);
+
+/// What is left of [`BODY_LEVELS`] for a member.
+const MEMBER_LEVELS: Levels = Levels::Counted(1);
+
+impl Levels {
+    /// What is left within a list, when one arrives as a list.
+    fn in_list(self) -> Option<Self> {
+        match self {
+            Self::Counted(levels) => levels.checked_sub(1).map(Self::Counted),
+            Self::Brackets => None,
+        }
+    }
+
+    /// What is left within an object, when one arrives as an object.
+    fn in_object(self) -> Option<Self> {
+        match self {
+            Self::Counted(levels) => levels.checked_sub(1).map(Self::Counted),
+            Self::Brackets => Some(Self::Brackets),
+        }
+    }
+
+    /// The names that can still lead back to themselves once a level was consumed.
+    ///
+    /// Counted levels run out, and brackets do not.
+    fn kept(self, path: &[TypeIndex]) -> &[TypeIndex] {
+        match self {
+            Self::Counted(_) => &[],
+            Self::Brackets => path,
+        }
+    }
+}
 
 /// How the generated server reads one position's text back into the value the description types.
 ///
@@ -67,8 +108,13 @@ pub(crate) struct MemberReading {
 ///
 /// A parameter declared with a JSON `content` is not one of these: its text is parsed as JSON
 /// before the plan runs, so it reads [`Reading::Keep`].
-pub(crate) fn parameter(ty: &TypeRef, contracts: &Contracts) -> Reading {
-    Plan { contracts }.of(ty, PARAMETER_LEVELS, &[])
+pub(crate) fn parameter(ty: &TypeRef, style: Style, contracts: &Contracts) -> Reading {
+    let levels = if style == Style::DeepObject {
+        Levels::Brackets
+    } else {
+        PARAMETER_LEVELS
+    };
+    Plan { contracts }.of(ty, levels, &[])
 }
 
 /// The plan for an `application/x-www-form-urlencoded` body of type `ty`.
@@ -76,8 +122,28 @@ pub(crate) fn parameter(ty: &TypeRef, contracts: &Contracts) -> Reading {
 /// A captured member has no row in the form table, and the client writes it as the query rule's
 /// default — one raw occurrence per element of a list, the JSON text of an object — so it reads by
 /// its value type at a member's level, exactly as a declared member does.
-pub(crate) fn form(ty: &TypeRef, contracts: &Contracts) -> Reading {
-    Plan { contracts }.body(ty, Arrival::Rebuilt(BODY_LEVELS - 1))
+/// A declared member whose row in `specs` is a `deepObject` reads like such a parameter.
+pub(crate) fn form(ty: &TypeRef, specs: &[FormSpec], contracts: &Contracts) -> Reading {
+    let plan = Plan { contracts };
+    let mut reading = plan.body(ty, Arrival::Rebuilt(MEMBER_LEVELS));
+    if let Reading::Object { members, .. } = &mut reading
+        && let TypeRef::Named(index) = ty
+        && let Some(ContractKind::Struct { fields }) = plan.kind(*index)
+    {
+        for field in fields {
+            let is_deep = specs
+                .iter()
+                .any(|spec| spec.wire_name == field.wire_name && spec.style == Style::DeepObject);
+            if is_deep
+                && let Some(member) = members
+                    .iter_mut()
+                    .find(|member| member.wire_name == field.wire_name)
+            {
+                member.reading = plan.of(&field.ty, Levels::Brackets, &[]);
+            }
+        }
+    }
+    reading
 }
 
 /// The plan for a `multipart/form-data` body of type `ty`, whose declared members' parts are
@@ -111,9 +177,9 @@ pub(crate) fn multipart(ty: &TypeRef, parts: &[PartSpec], contracts: &Contracts)
 /// How a member that no row describes reaches the reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Arrival {
-    /// Rebuilt from the wire like a declared member, with this many compound levels left to read
+    /// Rebuilt from the wire like a declared member, with these compound levels left to read
     /// structurally.
-    Rebuilt(u8),
+    Rebuilt(Levels),
     /// As a multipart member without a row.
     ///
     /// The client writes a compound one as a single JSON part of the whole value, and a foreign
@@ -175,7 +241,7 @@ impl Plan<'_> {
                     Some(ContractKind::Struct { fields }) => {
                         path.push(*index);
                         return self
-                            .struct_rows(fields, Arrival::Rebuilt(BODY_LEVELS - 1), captured, &path)
+                            .struct_rows(fields, Arrival::Rebuilt(MEMBER_LEVELS), captured, &path)
                             .into_reading();
                     }
                     Some(
@@ -189,7 +255,7 @@ impl Plan<'_> {
                 TypeRef::Map(element) => {
                     return Reading::Object {
                         members: Vec::new(),
-                        others: Box::new(self.arrived(element, captured)),
+                        others: Box::new(self.arrived(element, captured, &path)),
                     };
                 }
                 _ => break,
@@ -198,11 +264,11 @@ impl Plan<'_> {
         self.of(ty, BODY_LEVELS, &[])
     }
 
-    /// The plan for a member that reaches the reader by `arrival`.
-    fn arrived(&self, ty: &TypeRef, arrival: Arrival) -> Reading {
+    /// The plan for a member that reaches the reader by `arrival`, in an object `path` led to.
+    fn arrived(&self, ty: &TypeRef, arrival: Arrival, path: &[TypeIndex]) -> Reading {
         match arrival {
-            Arrival::Rebuilt(levels) => self.of(ty, levels, &[]),
-            Arrival::Whole => match self.of(ty, 1, &[]) {
+            Arrival::Rebuilt(levels) => self.of(ty, levels, levels.kept(path)),
+            Arrival::Whole => match self.of(ty, MEMBER_LEVELS, &[]) {
                 compound @ (Reading::Items(_) | Reading::Tuple(_) | Reading::Object { .. }) => {
                     Reading::Whole(Box::new(compound))
                 }
@@ -211,9 +277,9 @@ impl Plan<'_> {
         }
     }
 
-    /// The plan for a value of type `ty` at a position with `levels` compound levels left to read
-    /// structurally, having followed the names on `path` to get here without consuming one.
-    fn of(&self, ty: &TypeRef, levels: u8, path: &[TypeIndex]) -> Reading {
+    /// The plan for a value of type `ty` at a position with `levels` left to read structurally,
+    /// having followed the names on `path` to get here without consuming one.
+    fn of(&self, ty: &TypeRef, levels: Levels, path: &[TypeIndex]) -> Reading {
         match ty {
             // Transparent: these say nothing about what the wire carries
             TypeRef::Option(inner) | TypeRef::Presence(inner) | TypeRef::Boxed(inner) => {
@@ -225,20 +291,23 @@ impl Plan<'_> {
                 Reading::Spelled
             }
             // Compounds, each consuming one level
-            TypeRef::Vec(element) | TypeRef::Array(element, _) => compound(levels, |inner| {
-                Reading::Items(Box::new(self.of(element, inner, &[])))
-            }),
+            TypeRef::Vec(element) | TypeRef::Array(element, _) => {
+                compound(levels.in_list(), |inner| {
+                    Reading::Items(Box::new(self.of(element, inner, &[])))
+                })
+            }
             TypeRef::Tuple(items) => self.tuple(items, levels),
-            TypeRef::Map(element) => compound(levels, |inner| Reading::Object {
+            TypeRef::Map(element) => compound(levels.in_object(), |inner| Reading::Object {
                 members: Vec::new(),
-                others: Box::new(self.of(element, inner, &[])),
+                others: Box::new(self.of(element, inner, inner.kept(path))),
             }),
             TypeRef::Named(index) => self.named(*index, levels, path),
         }
     }
 
-    fn named(&self, index: TypeIndex, levels: u8, path: &[TypeIndex]) -> Reading {
-        // A name met again before any level was consumed only ever names itself.
+    fn named(&self, index: TypeIndex, levels: Levels, path: &[TypeIndex]) -> Reading {
+        // A name met again before any level was consumed only ever names itself, and one met again
+        // within brackets would go on forever.
         if path.contains(&index) {
             return Reading::Spelled;
         }
@@ -251,25 +320,41 @@ impl Plan<'_> {
                 self.of(inner, levels, &extended(path, index))
             }
             ContractKind::Tuple { items } => self.tuple(items, levels),
-            ContractKind::Struct { fields } => compound(levels, |inner| {
+            ContractKind::Struct { fields } => compound(levels.in_object(), |inner| {
                 self.struct_rows(
                     fields,
                     Arrival::Rebuilt(inner),
                     Arrival::Rebuilt(inner),
-                    &[index],
+                    &extended(inner.kept(path), index),
                 )
                 .into_reading()
             }),
-            // A union's text could be any of its branches, so it is the ambiguous leaf.
-            ContractKind::Enum { .. }
-            | ContractKind::TaggedEnum { .. }
+            // Where every branch keeps its text, one value or each of a list, so does the union.
+            ContractKind::Enum { variants, .. } => {
+                let path = extended(path, index);
+                let keeps_text =
+                    variants
+                        .iter()
+                        .all(|variant| match self.of(&variant.ty, levels, &path) {
+                            Reading::Items(row) => *row == Reading::Keep,
+                            reading => reading == Reading::Keep,
+                        });
+                if keeps_text {
+                    Reading::Keep
+                } else {
+                    Reading::Spelled
+                }
+            }
+            // The text of the others could be any of their branches, so they are the ambiguous
+            // leaf.
+            ContractKind::TaggedEnum { .. }
             | ContractKind::CarriedTagEnum { .. }
             | ContractKind::KeyedEnum { .. } => Reading::Spelled,
         }
     }
 
-    fn tuple(&self, items: &[TypeRef], levels: u8) -> Reading {
-        compound(levels, |inner| {
+    fn tuple(&self, items: &[TypeRef], levels: Levels) -> Reading {
+        compound(levels.in_list(), |inner| {
             Reading::Tuple(items.iter().map(|item| self.of(item, inner, &[])).collect())
         })
     }
@@ -292,7 +377,7 @@ impl Plan<'_> {
                 .filter(|field| !field.is_capture())
                 .map(|field| MemberReading {
                     wire_name: field.wire_name.clone(),
-                    reading: self.arrived(&field.ty, declared),
+                    reading: self.arrived(&field.ty, declared, path),
                 })
                 .collect(),
             others: None,
@@ -305,7 +390,7 @@ impl Plan<'_> {
             // nothing: either way, the map's value type.
             Some(Capture::Declared | Capture::Undeclared) | None => {
                 rows.others = Some(match strip(&capture.ty) {
-                    TypeRef::Map(element) => self.arrived(element, captured),
+                    TypeRef::Map(element) => self.arrived(element, captured, path),
                     _ => Reading::Spelled,
                 });
             }
@@ -417,7 +502,7 @@ impl Plan<'_> {
         match strip(ty) {
             TypeRef::Map(element) => Some(Rows {
                 members: Vec::new(),
-                others: Some(self.arrived(element, arrival)),
+                others: Some(self.arrived(element, arrival, path)),
             }),
             TypeRef::Value => Some(Rows {
                 members: Vec::new(),
@@ -457,13 +542,10 @@ fn extended(path: &[TypeIndex], index: TypeIndex) -> Vec<TypeIndex> {
     extended
 }
 
-/// A compound's plan when a level is left for it, and [`Reading::Spelled`] once the client wrote
+/// A compound's plan with what is left `within` it, and [`Reading::Spelled`] once the client wrote
 /// it as one JSON text.
-fn compound(levels: u8, build: impl FnOnce(u8) -> Reading) -> Reading {
-    match levels.checked_sub(1) {
-        Some(inner) => build(inner),
-        None => Reading::Spelled,
-    }
+fn compound(within: Option<Levels>, build: impl FnOnce(Levels) -> Reading) -> Reading {
+    within.map_or(Reading::Spelled, build)
 }
 
 /// The one reading every candidate agrees on, if there are candidates and they all agree.
@@ -782,6 +864,56 @@ mod tests {
                 Reading::Spelled,
             )
         );
+    }
+
+    /// Every object within a `deepObject` arrives rebuilt, a list as its JSON text, and a type
+    /// that contains itself ends where it is met again.
+    #[test_util::test]
+    fn an_object_within_brackets_reads_its_own_members() {
+        let schemas = json!({
+            "Node": {"type": "object", "properties": {
+                "label": {"type": "string"},
+                "ids": {"type": "array", "items": {"type": "string"}},
+                "next": {"$ref": "#/components/schemas/Node"},
+            }},
+        });
+        let reading = parameter_reading_in(
+            &json!({
+                "name": "p", "in": "query", "style": "deepObject",
+                "schema": {"type": "object", "properties": {
+                    "node": {"$ref": "#/components/schemas/Node"},
+                }},
+            }),
+            &schemas,
+        )?;
+        let read = |members| object(members, Reading::Spelled);
+        assert_eq!(
+            reading,
+            read(vec![row(
+                "node",
+                read(vec![
+                    row("ids", Reading::Spelled),
+                    row("label", Reading::Keep),
+                    row("next", Reading::Spelled),
+                ]),
+            )])
+        );
+    }
+
+    /// `5` is a string where every branch is one, on its own or in a list.
+    #[test_util::test]
+    fn a_union_of_texts_keeps_its_text() {
+        let of = |items: &str| {
+            parameter_reading(&json!({
+                "name": "p", "in": "query",
+                "schema": {"oneOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"type": items}},
+                ]},
+            }))
+        };
+        assert_eq!(of("string")?, Reading::Keep);
+        assert_eq!(of("integer")?, Reading::Spelled);
     }
 
     /// A flattened union that dispatches on a tag member keeps the tag's text, even where its

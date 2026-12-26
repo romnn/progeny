@@ -1035,6 +1035,7 @@ fn handler_fn(operation: &OperationContract, config: &Config) -> TokenStream {
                     }
                 }
                 Location::Query => {
+                    let array = option_tokens(param.style.shape().array());
                     let reserved = param.style.allow_reserved();
                     quote! {
                         ::std::result::Result::<_, ::std::convert::Infallible>::Ok(
@@ -1180,9 +1181,7 @@ fn body_extraction(
             // so the seam converts — or the generated crate does not compile.
             let read = match config.formats.bytes {
                 crate::config::BytesRepr::Bytes => quote! {
-                    support::byte_body(incoming)
-                        .await
-                        .map(|body| body.map(::bytes::Bytes::from))
+                    support::byte_body(incoming).await.map(::bytes::Bytes::from)
                 },
                 crate::config::BytesRepr::Vec => quote! { support::byte_body(incoming).await },
             };
@@ -1241,6 +1240,14 @@ fn body_extraction(
                 return api.on_rejection(&context, rejection);
             }
         };
+    }
+}
+
+/// A flag that can be undecided, as the shipped style rows hold it.
+pub(super) fn option_tokens(flag: Option<bool>) -> TokenStream {
+    match flag {
+        Some(flag) => quote! { ::std::option::Option::Some(#flag) },
+        None => quote! { ::std::option::Option::None },
     }
 }
 

@@ -40,6 +40,10 @@ struct Seen {
     photo_label: Option<support::Presence<String>>,
     attachment_upload: Option<support::Upload>,
     attachment_text: Option<String>,
+    /// The query of the last search, as JSON.
+    search: Option<serde_json::Value>,
+    /// The form of the last saved search, as JSON.
+    saved_search: Option<serde_json::Value>,
     /// Every reply handler that ran, in order, with what it was handed.
     replies: Vec<String>,
 }
@@ -463,6 +467,29 @@ impl server::Api for Double {
         }
     }
 
+    async fn search_pets(
+        &self,
+        _context: (),
+        query: server::SearchPetsQuery,
+    ) -> server::SearchPetsResponse {
+        let query = serde_json::json!({"tag": query.tag, "filter": query.filter});
+        self.record(|seen| seen.search = Some(query));
+        server::SearchPetsResponse::NoContent {
+            headers: Default::default(),
+        }
+    }
+
+    async fn save_search(
+        &self,
+        _context: (),
+        body: types::SavedSearch,
+    ) -> server::SaveSearchResponse {
+        self.record(|seen| seen.saved_search = Some(serde_json::json!(body)));
+        server::SaveSearchResponse::NoContent {
+            headers: Default::default(),
+        }
+    }
+
     async fn rejection_probe(
         &self,
         _context: (),
@@ -654,6 +681,18 @@ impl server::Api for Gatekeeper {
         query: server::DeleteReplyQuery,
     ) -> server::DeleteReplyResponse {
         self.inner.delete_reply((), path, query).await
+    }
+
+    async fn search_pets(
+        &self,
+        _: Caller,
+        query: server::SearchPetsQuery,
+    ) -> server::SearchPetsResponse {
+        self.inner.search_pets((), query).await
+    }
+
+    async fn save_search(&self, _: Caller, body: types::SavedSearch) -> server::SaveSearchResponse {
+        self.inner.save_search((), body).await
     }
 
     async fn rejection_probe(
@@ -903,6 +942,48 @@ async fn a_query_parameter_survives_the_round_trip() {
         .send()
         .await?;
     assert_eq!(double.seen().limit, None);
+}
+
+/// One tag or several, and a filter with an object in it, arrive as they were sent.
+#[test_util::test]
+async fn a_value_or_a_list_and_a_nested_filter_survive_the_round_trip() {
+    use serde_json::json;
+
+    let (double, client) = serving().await?;
+    for search in [
+        json!({"tag": "dog", "filter": null}),
+        json!({"tag": ["dog", "cat"], "filter": {"name": "7", "born": {"after": 7}}}),
+    ] {
+        let _ = client
+            .search_pets(client::SearchPetsParams {
+                tag: serde_json::from_value(search["tag"].clone())?,
+                filter: serde_json::from_value(search["filter"].clone())?,
+            })
+            .send()
+            .await?;
+        assert_eq!(double.seen().search, Some(search));
+    }
+}
+
+/// A form's member in brackets arrives, and a form with nothing set, which is no bytes at all, is
+/// a form and not a missing body.
+#[test_util::test]
+async fn a_form_with_a_member_in_brackets_or_with_nothing_survives_the_round_trip() {
+    use serde_json::json;
+
+    let (double, client) = serving().await?;
+    for form in [
+        json!({"label": "a", "meta": {"color": "red", "size": "7"}}),
+        json!({}),
+    ] {
+        let _ = client
+            .save_search(client::SaveSearchParams {
+                body: serde_json::from_value(form.clone())?,
+            })
+            .send()
+            .await?;
+        assert_eq!(double.seen().saved_search, Some(form));
+    }
 }
 
 /// A service on a Unix socket is reached through a `reqwest::Client` bound to it, with the base

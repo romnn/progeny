@@ -1791,14 +1791,8 @@ pub(super) fn form_specs(specs: &[FormSpec]) -> TokenStream {
         let name = &spec.wire_name;
         let style = style_tokens(spec.style);
         let explode = spec.explode;
-        let array = spec.array.map_or_else(
-            || quote! { ::std::option::Option::None },
-            |array| quote! { ::std::option::Option::Some(#array) },
-        );
-        let object = spec.object.map_or_else(
-            || quote! { ::std::option::Option::None },
-            |object| quote! { ::std::option::Option::Some(#object) },
-        );
+        let array = super::server::option_tokens(spec.array);
+        let object = super::server::option_tokens(spec.object);
         quote! {
             support::style::FormSpec {
                 name: #name, style: #style, explode: #explode, array: #array, object: #object,

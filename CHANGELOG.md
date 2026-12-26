@@ -20,10 +20,29 @@
 - **YAML aliases count for what they hold.** A description that nests too deeply through them, or
   copies a hundred megabytes, is rejected where it ended in a crash.
 - **A YAML description that cannot be read says where the problem is,** by its place in the document.
+<<<<<<< HEAD
 - **The CLI does not replace a manifest, crate root or module that it did not write.** A run into such
   a directory stops before it writes anything.
 - **Breaking: `packaging = "workspace"` writes no `README.md`.** How to publish the packages is a
   comment in the workspace's `Cargo.toml`; delete the file an earlier version left.
+||||||| parent of 54376a7 (fix(serve,style): read every value a parameter, form or body carries)
+=======
+- **Breaking: a response declared only under `*/*` is typed by its schema.** One with a structure
+  is read as JSON where it was `Vec<u8>`, and reported as `multi-media-type`; text, binary and an
+  empty schema stay bytes.
+- **Every request says in `Accept` what its responses decode,** not only one whose media type
+  `media-types` picked.
+- **Breaking: an object within a `deepObject` is sent in brackets,** `filter[born][after]=7`, where
+  it was one JSON text under `filter[born]`. The generated server reads it back, and only that. A
+  list in such an object is still sent as its JSON text, which is reported as
+  `query-serialization-style`.
+- **A query parameter or form member that is a value or a list of them reads both.** The generated
+  server read one of several values, or refused a request with one.
+- **A `deepObject` member of a form body reaches the handler,** where the generated server dropped
+  it.
+- **An empty body is no longer missing where it is a value,** such as a required file without bytes
+  or a required form with nothing set, which the generated server refused with a `400`.
+>>>>>>> 54376a7 (fix(serve,style): read every value a parameter, form or body carries)
 
 ## v0.3.0
 

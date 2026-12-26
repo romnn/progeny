@@ -79,11 +79,7 @@ pub fn query_pairs(
         },
         Value::Object(members) => match (style, explode) {
             // `a[x]=1`: the one style that keeps the member names addressable.
-            (Style::DeepObject, _) => members
-                .iter()
-                .filter(|(_, value)| !value.is_null())
-                .map(|(key, value)| (format!("{name}[{key}]"), scalar(value)))
-                .collect(),
+            (Style::DeepObject, _) => bracketed(name, members),
             // Exploded form drops the parameter name entirely: each member becomes its own pair.
             (
                 Style::Form
@@ -122,6 +118,23 @@ pub fn query_pairs(
     }
 }
 
+/// The members of an object as `name[key]`, and those of an object among them as `name[key][inner]`.
+///
+/// A list has no such spelling that every server reads, so it goes as its JSON text.
+fn bracketed(name: &str, members: &serde_json::Map<String, Value>) -> Vec<(String, String)> {
+    members
+        .iter()
+        .filter(|(_, value)| !value.is_null())
+        .flat_map(|(key, value)| {
+            let name = format!("{name}[{key}]");
+            match value {
+                Value::Object(inner) => bracketed(&name, inner),
+                other => vec![(name, scalar(other))],
+            }
+        })
+        .collect()
+}
+
 /// What the document said about one member of a form body, when it said anything.
 ///
 /// `encoding` on an `application/x-www-form-urlencoded` body is declared exactly once in the whole
@@ -134,10 +147,9 @@ pub struct FormSpec {
     pub explode: bool,
     /// Whether the member's schema declares an array, which the wire alone cannot say.
     ///
-    /// `None` when the document declared the row without declaring the member — an `encoding`
-    /// entry can name a member the schema only captures through `additionalProperties`, and a row
-    /// that guessed `false` there made the reader drop every occurrence after the first. `None`
-    /// hands the question to the repetition heuristic, exactly as if the row were absent.
+    /// `None` where the schema allows both a scalar and an array, or does not declare the member:
+    /// an `encoding` entry can name one it only captures through `additionalProperties`.
+    /// What arrives then decides, as it does without a row.
     pub array: Option<bool>,
     /// Whether the member's schema declares an object, which a non-exploded `form` row spells as
     /// its alternating names and values; `None` where the schema does not declare the member.
@@ -202,8 +214,9 @@ pub fn form_body(value: &Value, specs: &[FormSpec]) -> String {
 pub struct QueryRow {
     pub style: Style,
     pub explode: bool,
-    /// Whether the schema declares an array, which the wire alone cannot say.
-    pub array: bool,
+    /// Whether the schema declares an array, which the wire alone cannot say, or `None` where it
+    /// allows both a scalar and an array, so that what arrives decides.
+    pub array: Option<bool>,
     /// `allowReserved`, whose `+` is the character itself rather than a space.
     pub reserved: bool,
     /// Whether the schema declares an object, whose members a flat spelling alternates.
@@ -265,58 +278,77 @@ fn split_query(query: &str, plus: bool) -> Vec<(String, String)> {
 
 /// `a[x]=1`: the members are addressable, so the object is rebuilt from the keys.
 fn deep_object(pairs: &[(String, String)], name: &str) -> Option<Value> {
-    let prefix = format!("{name}[");
-    let members: serde_json::Map<String, Value> = pairs
-        .iter()
-        .filter_map(|(key, value)| {
-            let member = key.strip_prefix(&prefix)?.strip_suffix(']')?;
-            Some((member.to_owned(), Value::String(value.clone())))
-        })
-        .collect();
+    let mut members = serde_json::Map::new();
+    for (key, value) in pairs {
+        if let Some(path) = bracket_path(key, name) {
+            insert_at(&mut members, path, value);
+        }
+    }
     (!members.is_empty()).then_some(Value::Object(members))
 }
 
+/// The keys a bracketed `key` of the parameter `name` leads through, as in `x][y` for `a[x][y]`.
+fn bracket_path<'a>(key: &'a str, name: &str) -> Option<&'a str> {
+    key.strip_prefix(name)?.strip_prefix('[')?.strip_suffix(']')
+}
+
+/// How many objects within each other a bracketed key can ask for.
+///
+/// The sender writes the key, and dropping a value nested as deeply as a request is long would
+/// overflow the stack.
+/// The rest of a longer key is the name of its last member.
+const BRACKET_LEVELS: usize = 32;
+
+/// Puts `value` where `path` leads, over whatever an earlier pair put there.
+fn insert_at(members: &mut serde_json::Map<String, Value>, path: &str, value: &str) {
+    let mut members = members;
+    let mut keys = path.splitn(BRACKET_LEVELS, "][").peekable();
+    while let Some(key) = keys.next() {
+        if keys.peek().is_none() {
+            members.insert(key.to_owned(), Value::String(value.to_owned()));
+            return;
+        }
+        let member = members.entry(key).or_insert(Value::Null);
+        if !member.is_object() {
+            *member = Value::Object(serde_json::Map::new());
+        }
+        let Value::Object(inner) = member else { return };
+        members = inner;
+    }
+}
+
 /// One name's occurrences as the value its row spells.
-fn read_values(values: &[&str], style: Style, explode: bool, array: bool) -> Option<Value> {
+fn read_values(values: &[&str], style: Style, explode: bool, array: Option<bool>) -> Option<Value> {
     let first = values.first()?;
+    let separator = match style {
+        Style::SpaceDelimited => ' ',
+        Style::PipeDelimited => '|',
+        // `simple`, `label` and `matrix` do not reach a query string, but the row is data a caller
+        // supplies; comma-joined is what each of them does to an array elsewhere.
+        Style::Form | Style::DeepObject | Style::Simple | Style::Label | Style::Matrix => ',',
+    };
     // The schema decides *whether* this is an array and the row decides *how* one is spelled —
     // neither alone is enough, which the wire probe proved on `jellyfin`: `ids=a,b` under
     // `style: form, explode: false` is byte-identical to a scalar that contains a comma, so a
     // reader working from the row alone either splits scalars it must not or returns arrays as
     // one joined string, and this returned the string. The same shape-blindness made a
     // single-element exploded array — `ids=a`, one occurrence — indistinguishable from a scalar.
-    // A URL carries no types; the schema supplies them, here as everywhere.
-    Some(if array {
-        match (style, explode) {
-            (Style::SpaceDelimited, false) => split_one(first, ' '),
-            (Style::PipeDelimited, false) => split_one(first, '|'),
-            // `simple`, `label` and `matrix` do not reach a query string, but the row is data a
-            // caller supplies; comma-joined is what each of them does to an array elsewhere.
-            (
-                Style::Form | Style::DeepObject | Style::Simple | Style::Label | Style::Matrix,
-                false,
-            ) => split_one(first, ','),
-            // Exploded: one occurrence per element, however many arrived — a one-element array
-            // reaches the handler as a one-element array, not as its element.
-            (
-                Style::Form
-                | Style::Simple
-                | Style::Label
-                | Style::Matrix
-                | Style::SpaceDelimited
-                | Style::PipeDelimited
-                | Style::DeepObject,
-                true,
-            ) => Value::Array(
-                values
-                    .iter()
-                    .map(|value| Value::String((*value).to_owned()))
-                    .collect(),
-            ),
-        }
-    } else {
+    // A URL carries no types; the schema supplies them, here as everywhere. Where it allows both,
+    // the spelling of more than one element is an array.
+    let array =
+        array.unwrap_or_else(|| values.len() > 1 || (!explode && first.contains(separator)));
+    Some(match (array, explode) {
         // A scalar is the first occurrence's text, commas and all.
-        Value::String((*first).to_owned())
+        (false, _) => Value::String((*first).to_owned()),
+        (true, false) => split_one(first, separator),
+        // Exploded: one occurrence per element, however many arrived — a one-element array
+        // reaches the handler as a one-element array, not as its element.
+        (true, true) => Value::Array(
+            values
+                .iter()
+                .map(|value| Value::String((*value).to_owned()))
+                .collect(),
+        ),
     })
 }
 
@@ -375,45 +407,47 @@ pub fn query_object(query: &str, specs: &[FormSpec]) -> Value {
     let pairs = split_query(query, true);
     let mut grouped: std::collections::BTreeMap<&str, Vec<&str>> =
         std::collections::BTreeMap::new();
-    for (key, value) in &pairs {
-        grouped.entry(key).or_default().push(value);
-    }
     let mut members = serde_json::Map::new();
-    for (name, _) in &pairs {
+    for (key, value) in &pairs {
+        // `meta[k]` is a key of the member `meta`, which only its row can say.
+        let deep = specs
+            .iter()
+            .filter(|spec| spec.style == Style::DeepObject)
+            .find_map(|spec| Some((spec.name, bracket_path(key, spec.name)?)));
+        let Some((name, path)) = deep else {
+            grouped.entry(key).or_default().push(value);
+            continue;
+        };
+        let member = members
+            .entry(name)
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Value::Object(member) = member {
+            insert_at(member, path, value);
+        }
+    }
+    for (name, values) in grouped {
         if members.contains_key(name) {
             continue;
         }
-        let spec = specs.iter().find(|spec| spec.name == *name);
+        let spec = specs.iter().find(|spec| spec.name == name);
         let (style, explode) = spec.map_or((Style::Form, true), |spec| (spec.style, spec.explode));
-        if style == Style::DeepObject {
-            if let Some(value) = deep_object(&pairs, name) {
-                members.insert(name.clone(), value);
-            }
-            continue;
-        }
-        let Some(values) = grouped.get(name.as_str()) else {
-            continue;
-        };
-        // The spec table carries every declared member's shape, derived from the body's own
-        // contract — the wire probe caught the cost of guessing on `posthog`, where a
-        // one-element array member is byte-identical to a scalar. The repetition heuristic
-        // survives only where no schema answered: a member outside the table, or a row whose
-        // member the schema only captures — repetition is the one signal the wire itself
-        // offers there.
         if style == Style::Form
             && !explode
             && spec.and_then(|spec| spec.object) == Some(true)
             && let Some(first) = values.first()
         {
             members.insert(
-                name.clone(),
+                name.to_owned(),
                 flat_pairs(first.split(',').map(ToOwned::to_owned)),
             );
             continue;
         }
-        let array = spec.and_then(|spec| spec.array).unwrap_or(values.len() > 1);
-        if let Some(value) = read_values(values, style, explode, array) {
-            members.insert(name.clone(), value);
+        // The spec table carries every declared member's shape, derived from the body's own
+        // contract — the wire probe caught the cost of guessing on `posthog`, where a
+        // one-element array member is byte-identical to a scalar.
+        let array = spec.and_then(|spec| spec.array);
+        if let Some(value) = read_values(&values, style, explode, array) {
+            members.insert(name.to_owned(), value);
         }
     }
     Value::Object(members)
@@ -808,6 +842,14 @@ mod tests {
 
     use std::collections::BTreeMap;
 
+    const DEEP: QueryRow = QueryRow {
+        style: Style::DeepObject,
+        explode: true,
+        array: Some(false),
+        reserved: false,
+        object: true,
+    };
+
     use super::super::serve::{Reading, typed};
     use super::{
         FormSpec, QueryRow, Style, cookie_pair, encode, form_body, from_query, header_value,
@@ -842,7 +884,7 @@ mod tests {
                     super::QueryRow {
                         style: Style::Form,
                         explode: true,
-                        array: false,
+                        array: Some(false),
                         reserved: true,
                         object: false
                     }
@@ -860,7 +902,7 @@ mod tests {
                 super::QueryRow {
                     style: Style::Form,
                     explode: true,
-                    array: false,
+                    array: Some(false),
                     reserved: true,
                     object: false
                 }
@@ -874,7 +916,7 @@ mod tests {
                 super::QueryRow {
                     style: Style::Form,
                     explode: true,
-                    array: false,
+                    array: Some(false),
                     reserved: false,
                     object: false
                 }
@@ -1048,7 +1090,7 @@ mod tests {
         let row = QueryRow {
             style: Style::DeepObject,
             explode: true,
-            array: false,
+            array: Some(false),
             reserved: false,
             object: true,
         };
@@ -1109,7 +1151,7 @@ mod tests {
         let row = QueryRow {
             style: Style::Form,
             explode: true,
-            array: true,
+            array: Some(true),
             reserved: false,
             object: false,
         };
@@ -1130,6 +1172,84 @@ mod tests {
         assert_eq!(pair, ("9".to_owned(), 4));
     }
 
+    /// Objects within a `deepObject` go on in brackets, and a list in one is its JSON text.
+    #[test]
+    fn a_nested_deep_object_round_trips_in_brackets() {
+        let filter = json!({"ids": [1, 2], "made": {"by": {"id": 7}, "gone": null}, "s": "q"});
+        let pairs = query_pairs("filter", &filter, Style::DeepObject, true);
+        let spelled: Vec<String> = pairs
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect();
+        assert_eq!(
+            spelled,
+            ["filter[ids]=[1,2]", "filter[made][by][id]=7", "filter[s]=q"]
+        );
+        assert_eq!(
+            from_query(&spelled.join("&"), "filter", DEEP),
+            Some(json!({"ids": "[1,2]", "made": {"by": {"id": "7"}}, "s": "q"}))
+        );
+    }
+
+    /// The sender writes the keys, so they can contradict each other and nest without end.
+    #[test]
+    fn a_bracketed_key_is_read_whatever_it_says() {
+        for (query, expected) in [
+            ("p[a]=1&p[a][b]=2", json!({"a": {"b": "2"}})),
+            ("p[a][b]=2&p[a]=1", json!({"a": "1"})),
+            ("p[]=1&p[a=2&px[a]=3", json!({"": "1"})),
+        ] {
+            assert_eq!(from_query(query, "p", DEEP), Some(expected), "{query}");
+        }
+
+        let deep = format!("p{}=1", "[a]".repeat(100_000));
+        let mut depth = 0;
+        let mut value = from_query(&deep, "p", DEEP).unwrap_or_default();
+        while let Some(inner) = value.get_mut("a").map(serde_json::Value::take) {
+            depth += 1;
+            value = inner;
+        }
+        assert_eq!(depth, super::BRACKET_LEVELS - 1);
+    }
+
+    /// A value or a list of them: more than one is the list, however the row spells it.
+    #[test]
+    fn what_arrives_decides_between_a_scalar_and_an_array() {
+        for (query, style, explode, expected) in [
+            ("u=x", Style::Form, true, json!("x")),
+            ("u=x&u=y", Style::Form, true, json!(["x", "y"])),
+            ("u=x,y", Style::Form, true, json!("x,y")),
+            ("u=x", Style::Form, false, json!("x")),
+            ("u=x,y", Style::Form, false, json!(["x", "y"])),
+            ("u=x|y", Style::PipeDelimited, false, json!(["x", "y"])),
+        ] {
+            let row = QueryRow {
+                style,
+                explode,
+                array: None,
+                reserved: false,
+                object: false,
+            };
+            assert_eq!(from_query(query, "u", row), Some(expected), "{query}");
+        }
+    }
+
+    /// The key on the wire is `meta[k]`, and the row's is `meta`.
+    #[test]
+    fn a_deep_object_member_of_a_form_body_round_trips() {
+        let specs = [FormSpec {
+            name: "meta",
+            style: Style::DeepObject,
+            explode: true,
+            array: Some(false),
+            object: Some(true),
+        }];
+        let value = json!({"a": "b", "meta": {"k": "v", "in": {"n": "1"}}});
+        let body = form_body(&value, &specs);
+        assert_eq!(body, "a=b&meta%5Bin%5D%5Bn%5D=1&meta%5Bk%5D=v");
+        assert_eq!(query_object(&body, &specs), value);
+    }
+
     /// A non-exploded `form` object alternates its members' names and values in one pair.
     #[test]
     fn a_flat_form_object_is_read_back_into_its_members() {
@@ -1140,7 +1260,7 @@ mod tests {
                 super::QueryRow {
                     style: Style::Form,
                     explode: false,
-                    array: false,
+                    array: Some(false),
                     reserved: false,
                     object: true,
                 },
@@ -1266,7 +1386,7 @@ mod tests {
             super::QueryRow {
                 style,
                 explode,
-                array: value.is_array(),
+                array: Some(value.is_array()),
                 reserved: false,
                 object: false,
             },
@@ -1420,7 +1540,7 @@ mod tests {
                 super::QueryRow {
                     style: Style::Form,
                     explode: true,
-                    array: false,
+                    array: Some(false),
                     reserved: false,
                     object: false
                 }
@@ -1434,7 +1554,7 @@ mod tests {
                 super::QueryRow {
                     style: Style::Form,
                     explode: true,
-                    array: false,
+                    array: Some(false),
                     reserved: false,
                     object: false
                 }
@@ -1448,7 +1568,7 @@ mod tests {
                 super::QueryRow {
                     style: Style::Form,
                     explode: true,
-                    array: false,
+                    array: Some(false),
                     reserved: false,
                     object: false
                 }
@@ -1466,7 +1586,7 @@ mod tests {
                 super::QueryRow {
                     style: Style::Form,
                     explode: true,
-                    array: false,
+                    array: Some(false),
                     reserved: false,
                     object: false
                 }
@@ -1482,7 +1602,7 @@ mod tests {
                 super::QueryRow {
                     style: Style::Form,
                     explode: true,
-                    array: false,
+                    array: Some(false),
                     reserved: false,
                     object: false
                 }
@@ -1496,7 +1616,7 @@ mod tests {
                 super::QueryRow {
                     style: Style::Form,
                     explode: true,
-                    array: false,
+                    array: Some(false),
                     reserved: false,
                     object: false
                 }
@@ -1511,7 +1631,7 @@ mod tests {
                 super::QueryRow {
                     style: Style::Form,
                     explode: true,
-                    array: false,
+                    array: Some(false),
                     reserved: false,
                     object: false
                 }

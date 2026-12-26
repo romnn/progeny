@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::Build;
-use super::param::param_shape;
+use super::param::{holds_list, list_in_brackets, param_shape};
 use crate::api::style::{self, ParamShape};
 use crate::api::{BodyContract, FormSpec, PartKind, PartSpec, Style, reading};
 use crate::contract::{
@@ -164,12 +164,15 @@ impl Build<'_> {
             };
         }
         match base.as_str() {
-            "application/x-www-form-urlencoded" => BodyContract::Form {
-                specs: self.form_specs(&ty, entry, at, ctx),
-                reading: reading::form(&ty, self.contracts),
-                ty,
-                required,
-            },
+            "application/x-www-form-urlencoded" => {
+                let specs = self.form_specs(&ty, entry, at, ctx);
+                BodyContract::Form {
+                    reading: reading::form(&ty, &specs, self.contracts),
+                    specs,
+                    ty,
+                    required,
+                }
+            }
             "multipart/form-data" => {
                 // The parts and the server's reading come from the type the body sends, so the
                 // form that holds the uploads has to be chosen before either is derived.
@@ -240,18 +243,17 @@ impl Build<'_> {
                 let (style, explode) = declared
                     .remove(field.wire_name.as_str())
                     .unwrap_or((Style::Form, true));
+                if style == Style::DeepObject && holds_list(&field.ty, self.contracts) {
+                    let encoding = at.child("content").child("encoding");
+                    ctx.report(list_in_brackets(encoding.child(field.wire_name.clone())));
+                }
+                let shape = param_shape(&field.ty, self.contracts);
                 specs.push(FormSpec {
                     wire_name: field.wire_name.clone(),
                     style,
                     explode,
-                    array: Some(matches!(
-                        param_shape(&field.ty, self.contracts),
-                        ParamShape::Array
-                    )),
-                    object: Some(matches!(
-                        param_shape(&field.ty, self.contracts),
-                        ParamShape::Object
-                    )),
+                    array: shape.array(),
+                    object: Some(shape == ParamShape::Object),
                 });
             }
         }

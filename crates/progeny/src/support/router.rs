@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use super::serve::Body;
+
 /// Why a generated server could not decode an incoming request.
 #[derive(Debug, thiserror::Error)]
 pub enum RequestError {
@@ -180,15 +182,21 @@ impl Incoming {
         (!declared.iter().any(admits)).then_some(sent_base)
     }
 
-    /// The whole body, or nothing when the request carried none.
-    ///
-    /// # Errors
-    /// Returns [`RequestError::Body`] when the body could not be read off the connection.
-    pub async fn bytes(self) -> Result<Option<Vec<u8>>, RequestError> {
-        let collected = ::axum::body::to_bytes(self.body, BODY_LIMIT).await?;
-        // An empty body and an absent body are the same thing over HTTP, and "absent" is the
-        // reading that lets an optional body be optional.
-        Ok((!collected.is_empty()).then(|| collected.to_vec()))
+    /// The whole body, read off the connection and decoded by `decode`.
+    async fn decoded<T>(
+        self,
+        decode: impl FnOnce(Vec<u8>) -> Result<T, RequestError>,
+    ) -> Body<T, RequestError> {
+        match ::axum::body::to_bytes(self.body, BODY_LIMIT).await {
+            Ok(bytes) => Body {
+                is_empty: bytes.is_empty(),
+                decoded: decode(bytes.to_vec()),
+            },
+            Err(source) => Body {
+                is_empty: false,
+                decoded: Err(source.into()),
+            },
+        }
     }
 }
 
@@ -215,44 +223,35 @@ fn base_media_type(text: &str) -> String {
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 /// A JSON body as the type the description gave it.
-///
-/// # Errors
-/// When the body cannot be read, or does not match the description.
 pub async fn json_body<T: ::serde::de::DeserializeOwned>(
     incoming: Incoming,
-) -> Result<Option<T>, RequestError> {
-    let Some(bytes) = incoming.bytes().await? else {
-        return Ok(None);
-    };
-    Ok(Some(::serde_json::from_slice(&bytes)?))
+) -> Body<T, RequestError> {
+    incoming
+        .decoded(|bytes| Ok(::serde_json::from_slice(&bytes)?))
+        .await
 }
 
 /// A form-urlencoded body, read through the same style rows the query string uses.
-///
-/// # Errors
-/// When the body cannot be read, or its members do not match the description.
 ///
 /// `reading` is the plan the description gives the body's members.
 pub async fn form_body<T: ::serde::de::DeserializeOwned>(
     incoming: Incoming,
     specs: &[super::style::FormSpec],
     reading: &super::serve::Reading,
-) -> Result<Option<T>, RequestError> {
-    let Some(bytes) = incoming.bytes().await? else {
-        return Ok(None);
-    };
-    let text = ::std::string::String::from_utf8_lossy(&bytes);
-    // Through the same reading a query parameter gets: a form body carries no types either.
-    Ok(Some(super::serve::typed(
-        super::style::query_object(&text, specs),
-        reading,
-    )?))
+) -> Body<T, RequestError> {
+    incoming
+        .decoded(|bytes| {
+            let text = ::std::string::String::from_utf8_lossy(&bytes);
+            // Through the same reading a query parameter gets: a form body carries no types either.
+            Ok(super::serve::typed(
+                super::style::query_object(&text, specs),
+                reading,
+            )?)
+        })
+        .await
 }
 
 /// A `multipart/form-data` body, read back into the type its parts came from.
-///
-/// # Errors
-/// When the body cannot be read, is not well-formed multipart, or does not match the description.
 ///
 /// `reading` is the plan the description gives the body's members, which keeps the values the
 /// parser built for file and JSON parts.
@@ -260,38 +259,35 @@ pub async fn multipart_body<T: ::serde::de::DeserializeOwned>(
     incoming: Incoming,
     specs: &[super::multipart::PartSpec],
     reading: &super::serve::Reading,
-) -> Result<Option<T>, RequestError> {
+) -> Body<T, RequestError> {
     let content_type = incoming
         .headers
         .get(::axum::http::header::CONTENT_TYPE)
-        .ok_or(RequestError::MissingMultipartBoundary)?
-        .to_str()?;
-    let boundary = super::multipart::boundary_of(content_type)
-        .ok_or(RequestError::MissingMultipartBoundary)?;
-    let Some(bytes) = incoming.bytes().await? else {
-        return Ok(None);
-    };
-    let value = super::multipart::parse(&bytes, &boundary, specs)?;
-    Ok(Some(super::serve::typed(value, reading)?))
+        .cloned();
+    incoming
+        .decoded(|bytes| {
+            let content_type = content_type
+                .as_ref()
+                .ok_or(RequestError::MissingMultipartBoundary)?
+                .to_str()?;
+            let boundary = super::multipart::boundary_of(content_type)
+                .ok_or(RequestError::MissingMultipartBoundary)?;
+            let value = super::multipart::parse(&bytes, &boundary, specs)?;
+            Ok(super::serve::typed(value, reading)?)
+        })
+        .await
 }
 
 /// A text body.
-///
-/// # Errors
-/// When the body cannot be read, or is not valid UTF-8.
-pub async fn text_body(incoming: Incoming) -> Result<Option<String>, RequestError> {
-    let Some(bytes) = incoming.bytes().await? else {
-        return Ok(None);
-    };
-    Ok(Some(::std::string::String::from_utf8(bytes)?))
+pub async fn text_body(incoming: Incoming) -> Body<String, RequestError> {
+    incoming
+        .decoded(|bytes| Ok(::std::string::String::from_utf8(bytes)?))
+        .await
 }
 
 /// A body the description said nothing about the shape of.
-///
-/// # Errors
-/// When the body cannot be read off the connection.
-pub async fn byte_body(incoming: Incoming) -> Result<Option<Vec<u8>>, RequestError> {
-    incoming.bytes().await
+pub async fn byte_body(incoming: Incoming) -> Body<Vec<u8>, RequestError> {
+    incoming.decoded(Ok).await
 }
 
 /// The headers one response arm answers with, gathered before any of them is attached.
@@ -585,18 +581,22 @@ mod tests {
             .collect()
     }
 
-    /// The JSON body of a response the server wrote in full.
+    /// What `read` makes of a body.
     ///
     /// Polled once, with no runtime: a body held in memory is ready on the first poll.
-    fn json_body(response: ::axum::response::Response) -> eyre::Result<serde_json::Value> {
-        use std::future::Future as _;
-
-        let mut read = std::pin::pin!(::axum::body::to_bytes(response.into_body(), 1024));
+    fn ready<T>(read: impl Future<Output = T>) -> eyre::Result<T> {
+        let mut read = std::pin::pin!(read);
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        let std::task::Poll::Ready(bytes) = read.as_mut().poll(&mut context) else {
+        let std::task::Poll::Ready(found) = read.as_mut().poll(&mut context) else {
             eyre::bail!("a body held in memory is ready at once");
         };
-        Ok(serde_json::from_slice(&bytes?)?)
+        Ok(found)
+    }
+
+    /// The JSON body of a response the server wrote in full.
+    fn json_body(response: ::axum::response::Response) -> eyre::Result<serde_json::Value> {
+        let bytes = ready(::axum::body::to_bytes(response.into_body(), 1024))??;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     /// Typed headers in their `simple` spelling: a scalar whole, a list joined by commas.
@@ -647,6 +647,20 @@ mod tests {
             Some(serde_json::Value::String("dark".to_owned()))
         );
         assert_eq!(incoming.cookie_value("missing", false, false)?, None);
+    }
+
+    /// Raw bytes, text and a form can all be empty, and JSON cannot.
+    #[test_util::test]
+    fn an_empty_body_decodes_where_its_media_type_has_one() {
+        let bytes = ready(super::byte_body(incoming_with(None)))?;
+        assert!(bytes.is_empty);
+        assert_eq!(bytes.decoded?, Vec::<u8>::new());
+        assert_eq!(ready(super::text_body(incoming_with(None)))?.decoded?, "");
+        let reading = super::super::serve::Reading::Keep;
+        let form = super::form_body::<serde_json::Value>(incoming_with(None), &[], &reading);
+        assert_eq!(ready(form)?.decoded?, serde_json::json!({}));
+        let json = ready(super::json_body::<serde_json::Value>(incoming_with(None)))?;
+        assert!(json.is_empty && json.decoded.is_err());
     }
 
     #[test_util::test]

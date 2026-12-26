@@ -307,9 +307,9 @@ pub(crate) struct FormSpec {
     /// in its [`StyleContract`], for the same reason: a single-occurrence exploded array on the
     /// wire is byte-identical to a scalar, and only the schema can tell the reader which it was.
     ///
-    /// `None` when the schema does not declare the member at all — an `encoding` row can name a
-    /// member captured only through `additionalProperties` — and the reader falls back to the
-    /// repetition heuristic rather than trusting a guess.
+    /// `None` where it can also be a scalar, or when the schema does not declare the member at all
+    /// — an `encoding` row can name a member captured only through `additionalProperties` — and the
+    /// reader goes by what arrives rather than trusting a guess.
     pub(crate) array: Option<bool>,
     /// Whether the member's schema says it is an object, which a flat spelling alternates the
     /// members of; `None` where the schema does not declare the member.

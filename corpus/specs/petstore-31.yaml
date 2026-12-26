@@ -166,6 +166,38 @@ paths:
             text/plain:
               schema:
                 type: string
+  /searches:
+    get:
+      operationId: searchPets
+      summary: Search by one tag or several, and by a filter in brackets
+      parameters:
+        - name: tag
+          in: query
+          schema:
+            $ref: "#/components/schemas/TagChoice"
+        - name: filter
+          in: query
+          style: deepObject
+          schema:
+            $ref: "#/components/schemas/PetFilter"
+      responses:
+        "204":
+          description: Nothing found
+    post:
+      operationId: saveSearch
+      summary: Save a search as a form
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: "#/components/schemas/SavedSearch"
+            encoding:
+              meta:
+                style: deepObject
+      responses:
+        "204":
+          description: Search saved
   /rejection-probe/{id}:
     post:
       operationId: rejectionProbe
@@ -205,6 +237,32 @@ paths:
           description: Request accepted
 components:
   schemas:
+    TagChoice:
+      oneOf:
+        - type: string
+        - type: array
+          items:
+            type: string
+    PetFilter:
+      type: object
+      properties:
+        name:
+          type: string
+        born:
+          type: object
+          properties:
+            after:
+              type: integer
+              format: int64
+    SavedSearch:
+      type: object
+      properties:
+        label:
+          type: string
+        meta:
+          type: object
+          additionalProperties:
+            type: string
     Pet:
       type: object
       required:

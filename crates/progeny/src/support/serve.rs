@@ -344,7 +344,28 @@ fn spelled(value: Value) -> Value {
     }
 }
 
-/// A body the description marked required.
+/// What a request body decoded to, and whether there was one.
+///
+/// HTTP cannot tell an empty body from an absent one, so only the description can say which one an
+/// empty body is.
+#[derive(Debug)]
+pub struct Body<T, E> {
+    pub is_empty: bool,
+    pub decoded: Result<T, E>,
+}
+
+impl<T, E> Body<T, E> {
+    /// The same body as another type.
+    pub fn map<U>(self, convert: impl FnOnce(T) -> U) -> Body<U, E> {
+        Body {
+            is_empty: self.is_empty,
+            decoded: self.decoded.map(convert),
+        }
+    }
+}
+
+/// A body the description marked required, which an empty one is where it decodes: a file without
+/// bytes, or a form with nothing set.
 ///
 /// Split from [`optional_body`] rather than taking a flag, so that the handler's argument is `T`
 /// where the description said required and `Option<T>` where it did not — the same distinction the
@@ -353,12 +374,12 @@ fn spelled(value: Value) -> Value {
 /// # Errors
 /// When the body is absent, or present and unreadable.
 pub fn required_body<T, E: std::fmt::Display>(
-    found: Result<Option<T>, E>,
+    body: Body<T, E>,
     operation: &'static str,
 ) -> Result<T, Rejection> {
-    match found {
-        Ok(Some(body)) => Ok(body),
-        Ok(None) => Err(Rejection::MissingBody { operation }),
+    match body.decoded {
+        Ok(value) => Ok(value),
+        Err(_) if body.is_empty => Err(Rejection::MissingBody { operation }),
         Err(source) => Err(Rejection::InvalidBody {
             operation,
             detail: source.to_string(),
@@ -366,21 +387,18 @@ pub fn required_body<T, E: std::fmt::Display>(
     }
 }
 
-/// A body the description did not mark required, where absent is simply absent.
+/// A body the description did not mark required, where an empty one is absent.
 ///
 /// # Errors
 /// When the body is present and unreadable.
 pub fn optional_body<T, E: std::fmt::Display>(
-    found: Result<Option<T>, E>,
+    body: Body<T, E>,
     operation: &'static str,
 ) -> Result<Option<T>, Rejection> {
-    match found {
-        Ok(body) => Ok(body),
-        Err(source) => Err(Rejection::InvalidBody {
-            operation,
-            detail: source.to_string(),
-        }),
+    if body.is_empty {
+        return Ok(None);
     }
+    required_body(body, operation).map(Some)
 }
 
 #[cfg(test)]
@@ -391,7 +409,9 @@ mod tests {
     use color_eyre::eyre::{self, OptionExt as _};
     use serde_json::json;
 
-    use super::{Reading, Rejection, RejectionResponse, optional_body, read, required_body, typed};
+    use super::{
+        Body, Reading, Rejection, RejectionResponse, optional_body, read, required_body, typed,
+    };
 
     /// The reader inverts exactly what the writer emits, one compound level deep.
     ///
@@ -721,16 +741,24 @@ mod tests {
     }
 
     #[test_util::test]
-    fn an_optional_body_that_is_absent_is_not_a_rejection() {
-        let absent: Result<Option<i32>, Infallible> = Ok(None);
-        assert_eq!(optional_body(absent, "createPet")?, None);
+    fn an_empty_body_is_absent_where_it_is_optional_or_does_not_decode() {
+        let body = |is_empty, decoded: Result<i32, &'static str>| Body { is_empty, decoded };
+        let operation = "createPet";
+        assert_eq!(optional_body(body(true, Ok(0)), operation)?, None);
+        assert_eq!(optional_body(body(true, Err("no JSON")), operation)?, None);
+        assert_eq!(optional_body(body(false, Ok(1)), operation)?, Some(1));
+        // Such as a file without bytes, or a form with nothing set.
+        assert_eq!(required_body(body(true, Ok(0)), operation)?, 0);
         assert_eq!(
-            required_body(absent, "createPet")
-                .err()
-                .ok_or_eyre("the test expects this operation to fail")?,
-            Rejection::MissingBody {
-                operation: "createPet"
-            }
+            required_body(body(true, Err("no JSON")), operation),
+            Err(Rejection::MissingBody { operation })
+        );
+        assert_eq!(
+            required_body(body(false, Err("no JSON")), operation),
+            Err(Rejection::InvalidBody {
+                operation,
+                detail: "no JSON".to_owned()
+            })
         );
     }
 

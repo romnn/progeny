@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::Build;
 use crate::api::style::{self, ParamShape};
-use crate::api::{Location, ParamContract, Reading, reading};
-use crate::contract::{ContractKind, Contracts, Namer, RustIdent, TypeRef};
+use crate::api::{Location, ParamContract, Reading, Style, reading};
+use crate::contract::{ContractKind, Contracts, Namer, RustIdent, TypeIndex, TypeRef};
 use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer};
 use crate::doc::{Operation, Parameter, PathItem};
 use crate::shape::Docs;
@@ -109,6 +109,9 @@ impl Build<'_> {
                     },
                 ));
             }
+            if style.style() == Style::DeepObject && holds_list(&ty, self.contracts) {
+                ctx.report(list_in_brackets(at.child("parameters").child(name.clone())));
+            }
             let credential = style.location() == Location::Header
                 && CREDENTIAL_HEADERS
                     .iter()
@@ -118,7 +121,7 @@ impl Build<'_> {
             let reading = if style.content() {
                 Reading::Keep
             } else {
-                reading::parameter(&ty, self.contracts)
+                reading::parameter(&ty, style.style(), self.contracts)
             };
             params.push(ParamContract {
                 rust_name: used.unique(RustIdent::field(&name)),
@@ -174,7 +177,51 @@ impl Build<'_> {
     }
 }
 
-/// Which of the three serialization shapes a parameter's *type* has.
+/// The finding for a `deepObject` that holds a list, at `location`.
+pub(super) fn list_in_brackets(location: JsonPointer) -> Diagnostic {
+    Diagnostic::new(
+        BreakageClass::QuerySerializationStyle,
+        Action::Degrade,
+        location,
+        "a `deepObject` holds a list, which neither OpenAPI nor a convention gives a spelling; \
+         the client writes it as JSON text, which only a server that expects it reads",
+    )
+}
+
+/// Whether a value of this type can hold a list below its own level, however deep.
+pub(super) fn holds_list(ty: &TypeRef, contracts: &Contracts) -> bool {
+    fn visit(ty: &TypeRef, contracts: &Contracts, seen: &mut BTreeSet<TypeIndex>) -> bool {
+        match ty {
+            TypeRef::Option(inner)
+            | TypeRef::Presence(inner)
+            | TypeRef::Boxed(inner)
+            | TypeRef::Map(inner) => visit(inner, contracts, seen),
+            TypeRef::Vec(_) | TypeRef::Array(..) | TypeRef::Tuple(_) => true,
+            TypeRef::Named(index) if seen.insert(*index) => {
+                match contracts
+                    .get(*index)
+                    .map(crate::contract::TypeContract::kind)
+                {
+                    Some(ContractKind::Struct { fields }) => {
+                        fields.iter().any(|field| visit(&field.ty, contracts, seen))
+                    }
+                    Some(ContractKind::Tuple { .. }) => true,
+                    Some(
+                        ContractKind::Newtype { inner } | ContractKind::Alias { target: inner },
+                    ) => visit(inner, contracts, seen),
+                    Some(ContractKind::Enum { variants, .. }) => variants
+                        .iter()
+                        .any(|variant| visit(&variant.ty, contracts, seen)),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+    visit(ty, contracts, &mut BTreeSet::new())
+}
+
+/// Which of the serialization shapes a parameter's *type* has.
 ///
 /// The type, not the classified schema shape, because the two can disagree and the type is the one
 /// the extraction decodes into: orb's `status[]` is a nullable array, which classifies as a union
@@ -183,10 +230,17 @@ impl Build<'_> {
 /// client builds. Wrappers that do not change what the wire carries are looked through; named
 /// types are looked *into*, because an alias of an array is an array on the wire.
 pub(super) fn param_shape(ty: &TypeRef, contracts: &Contracts) -> ParamShape {
+    shape_beyond(ty, contracts, BTreeSet::new())
+}
+
+/// [`param_shape`] with the named types looked into so far, so that a type reaching itself through
+/// wrappers ends the walk instead of looping: `A(Option<Box<A>>)` is a legitimate recursive type.
+fn shape_beyond(
+    ty: &TypeRef,
+    contracts: &Contracts,
+    mut followed: BTreeSet<TypeIndex>,
+) -> ParamShape {
     let mut ty = ty;
-    // The named types looked into so far, so that a type reaching itself through wrappers ends the
-    // walk instead of looping: `A(Option<Box<A>>)` is a legitimate recursive type.
-    let mut followed = BTreeSet::new();
     loop {
         match ty {
             TypeRef::Option(inner) | TypeRef::Presence(inner) | TypeRef::Boxed(inner) => ty = inner,
@@ -205,13 +259,27 @@ pub(super) fn param_shape(ty: &TypeRef, contracts: &Contracts) -> ParamShape {
                 Some(ContractKind::Newtype { inner } | ContractKind::Alias { target: inner }) => {
                     ty = inner;
                 }
-                // String enums and unions serialize as whatever scalar their value is; `None` is
-                // an unresolvable index, which the type path renderer also treats as opaque.
+                Some(ContractKind::Enum { variants, .. }) => {
+                    let mut shapes = variants
+                        .iter()
+                        .map(|variant| shape_beyond(&variant.ty, contracts, followed.clone()));
+                    let is_list = |shape| shape == ParamShape::Array;
+                    let can_be_list = |shape: ParamShape| shape.array() != Some(false);
+                    return if !shapes.clone().any(can_be_list) {
+                        ParamShape::Primitive
+                    } else if shapes.all(is_list) {
+                        ParamShape::Array
+                    } else {
+                        ParamShape::PrimitiveOrArray
+                    };
+                }
+                // String enums and the other unions serialize as whatever scalar their value is;
+                // `None` is an unresolvable index, which the type path renderer also treats as
+                // opaque.
                 // A *tagged* union's value is always an object, and it is still `Primitive`, the
                 // ruling untagged object unions get too, so the two stay consistent.
                 Some(
                     ContractKind::StringEnum { .. }
-                    | ContractKind::Enum { .. }
                     | ContractKind::TaggedEnum { .. }
                     | ContractKind::CarriedTagEnum { .. }
                     | ContractKind::KeyedEnum { .. },
@@ -236,6 +304,7 @@ mod tests {
     use serde_json::json;
 
     use crate::api::Location;
+    use crate::api::style::ParamShape;
     use crate::api::tests::{model_of, with_paths};
     use crate::contract::TypeRef;
     use crate::diag::Action;
@@ -497,6 +566,54 @@ mod tests {
                 .filter(|found| found.class() == crate::BreakageClass::NonproductiveCycle)
                 .count(),
         })
+    }
+
+    /// A union can be a scalar, a list, or both, and `deepObject` can hold a list, which is
+    /// reported.
+    #[test_util::test]
+    fn a_union_with_a_list_is_a_scalar_or_a_list() {
+        let list = |of: &str| json!({"type": "array", "items": {"type": of}});
+        let parameter = |name: &str, style: &str, schema: serde_json::Value| json!({"name": name, "in": "query", "style": style, "schema": schema});
+        let (model, diagnostics) = model_of(with_paths(json!({
+            "/pets": {"get": {
+                "operationId": "listPets",
+                "parameters": [
+                    parameter("either", "form", json!({"oneOf": [{"type": "string"}, list("string")]})),
+                    parameter("lists", "form", json!({"oneOf": [list("integer"), list("boolean")]})),
+                    parameter("pipes", "pipeDelimited", json!({"oneOf": [{"type": "string"}, list("string")]})),
+                    parameter("deep", "deepObject", json!({"type": "object", "properties": {
+                        "in": {"type": "object", "properties": {"ids": list("string")}},
+                    }})),
+                    parameter("plain", "deepObject", json!({"type": "object", "properties": {
+                        "in": {"type": "object", "properties": {"id": {"type": "string"}}},
+                    }})),
+                    parameter("scalars", "form", json!({"oneOf": [{"type": "string"}, {"type": "integer"}]})),
+                ],
+                "responses": {"200": {"description": "ok"}},
+            }},
+        })))?;
+        let shapes: Vec<(&str, ParamShape)> = model.operations()[0]
+            .params
+            .iter()
+            .map(|param| (param.wire_name.as_str(), param.style.shape()))
+            .collect();
+        assert_eq!(
+            shapes,
+            [
+                ("deep", ParamShape::Object),
+                ("either", ParamShape::PrimitiveOrArray),
+                ("lists", ParamShape::Array),
+                ("pipes", ParamShape::PrimitiveOrArray),
+                ("plain", ParamShape::Object),
+                ("scalars", ParamShape::Primitive),
+            ]
+        );
+        let reported: Vec<String> = diagnostics
+            .iter()
+            .filter(|found| found.class() == crate::BreakageClass::QuerySerializationStyle)
+            .map(|found| found.location().to_string())
+            .collect();
+        assert_eq!(reported, ["/paths/~1pets/get/parameters/deep"]);
     }
 
     /// A parameter typed by two unions naming only each other (#124) describes no finite value,
