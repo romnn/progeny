@@ -42,15 +42,27 @@
 =======
 >>>>>>> 25083e0 (docs(changelog): drop two entries a rebase brought back)
 - **Breaking: an object within a `deepObject` is sent in brackets,** `filter[born][after]=7`, where
-  it was one JSON text under `filter[born]`. The generated server reads both. A list in such an
-  object is still sent as its JSON text, which is reported as `query-serialization-style`.
+  it was one JSON text under `filter[born]`. The generated server reads both. Such an object leaves
+  out a member that is `null`. A list in it, and an object more than five keys deep, are still sent
+  as their JSON text; the list is reported as `query-serialization-style`.
 - **A query parameter or form member that is a value or a list of them reads both.** The generated
-  server read only the first of several values.
+  server read only the first of several values. A parameter that is one of several lists is now sent
+  and read as a list, also in a style that only lists have, for which it was left out.
 - **A `deepObject` member of a form body reaches the handler,** where the generated server dropped
   it.
+- **Breaking: a form body that can be `null` or is an alias follows its `encoding`,** which both sides
+  ignored. An object under `explode: false` goes as `k,v` there, so update both sides together.
+- **A form body that is not an object is an error,** where the client sent an empty one.
 - **An empty body is no longer missing where it is a value,** such as a required file without bytes
+<<<<<<< HEAD
   or a required form with nothing set, which the generated server refused with a `400`.
 >>>>>>> 54376a7 (fix(serve,style): read every value a parameter, form or body carries)
+||||||| parent of 0f820b0 (refactor(api): share one reading plan per type within brackets)
+  or a required form with nothing set, which the generated server refused with a `400`.
+=======
+  or a required form with nothing set, which the generated server refused with a `400`. An optional
+  multipart body that is left out is `None`, also without a `Content-Type`.
+>>>>>>> 0f820b0 (refactor(api): share one reading plan per type within brackets)
 
 ## v0.3.0
 

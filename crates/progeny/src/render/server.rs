@@ -16,6 +16,8 @@
 //!   with the request's context, so error replies are shaped in one place and overridden in one
 //!   place — a trait method rather than a hook system.
 
+use std::collections::BTreeMap;
+
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
@@ -25,7 +27,7 @@ use crate::api::{
     type_suffix,
 };
 use crate::config::Config;
-use crate::contract::{Contracts, RustIdent, TypeRef};
+use crate::contract::{Contracts, Namer, RustIdent, TypeIndex, TypeRef};
 
 use super::types::{docs as docs_of, response_type_path, type_path as type_tokens};
 
@@ -42,10 +44,12 @@ pub(super) fn render(model: &ApiModel, contracts: &Contracts, config: &Config) -
     let methods = servable
         .iter()
         .map(|(operation, _)| trait_method(operation, contracts, config));
+    let shared = SharedReadings::new(servable.iter().map(|(operation, _)| *operation), contracts);
     let items = servable
         .iter()
         .map(|(operation, _)| operation_items(operation, contracts, config));
-    let routes = router(&servable, config);
+    let readings = shared.render();
+    let routes = router(&servable, &shared, config);
 
     quote! {
         //! The serving side.
@@ -132,6 +136,8 @@ pub(super) fn render(model: &ApiModel, contracts: &Contracts, config: &Config) -
         }
 
         #(#items)*
+
+        #readings
 
         #routes
     }
@@ -821,7 +827,11 @@ fn header_docs(header: &ResponseHeader, config: &Config) -> TokenStream {
 /// Registers exactly the routes the classifier accepted, which is why the `axum`-panics-at-startup
 /// failure mode is unreachable rather than unlikely: a route the router would refuse never became
 /// a trait method in the first place.
-fn router(servable: &[(&OperationContract, &RegistrableRoute)], config: &Config) -> TokenStream {
+fn router(
+    servable: &[(&OperationContract, &RegistrableRoute)],
+    shared: &SharedReadings,
+    config: &Config,
+) -> TokenStream {
     // Grouped by path so that two methods on one route are one `route()` call with two handlers,
     // which is what `axum` requires — registering the same path twice panics even when the methods
     // differ.
@@ -904,7 +914,7 @@ fn router(servable: &[(&OperationContract, &RegistrableRoute)], config: &Config)
 
     let handlers = servable
         .iter()
-        .map(|(operation, _)| handler_fn(operation, config));
+        .map(|(operation, _)| handler_fn(operation, shared, config));
 
     // `http` names its constants by the request-line token, so the reflection's method table is
     // this table too.
@@ -959,37 +969,91 @@ fn content_source(param: &ParamContract, source: TokenStream) -> TokenStream {
     }
 }
 
-/// A reading plan as the `support::Reading` value that carries it.
-///
-/// Spelled inline at each position rather than named once, because the common plans are a single
-/// unit variant and a named table would cost more source than it saves.
-/// Every part is a constant expression, so the reference the reader takes is promoted to
-/// `'static`.
-fn reading_tokens(reading: &Reading) -> TokenStream {
-    match reading {
-        Reading::Keep => quote! { support::Reading::Keep },
-        Reading::Spelled => quote! { support::Reading::Spelled },
-        Reading::Items(row) => {
-            let row = reading_tokens(row);
-            quote! { support::Reading::Items(&#row) }
-        }
-        Reading::Tuple(rows) => {
-            let rows = rows.iter().map(reading_tokens);
-            quote! { support::Reading::Tuple(&[#(#rows),*]) }
-        }
-        Reading::Object { members, others } => {
-            let members = members.iter().map(|MemberReading { wire_name, reading }| {
-                let reading = reading_tokens(reading);
-                quote! { (#wire_name, #reading) }
-            });
-            let others = reading_tokens(others);
-            quote! {
-                support::Reading::Object { members: &[#(#members),*], others: &#others }
+/// The plans that the operations' own plans leave to a `static`, one per type.
+struct SharedReadings {
+    plans: BTreeMap<TypeIndex, Reading>,
+    names: BTreeMap<TypeIndex, proc_macro2::Ident>,
+}
+
+impl SharedReadings {
+    fn new<'a>(
+        operations: impl Iterator<Item = &'a OperationContract>,
+        contracts: &Contracts,
+    ) -> Self {
+        let readings = operations.flat_map(|operation| {
+            let body = match &operation.body {
+                Some(
+                    BodyContract::Form { reading, .. } | BodyContract::Multipart { reading, .. },
+                ) => Some(reading),
+                _ => None,
+            };
+            let params = operation.params.iter().map(|param| &param.reading);
+            params.chain(body)
+        });
+        let plans = crate::api::reading::shared(readings, contracts);
+        let mut namer = Namer::default();
+        let names = plans
+            .keys()
+            .map(|index| {
+                let of = contracts
+                    .get(*index)
+                    .map_or("", |contract| contract.rust_name().as_str());
+                let name = RustIdent::method(&["reading".to_owned(), of.to_owned()]);
+                let name = namer.unique(name).as_str().to_uppercase();
+                (*index, format_ident!("{name}"))
+            })
+            .collect();
+        Self { plans, names }
+    }
+
+    fn render(&self) -> TokenStream {
+        let statics = self.names.iter().filter_map(|(index, name)| {
+            let plan = self.value(self.plans.get(index)?);
+            Some(quote! { static #name: support::Reading = #plan; })
+        });
+        quote! { #(#statics)* }
+    }
+
+    /// A reading plan as a reference to the `support::Reading` that carries it.
+    fn reference(&self, reading: &Reading) -> TokenStream {
+        let value = self.value(reading);
+        quote! { &#value }
+    }
+
+    /// A reading plan as the `support::Reading` that carries it.
+    ///
+    /// Spelled inline at each position rather than named once, because the common plans are a
+    /// single unit variant and a named table would cost more source than it saves.
+    fn value(&self, reading: &Reading) -> TokenStream {
+        match reading {
+            Reading::Keep => quote! { support::Reading::Keep },
+            Reading::Spelled => quote! { support::Reading::Spelled },
+            Reading::Items(row) => {
+                let row = self.reference(row);
+                quote! { support::Reading::Items(#row) }
             }
-        }
-        Reading::Whole(row) => {
-            let row = reading_tokens(row);
-            quote! { support::Reading::Whole(&#row) }
+            Reading::Tuple(rows) => {
+                let rows = rows.iter().map(|row| self.reference(row));
+                quote! { support::Reading::Tuple(&[#(#rows),*]) }
+            }
+            Reading::Object { members, others } => {
+                let members = members.iter().map(|MemberReading { wire_name, reading }| {
+                    let reading = self.reference(reading);
+                    quote! { (#wire_name, #reading) }
+                });
+                let others = self.reference(others);
+                quote! {
+                    support::Reading::Object { members: &[#(#members),*], others: #others }
+                }
+            }
+            Reading::Whole(row) => {
+                let row = self.reference(row);
+                quote! { support::Reading::Whole(#row) }
+            }
+            Reading::Shared(index) => {
+                let name = self.names.get(index);
+                quote! { #name }
+            }
         }
     }
 }
@@ -999,7 +1063,11 @@ fn reading_tokens(reading: &Reading) -> TokenStream {
 /// Generated as a free function per operation rather than a closure so that its extraction is
 /// readable in the emitted source, which is the thing a reader of a checked-in generated crate is
 /// actually going to look at.
-fn handler_fn(operation: &OperationContract, config: &Config) -> TokenStream {
+fn handler_fn(
+    operation: &OperationContract,
+    shared: &SharedReadings,
+    config: &Config,
+) -> TokenStream {
     let name = handler_name(operation);
     let method = ident(&operation.rust_name);
     let response = response_name(operation);
@@ -1025,7 +1093,7 @@ fn handler_fn(operation: &OperationContract, config: &Config) -> TokenStream {
             // is an array or a scalar with a comma in it.
             let array = param.style.array();
             let object = param.style.object();
-            let reading = reading_tokens(&param.reading);
+            let reading = shared.reference(&param.reading);
             let source = match location {
                 Location::Path => {
                     quote! {
@@ -1059,7 +1127,7 @@ fn handler_fn(operation: &OperationContract, config: &Config) -> TokenStream {
             };
             let source = content_source(param, source);
             quote! {
-                #field: match support::read(#source, #wire, #required, #operation_label, &#reading) {
+                #field: match support::read(#source, #wire, #required, #operation_label, #reading) {
                     ::std::result::Result::Ok(value) => value,
                     ::std::result::Result::Err(rejection) => {
                         return api.on_rejection(&context, rejection);
@@ -1074,6 +1142,7 @@ fn handler_fn(operation: &OperationContract, config: &Config) -> TokenStream {
     if let Some(body) = &operation.body {
         let read = body_extraction(
             body,
+            shared,
             operation_label,
             config,
             super::client::content_type_param(operation).is_some(),
@@ -1137,6 +1206,7 @@ fn request_head(decodes: bool) -> TokenStream {
 /// Reading the request body into whatever the description said it is.
 fn body_extraction(
     body: &BodyContract,
+    shared: &SharedReadings,
     operation: &str,
     config: &Config,
     content_type_declared: bool,
@@ -1149,28 +1219,28 @@ fn body_extraction(
             ..
         } => (
             accepts.clone().unwrap_or_else(|| content_type.clone()),
-            quote! { support::json_body(incoming).await },
+            quote! { support::json_body },
         ),
         BodyContract::Form { specs, reading, .. } => {
-            let reading = reading_tokens(reading);
+            let reading = shared.reference(reading);
             let specs = super::client::form_specs(specs);
             (
                 "application/x-www-form-urlencoded".to_owned(),
-                quote! { support::form_body(incoming, #specs, &#reading).await },
+                // A constant, because a plan that names a `static` is not promoted to one.
+                quote! { |body| support::form_body(body, #specs, const { #reading }) },
             )
         }
         BodyContract::Multipart { parts, reading, .. } => {
-            let reading = reading_tokens(reading);
+            let reading = shared.reference(reading);
             let specs = super::client::part_specs(parts);
             (
                 "multipart/form-data".to_owned(),
-                quote! { support::multipart_body(incoming, #specs, &#reading).await },
+                quote! { |body| support::multipart_body(body, #specs, #reading) },
             )
         }
-        BodyContract::Text { content_type, .. } => (
-            content_type.clone(),
-            quote! { support::text_body(incoming).await },
-        ),
+        BodyContract::Text { content_type, .. } => {
+            (content_type.clone(), quote! { support::text_body })
+        }
         BodyContract::Bytes {
             content_type,
             accepts,
@@ -1181,9 +1251,9 @@ fn body_extraction(
             // so the seam converts — or the generated crate does not compile.
             let read = match config.formats.bytes {
                 crate::config::BytesRepr::Bytes => quote! {
-                    support::byte_body(incoming).await.map(::bytes::Bytes::from)
+                    |body| support::byte_body(body).map(::bytes::Bytes::from)
                 },
-                crate::config::BytesRepr::Vec => quote! { support::byte_body(incoming).await },
+                crate::config::BytesRepr::Vec => quote! { support::byte_body },
             };
             (
                 accepts.clone().unwrap_or_else(|| content_type.clone()),
@@ -1234,7 +1304,7 @@ fn body_extraction(
     });
     quote! {
         #gate
-        let body = match #reader(#read, #operation) {
+        let body = match #reader(incoming, #operation, #read).await {
             ::std::result::Result::Ok(value) => value,
             ::std::result::Result::Err(rejection) => {
                 return api.on_rejection(&context, rejection);

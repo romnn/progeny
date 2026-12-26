@@ -215,13 +215,13 @@ pub enum Reading {
     /// [`Self::Spelled`].
     ///
     /// A lone string is parsed once when it spells a JSON array, and is otherwise unchanged.
-    Tuple(&'static [Reading]),
+    Tuple(&'static [&'static Reading]),
     /// An object whose members are each read by the row that names them, and by `others` where no
     /// row does.
     ///
     /// A lone string is parsed once when it spells a JSON object, and is otherwise unchanged.
     Object {
-        members: &'static [(&'static str, Reading)],
+        members: &'static [(&'static str, &'static Reading)],
         others: &'static Reading,
     },
     /// A compound that arrives either as one JSON text of the whole value or already rebuilt.
@@ -267,7 +267,8 @@ fn read_by(value: Value, reading: &Reading) -> Value {
                 .into_iter()
                 .enumerate()
                 .map(|(position, item)| {
-                    read_by(item, rows.get(position).unwrap_or(&Reading::Spelled))
+                    let row = rows.get(position).copied();
+                    read_by(item, row.unwrap_or(&Reading::Spelled))
                 })
                 .collect(),
         ),
@@ -280,7 +281,7 @@ fn read_by(value: Value, reading: &Reading) -> Value {
                     let row = members
                         .iter()
                         .find(|(member, _)| *member == name)
-                        .map_or(*others, |(_, row)| row);
+                        .map_or(*others, |(_, row)| *row);
                     let field = read_by(field, row);
                     (name, field)
                 })
@@ -340,63 +341,6 @@ fn spelled(value: Value) -> Value {
     }
 }
 
-/// What a request body decoded to, and whether there was one.
-///
-/// HTTP cannot tell an empty body from an absent one, so only the description can say which one an
-/// empty body is.
-#[derive(Debug)]
-pub struct Body<T, E> {
-    pub is_empty: bool,
-    pub decoded: Result<T, E>,
-}
-
-impl<T, E> Body<T, E> {
-    /// The same body as another type.
-    pub fn map<U>(self, convert: impl FnOnce(T) -> U) -> Body<U, E> {
-        Body {
-            is_empty: self.is_empty,
-            decoded: self.decoded.map(convert),
-        }
-    }
-}
-
-/// A body the description marked required, which an empty one is where it decodes: a file without
-/// bytes, or a form with nothing set.
-///
-/// Split from [`optional_body`] rather than taking a flag, so that the handler's argument is `T`
-/// where the description said required and `Option<T>` where it did not — the same distinction the
-/// parameter structs carry, made by the type rather than by a check the handler has to repeat.
-///
-/// # Errors
-/// When the body is absent, or present and unreadable.
-pub fn required_body<T, E: std::fmt::Display>(
-    body: Body<T, E>,
-    operation: &'static str,
-) -> Result<T, Rejection> {
-    match body.decoded {
-        Ok(value) => Ok(value),
-        Err(_) if body.is_empty => Err(Rejection::MissingBody { operation }),
-        Err(source) => Err(Rejection::InvalidBody {
-            operation,
-            detail: source.to_string(),
-        }),
-    }
-}
-
-/// A body the description did not mark required, where an empty one is absent.
-///
-/// # Errors
-/// When the body is present and unreadable.
-pub fn optional_body<T, E: std::fmt::Display>(
-    body: Body<T, E>,
-    operation: &'static str,
-) -> Result<Option<T>, Rejection> {
-    if body.is_empty {
-        return Ok(None);
-    }
-    required_body(body, operation).map(Some)
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -405,9 +349,7 @@ mod tests {
     use color_eyre::eyre::{self, OptionExt as _};
     use serde_json::json;
 
-    use super::{
-        Body, Reading, Rejection, RejectionResponse, optional_body, read, required_body, typed,
-    };
+    use super::{Reading, Rejection, RejectionResponse, read, typed};
 
     /// The reader inverts exactly what the writer emits, one compound level deep.
     ///
@@ -538,7 +480,7 @@ mod tests {
             rating: i32,
         }
         let reading = Reading::Object {
-            members: &[("note", Reading::Keep), ("rating", Reading::Spelled)],
+            members: &[("note", &Reading::Keep), ("rating", &Reading::Spelled)],
             others: &Reading::Spelled,
         };
         let parsed: Upload = typed(json!({"note": "a note", "rating": "4"}), &reading)?;
@@ -561,7 +503,7 @@ mod tests {
             count: i64,
         }
         let reading = Reading::Object {
-            members: &[("label", Reading::Keep), ("count", Reading::Spelled)],
+            members: &[("label", &Reading::Keep), ("count", &Reading::Spelled)],
             others: &Reading::Spelled,
         };
         let parsed: Login = typed(json!({"label": "true", "count": "4"}), &reading)?;
@@ -596,7 +538,7 @@ mod tests {
         let labels: Labels = typed(
             arrived.clone(),
             &Reading::Object {
-                members: &[("count", Reading::Spelled)],
+                members: &[("count", &Reading::Spelled)],
                 others: &Reading::Keep,
             },
         )?;
@@ -613,7 +555,7 @@ mod tests {
         let counts: Counts = typed(
             json!({"count": "4", "other": "7"}),
             &Reading::Object {
-                members: &[("count", Reading::Spelled)],
+                members: &[("count", &Reading::Spelled)],
                 others: &Reading::Spelled,
             },
         )?;
@@ -637,13 +579,13 @@ mod tests {
     fn a_tuple_is_read_position_by_position() {
         let pair: (String, i64) = typed(
             json!(["9", "4"]),
-            &Reading::Tuple(&[Reading::Keep, Reading::Spelled]),
+            &Reading::Tuple(&[&Reading::Keep, &Reading::Spelled]),
         )?;
         assert_eq!(pair, ("9".to_owned(), 4));
         // A tuple written as one JSON text is parsed once and not read any further.
         let pair: (String, i64) = typed(
             json!(r#"["9",4]"#),
-            &Reading::Tuple(&[Reading::Keep, Reading::Spelled]),
+            &Reading::Tuple(&[&Reading::Keep, &Reading::Spelled]),
         )?;
         assert_eq!(pair, ("9".to_owned(), 4));
     }
@@ -690,7 +632,7 @@ mod tests {
             cursor: String,
         }
         let reading = Reading::Object {
-            members: &[("number", Reading::Spelled), ("cursor", Reading::Keep)],
+            members: &[("number", &Reading::Spelled), ("cursor", &Reading::Keep)],
             others: &Reading::Spelled,
         };
         let page: Page = typed(json!({"number": "2", "cursor": "20"}), &reading)?;
@@ -735,7 +677,7 @@ mod tests {
             count: i64,
         }
         let reading = Reading::Object {
-            members: &[("label", Reading::Keep), ("count", Reading::Spelled)],
+            members: &[("label", &Reading::Keep), ("count", &Reading::Spelled)],
             others: &Reading::Spelled,
         };
         let rejected = typed::<Login>(json!({"label": 4, "count": "4"}), &reading)
@@ -744,28 +686,6 @@ mod tests {
         assert!(
             rejected.to_string().contains("expected a string"),
             "{rejected}"
-        );
-    }
-
-    #[test_util::test]
-    fn an_empty_body_is_absent_where_it_is_optional_or_does_not_decode() {
-        let body = |is_empty, decoded: Result<i32, &'static str>| Body { is_empty, decoded };
-        let operation = "createPet";
-        assert_eq!(optional_body(body(true, Ok(0)), operation)?, None);
-        assert_eq!(optional_body(body(true, Err("no JSON")), operation)?, None);
-        assert_eq!(optional_body(body(false, Ok(1)), operation)?, Some(1));
-        // Such as a file without bytes, or a form with nothing set.
-        assert_eq!(required_body(body(true, Ok(0)), operation)?, 0);
-        assert_eq!(
-            required_body(body(true, Err("no JSON")), operation),
-            Err(Rejection::MissingBody { operation })
-        );
-        assert_eq!(
-            required_body(body(false, Err("no JSON")), operation),
-            Err(Rejection::InvalidBody {
-                operation,
-                detail: "no JSON".to_owned()
-            })
         );
     }
 

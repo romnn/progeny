@@ -79,7 +79,7 @@ pub fn query_pairs(
         },
         Value::Object(members) => match (style, explode) {
             // `a[x]=1`: the one style that keeps the member names addressable.
-            (Style::DeepObject, _) => bracketed(name, members),
+            (Style::DeepObject, _) => bracketed(name, members, BRACKET_LEVELS),
             // Exploded form drops the parameter name entirely: each member becomes its own pair.
             (
                 Style::Form
@@ -118,26 +118,37 @@ pub fn query_pairs(
     }
 }
 
-/// The members of an object as `name[key]`, and those of an object among them as `name[key][inner]`.
+/// How many keys in brackets lead to a member of a `deepObject`.
+///
+/// Both ends keep to it: the client writes an object below them as its JSON text, and the server
+/// reads the rest of a longer key as the name of its last member, because a request could
+/// otherwise nest its values as deeply as it is long.
+/// `qs`, the reader most such servers use, has the same limit.
+const BRACKET_LEVELS: usize = 5;
+
+/// The members of an object as `name[key]`, and those of an object among them as `name[key][inner]`
+/// down to `levels` keys.
 ///
 /// A list has no such spelling that every server reads, so it goes as its JSON text, and so does an
 /// object with nothing in it, which has no key to write.
-fn bracketed(name: &str, members: &serde_json::Map<String, Value>) -> Vec<(String, String)> {
-    members
-        .iter()
-        .filter(|(_, value)| !value.is_null())
-        .flat_map(|(key, value)| {
-            let name = format!("{name}[{key}]");
-            let inner = match value {
-                Value::Object(inner) => bracketed(&name, inner),
-                other => return vec![(name, scalar(other))],
-            };
-            if inner.is_empty() {
-                return vec![(name, "{}".to_owned())];
-            }
-            inner
-        })
-        .collect()
+fn bracketed(
+    name: &str,
+    members: &serde_json::Map<String, Value>,
+    levels: usize,
+) -> Vec<(String, String)> {
+    let members = members.iter().filter(|(_, value)| !value.is_null());
+    let pairs = members.flat_map(|(key, value)| {
+        let name = format!("{name}[{key}]");
+        let inner = match value {
+            Value::Object(inner) if levels > 1 => bracketed(&name, inner, levels - 1),
+            other => return vec![(name, scalar(other))],
+        };
+        if inner.is_empty() {
+            return vec![(name, "{}".to_owned())];
+        }
+        inner
+    });
+    pairs.collect()
 }
 
 /// What the document said about one member of a form body, when it said anything.
@@ -170,13 +181,11 @@ pub struct FormSpec {
 /// Space becomes `%20` rather than `+`. Both are accepted everywhere — `+` is the older form and
 /// `%20` is what percent-encoding means — and reusing one encoder is worth more than matching a
 /// convention that has no reader which rejects the alternative.
+///
+/// `None` for a value that is not an object, which has no member names to write.
 #[must_use]
-pub fn form_body(value: &Value, specs: &[FormSpec]) -> String {
-    let Some(members) = value.as_object() else {
-        // A form body that is not an object has no member names, and inventing one would be
-        // inventing the wire format. An empty body says what actually happened.
-        return String::new();
-    };
+pub fn form_body(value: &Value, specs: &[FormSpec]) -> Option<String> {
+    let members = value.as_object()?;
     let mut pairs: Vec<(String, String)> = Vec::new();
     for (name, member) in members {
         // The default for a form body is exploded `form`, which is the same default a query
@@ -207,11 +216,11 @@ pub fn form_body(value: &Value, specs: &[FormSpec]) -> String {
         }
         pairs.extend(query_pairs(name, member, style, explode));
     }
-    pairs
+    let pairs: Vec<String> = pairs
         .iter()
         .map(|(name, value)| format!("{}={}", encode(name), encode(value)))
-        .collect::<Vec<_>>()
-        .join("&")
+        .collect();
+    Some(pairs.join("&"))
 }
 
 /// How the description serializes one query parameter: the row [`from_query`] reads it by.
@@ -284,10 +293,9 @@ fn split_query(query: &str, plus: bool) -> Vec<(String, String)> {
 /// `a[x]=1`: the members are addressable, so the object is rebuilt from the keys.
 fn deep_object(pairs: &[(String, String)], name: &str) -> Option<Value> {
     let mut members = serde_json::Map::new();
-    let mut room = BRACKET_OBJECTS;
     for (key, value) in pairs {
         if let Some(path) = bracket_path(key, name) {
-            insert_at(&mut members, path, value, &mut room);
+            insert_at(&mut members, path, value);
         }
     }
     (!members.is_empty()).then_some(Value::Object(members))
@@ -298,30 +306,10 @@ fn bracket_path<'a>(key: &'a str, name: &str) -> Option<&'a str> {
     key.strip_prefix(name)?.strip_prefix('[')?.strip_suffix(']')
 }
 
-/// How many objects within each other a bracketed key can ask for.
-///
-/// The sender writes the key, and dropping a value nested as deeply as a request is long would
-/// overflow the stack.
-/// The rest of a longer key is the name of its last member.
-pub(crate) const BRACKET_LEVELS: usize = 32;
-
-/// How many objects the bracketed keys of one request can ask for beside the first.
-///
-/// An object takes some hundred times the memory of the two brackets that ask for it.
-/// The keys that come after these name members of the first one.
-const BRACKET_OBJECTS: usize = 10_000;
-
-/// Puts `value` where `path` leads, over whatever an earlier pair put there, with `room` for that
-/// many more objects.
-fn insert_at(
-    members: &mut serde_json::Map<String, Value>,
-    path: &str,
-    value: &str,
-    room: &mut usize,
-) {
+/// Puts `value` where `path` leads, over whatever an earlier pair put there.
+fn insert_at(members: &mut serde_json::Map<String, Value>, path: &str, value: &str) {
     let mut members = members;
-    let levels = BRACKET_LEVELS.min(room.saturating_add(1));
-    let mut keys = path.splitn(levels, "][").peekable();
+    let mut keys = path.splitn(BRACKET_LEVELS, "][").peekable();
     while let Some(key) = keys.next() {
         if keys.peek().is_none() {
             members.insert(key.to_owned(), Value::String(value.to_owned()));
@@ -330,7 +318,6 @@ fn insert_at(
         let member = members.entry(key).or_insert(Value::Null);
         if !member.is_object() {
             *member = Value::Object(serde_json::Map::new());
-            *room = room.saturating_sub(1);
         }
         let Value::Object(inner) = member else { return };
         members = inner;
@@ -427,14 +414,16 @@ pub fn query_object(query: &str, specs: &[FormSpec]) -> Value {
     let mut grouped: std::collections::BTreeMap<&str, Vec<&str>> =
         std::collections::BTreeMap::new();
     let mut members = serde_json::Map::new();
-    let mut room = BRACKET_OBJECTS;
+    // `meta[k]` is a key of the member `meta`, which only its row can say.
+    let in_brackets: Vec<&str> = specs
+        .iter()
+        .filter(|spec| spec.style == Style::DeepObject)
+        .map(|spec| spec.name)
+        .collect();
     for (key, value) in &pairs {
-        // `meta[k]` is a key of the member `meta`, which only its row can say.
-        let mut rows = specs.iter().filter(|spec| spec.style == Style::DeepObject);
-        let deep = match key.ends_with(']') {
-            true => rows.find_map(|spec| Some((spec.name, bracket_path(key, spec.name)?))),
-            false => None,
-        };
+        let deep = in_brackets
+            .iter()
+            .find_map(|name| Some((*name, bracket_path(key, name)?)));
         let Some((name, path)) = deep else {
             grouped.entry(key).or_default().push(value);
             continue;
@@ -443,7 +432,7 @@ pub fn query_object(query: &str, specs: &[FormSpec]) -> Value {
             .entry(name)
             .or_insert_with(|| Value::Object(serde_json::Map::new()));
         if let Value::Object(member) = member {
-            insert_at(member, path, value, &mut room);
+            insert_at(member, path, value);
         }
     }
     for (name, values) in grouped {
@@ -966,17 +955,17 @@ mod tests {
             array: Some(false),
             object: Some(true),
         }];
-        let body = form_body(&json!({"cfg": {"k": "v"}}), &specs);
+        let body = form_body(&json!({"cfg": {"k": "v"}}), &specs).unwrap_or_default();
         assert_eq!(body, "cfg=k%2Cv");
         assert_eq!(query_object(&body, &specs), json!({"cfg": {"k": "v"}}));
 
         // A member that is not a string is re-read as the value it spells.
-        let body = form_body(&json!({"cfg": {"k": "v", "n": 1}}), &specs);
+        let body = form_body(&json!({"cfg": {"k": "v", "n": 1}}), &specs).unwrap_or_default();
         let reading = Reading::Object {
             members: &[(
                 "cfg",
-                Reading::Object {
-                    members: &[("k", Reading::Keep), ("n", Reading::Spelled)],
+                &Reading::Object {
+                    members: &[("k", &Reading::Keep), ("n", &Reading::Spelled)],
                     others: &Reading::Spelled,
                 },
             )],
@@ -998,7 +987,7 @@ mod tests {
             object: None,
             ..specs[0]
         }];
-        let body = form_body(&json!({"cfg": {"k": "v"}}), &unknown);
+        let body = form_body(&json!({"cfg": {"k": "v"}}), &unknown).unwrap_or_default();
         assert_eq!(
             query_object(&body, &unknown),
             json!({"cfg": r#"{"k":"v"}"#})
@@ -1028,8 +1017,8 @@ mod tests {
         let reading = Reading::Object {
             members: &[(
                 "payload",
-                Reading::Object {
-                    members: &[("label", Reading::Keep), ("count", Reading::Spelled)],
+                &Reading::Object {
+                    members: &[("label", &Reading::Keep), ("count", &Reading::Spelled)],
                     others: &Reading::Spelled,
                 },
             )],
@@ -1076,7 +1065,7 @@ mod tests {
         let labels: Labels = typed(
             arrived,
             &Reading::Object {
-                members: &[("count", Reading::Spelled)],
+                members: &[("count", &Reading::Spelled)],
                 others: &Reading::Keep,
             },
         )?;
@@ -1092,7 +1081,7 @@ mod tests {
         let counts: Counts = typed(
             query_object("count=4&extra=7", &specs),
             &Reading::Object {
-                members: &[("count", Reading::Spelled)],
+                members: &[("count", &Reading::Spelled)],
                 others: &Reading::Spelled,
             },
         )?;
@@ -1122,7 +1111,7 @@ mod tests {
             true,
             "listPets",
             &Reading::Object {
-                members: &[("count", Reading::Spelled)],
+                members: &[("count", &Reading::Spelled)],
                 others: &Reading::Keep,
             },
         )?;
@@ -1149,7 +1138,7 @@ mod tests {
             others: &Reading::Items(&Reading::Keep),
         };
         for elements in [vec!["[]"], vec!["a", "[]"]] {
-            let body = form_body(&json!({ "tags": elements }), &[]);
+            let body = form_body(&json!({ "tags": elements }), &[]).unwrap_or_default();
             let read: Body = typed(query_object(&body, &[]), &reading)?;
             assert_eq!(
                 read.extra,
@@ -1188,7 +1177,7 @@ mod tests {
             "p",
             true,
             "listPets",
-            &Reading::Tuple(&[Reading::Keep, Reading::Spelled]),
+            &Reading::Tuple(&[&Reading::Keep, &Reading::Spelled]),
         )?;
         assert_eq!(pair, ("9".to_owned(), 4));
     }
@@ -1226,41 +1215,26 @@ mod tests {
             ("p[a]=1&p[a][b]=2", json!({"a": {"b": "2"}})),
             ("p[a][b]=2&p[a]=1", json!({"a": "1"})),
             ("p[]=1&p[a=2&px[a]=3", json!({"": "1"})),
+            (
+                "p[a][b][c][d][e][f][g]=1",
+                json!({"a": {"b": {"c": {"d": {"e][f][g": "1"}}}}}),
+            ),
         ] {
             assert_eq!(from_query(query, "p", DEEP), Some(expected), "{query}");
         }
-
-        let deep = format!("p{}=1", "[a]".repeat(100_000));
-        let mut depth = 0;
-        let mut value = from_query(&deep, "p", DEEP).unwrap_or_default();
-        while let Some(inner) = value.get_mut("a").map(serde_json::Value::take) {
-            depth += 1;
-            value = inner;
-        }
-        assert_eq!(depth, super::BRACKET_LEVELS - 1);
     }
 
-    /// Two bytes ask for an object, so a request that asks for a million gets some thousand.
+    /// The client stops at the level where the server does, so no object comes back as another.
     #[test]
-    fn brackets_ask_for_a_limited_number_of_objects() {
-        let body: String = (0..5_000)
-            .map(|index| format!("m[{index}]{}=v&", "[a]".repeat(30)))
-            .collect::<Vec<_>>()
-            .concat();
-        let specs = [FormSpec {
-            name: "m",
-            style: Style::DeepObject,
-            explode: true,
-            array: Some(false),
-            object: Some(true),
-        }];
-        let value = query_object(&body, &specs);
-        let objects = value.to_string().matches('{').count();
-        assert!(objects <= super::BRACKET_OBJECTS + 2, "{objects}");
-        // What follows is still there, under its own name.
+    fn an_object_below_the_last_bracket_is_its_json_text() {
+        let value = json!({"a": {"b": {"c": {"d": {"e": {"f": {"g": 1}}}}}}});
+        let pairs = query_pairs("p", &value, Style::DeepObject, true);
+        let expected = ("p[a][b][c][d][e]".to_owned(), r#"{"f":{"g":1}}"#.to_owned());
+        assert_eq!(pairs, [expected]);
+        let query = format!("{}={}", pairs[0].0, pairs[0].1);
         assert_eq!(
-            value["m"].as_object().map(serde_json::Map::len),
-            Some(5_000)
+            from_query(&query, "p", DEEP),
+            Some(json!({"a": {"b": {"c": {"d": {"e": r#"{"f":{"g":1}}"#}}}}}))
         );
     }
 
@@ -1295,7 +1269,7 @@ mod tests {
             object: Some(true),
         }];
         let value = json!({"a": "b", "meta": {"k": "v", "in": {"n": "1"}}});
-        let body = form_body(&value, &specs);
+        let body = form_body(&value, &specs).unwrap_or_default();
         assert_eq!(body, "a=b&meta%5Bin%5D%5Bn%5D=1&meta%5Bk%5D=v");
         assert_eq!(query_object(&body, &specs), value);
     }
@@ -1710,24 +1684,23 @@ mod tests {
 
     #[test]
     fn a_form_body_is_a_query_string_in_the_body_position() {
+        let grant = json!({"grant_type": "client_credentials", "scope": "read"});
         assert_eq!(
-            form_body(
-                &json!({"grant_type": "client_credentials", "scope": "read"}),
-                &[]
-            ),
-            "grant_type=client_credentials&scope=read"
+            form_body(&grant, &[]).as_deref(),
+            Some("grant_type=client_credentials&scope=read")
         );
         // Every value is encoded, which is the difference from the query case: there the HTTP
         // client does it, and here there is no client between this and the socket.
         assert_eq!(
-            form_body(&json!({"redirect uri": "https://example.test/cb?a=1"}), &[]),
-            "redirect%20uri=https%3A%2F%2Fexample.test%2Fcb%3Fa%3D1"
+            form_body(&json!({"redirect uri": "https://example.test/cb?a=1"}), &[]).as_deref(),
+            Some("redirect%20uri=https%3A%2F%2Fexample.test%2Fcb%3Fa%3D1")
         );
     }
 
     #[test]
     fn a_form_bodys_array_explodes_by_default() {
-        assert_eq!(form_body(&json!({"tag": ["a", "b"]}), &[]), "tag=a&tag=b");
+        let body = form_body(&json!({"tag": ["a", "b"]}), &[]);
+        assert_eq!(body.as_deref(), Some("tag=a&tag=b"));
     }
 
     #[test]
@@ -1741,7 +1714,8 @@ mod tests {
             array: Some(true),
             object: None,
         }];
-        assert_eq!(form_body(&json!({"tag": ["a", "b"]}), &specs), "tag=a%20b");
+        let body = form_body(&json!({"tag": ["a", "b"]}), &specs);
+        assert_eq!(body.as_deref(), Some("tag=a%20b"));
     }
 
     /// A row that does not know the member's shape hands the question back to repetition.
@@ -1773,7 +1747,7 @@ mod tests {
     /// no name. One pair per member, JSON for the value, is the spelling whose reader is exact.
     #[test]
     fn an_object_member_of_a_form_body_survives_as_one_pair() {
-        let body = form_body(&json!({"cfg": {"a": 1}, "name": "x"}), &[]);
+        let body = form_body(&json!({"cfg": {"a": 1}, "name": "x"}), &[]).unwrap_or_default();
         assert_eq!(body, "cfg=%7B%22a%22%3A1%7D&name=x");
         let read = super::query_object(&body, &[]);
         assert_eq!(read["cfg"], json!(r#"{"a":1}"#));
@@ -1784,12 +1758,13 @@ mod tests {
     fn a_null_member_is_absent_from_a_form_body() {
         // Same rule as a query parameter, and for the same reason: a server cannot tell an empty
         // value from an unset one.
-        assert_eq!(form_body(&json!({"a": null, "b": 1}), &[]), "b=1");
+        let body = form_body(&json!({"a": null, "b": 1}), &[]);
+        assert_eq!(body.as_deref(), Some("b=1"));
     }
 
     #[test]
-    fn a_form_body_that_is_not_an_object_is_empty() {
-        assert_eq!(form_body(&json!([1, 2]), &[]), "");
-        assert_eq!(form_body(&json!("text"), &[]), "");
+    fn a_value_that_is_not_an_object_has_no_form_body() {
+        assert_eq!(form_body(&json!([1, 2]), &[]), None);
+        assert_eq!(form_body(&json!("text"), &[]), None);
     }
 }

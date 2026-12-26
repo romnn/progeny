@@ -725,24 +725,47 @@ impl Contracts {
         current
     }
 
-    /// The members of the struct a reference names, through whatever only wraps it.
-    pub(crate) fn members_of(&self, ty: &TypeRef) -> Option<&[FieldContract]> {
-        let mut current = ty;
+    /// What `ty` is without the wrappers, aliases and newtypes around it, and the last name that
+    /// leads there, if one does.
+    ///
+    /// `None` where the names only lead back to each other.
+    pub(crate) fn underlying<'a>(
+        &'a self,
+        ty: &'a TypeRef,
+    ) -> Option<(Option<TypeIndex>, &'a TypeRef)> {
         let mut followed = std::collections::BTreeSet::new();
+        let mut name = None;
+        let mut ty = ty;
         loop {
-            current = match current {
-                TypeRef::Option(inner) | TypeRef::Presence(inner) | TypeRef::Boxed(inner) => inner,
-                TypeRef::Named(index) if followed.insert(*index) => {
-                    match self.get(*index)?.kind() {
-                        ContractKind::Struct { fields } => return Some(fields),
-                        ContractKind::Alias { target: inner } | ContractKind::Newtype { inner } => {
-                            inner
-                        }
-                        _ => return None,
+            match ty {
+                TypeRef::Option(inner) | TypeRef::Presence(inner) | TypeRef::Boxed(inner) => {
+                    ty = inner;
+                }
+                TypeRef::Named(index) => {
+                    if !followed.insert(*index) {
+                        return None;
+                    }
+                    name = Some(*index);
+                    match self.get(*index).map(TypeContract::kind) {
+                        Some(
+                            ContractKind::Alias { target: inner } | ContractKind::Newtype { inner },
+                        ) => ty = inner,
+                        _ => return Some((name, ty)),
                     }
                 }
-                _ => return None,
-            };
+                _ => return Some((name, ty)),
+            }
+        }
+    }
+
+    /// The members of `ty`, where it is a struct or leads to one.
+    pub(crate) fn members_of(&self, ty: &TypeRef) -> Option<&[FieldContract]> {
+        let (Some(index), _) = self.underlying(ty)? else {
+            return None;
+        };
+        match self.get(index)?.kind() {
+            ContractKind::Struct { fields } => Some(fields),
+            _ => None,
         }
     }
 
