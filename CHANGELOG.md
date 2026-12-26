@@ -50,12 +50,12 @@
 - **Breaking: a parameter that is one of several lists is a list.** In a style that only lists have it
   was left out, so the operation gains it, and elsewhere it is sent and read as one.
 - **A union of texts keeps its text.** The generated server read `5` or `true` as JSON where every
-  branch is a string or an enum of them, and then refused it.
+  branch is a string or an enum of them, and handed it on as `Unknown` or refused it.
 - **A `deepObject` member of a form body reaches the handler,** where the generated server dropped
   it.
 - **Breaking: a form or multipart body that can be `null` or is an alias is written like any other.**
-  Both sides ignored its `encoding` and the types of its members. An object under `explode: false`
-  goes as `k,v` there and a union with a number as JSON, so update both sides together.
+  An object under `explode: false` goes as `k,v` there where it was JSON, and a union with a number as
+  JSON where it was plain text, so update both sides together.
 - **A form body that is not an object is an error,** where the client sent an empty one.
 - **An empty body is no longer missing where it is a value,** such as a required file without bytes
 <<<<<<< HEAD

@@ -281,7 +281,8 @@ impl Plan<'_> {
                 self.struct_rows(fields, declared, captured, &[*index])
                     .into_reading()
             }
-            _ => self.of(ty, BODY_LEVELS),
+            Some((_, ty)) => self.written_out(ty, BODY_LEVELS),
+            None => Reading::Spelled,
         }
     }
 
