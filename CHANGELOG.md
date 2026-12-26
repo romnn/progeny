@@ -20,6 +20,10 @@
 - **YAML aliases count for what they hold.** A description that nests too deeply through them, or
   copies a hundred megabytes, is rejected where it ended in a crash.
 - **A YAML description that cannot be read says where the problem is,** by its place in the document.
+- **The CLI does not replace a manifest, crate root or module that it did not write.** A run into such
+  a directory stops before it writes anything.
+- **`packaging = "workspace"` writes no `README.md`.** Its text is a comment in the workspace's
+  `Cargo.toml`; delete the file an earlier version left.
 
 ## v0.3.0
 

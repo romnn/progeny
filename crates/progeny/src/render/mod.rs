@@ -261,10 +261,6 @@ fn workspace_files(
         Utf8PathBuf::from("Cargo.toml"),
         manifest::workspace(config, client_body.is_some(), server_body.is_some()),
     );
-    files.insert(
-        Utf8PathBuf::from("README.md"),
-        manifest::workspace_readme(config, client_body.is_some(), server_body.is_some()),
-    );
     insert_types_crate(
         &mut files,
         contracts,
@@ -1284,13 +1280,13 @@ mod tests {
             "{server_support}"
         );
 
-        let readme = rendered
-            .get(camino::Utf8Path::new("README.md"))
-            .ok_or_eyre("workspace README")?;
+        let workspace = &rendered[camino::Utf8Path::new("Cargo.toml")];
         assert!(
-            readme.contains("publish `api-types` before `api-client` and `api-server`"),
-            "{readme}"
+            workspace.contains("publish api-types before api-client and api-server."),
+            "{workspace}"
         );
+        // A README would replace the one of a repository that holds nothing but this workspace.
+        assert!(!rendered.contains_key(camino::Utf8Path::new("README.md")));
     }
 
     /// A string enum is open under both serde strategies: the wire bytes of every listed
