@@ -577,6 +577,10 @@ pub(super) fn crates_named(
                     collect(&header.ty, &mut formats, &mut maps);
                 }
             }
+            // The stream names its items one by one, where the page may name them as a list only.
+            if let Some(pagination) = &operation.pagination {
+                collect(&pagination.item, &mut formats, &mut maps);
+            }
         }
     }
     let dates = formats.contains(&Format::DateTime)

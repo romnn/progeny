@@ -39,7 +39,7 @@ use crate::diag::{Ctx, JsonPointer};
 use crate::resolve::ResolvedDocument;
 use crate::shape::{Docs, Shapes};
 
-pub(crate) use pagination::PaginationContract;
+pub(crate) use pagination::{PaginationContract, Wrap};
 pub(crate) use reading::{MemberReading, Reading};
 pub(crate) use registrable::RegistrableRoute;
 pub(crate) use route::{PathTemplate, Piece};
@@ -420,6 +420,21 @@ pub(crate) const MODULE_TYPES: [&str; 15] = [
     "ErrorResponse",
     "Rejection",
     "RejectionResponse",
+];
+
+/// The methods the generated `Client` and `Api` have beside the operations' own.
+///
+/// An operation is a method of both, so none of them may take one of these names.
+pub(crate) const MODULE_METHODS: [&str; 7] = [
+    // The client.
+    "base_url",
+    "client",
+    "new",
+    "observe",
+    "response_body_limit",
+    "with_client",
+    // The server.
+    "on_rejection",
 ];
 
 /// The module type that one of the operation types built from `stem` would take, if any.

@@ -39,7 +39,7 @@ use crate::shape::{Docs, IntType, ShapeKey, Shapes};
 #[cfg(feature = "harness")]
 pub(crate) use finalize::BASE as BASE_DERIVES;
 pub(crate) use lower::{Collapse, CollapseKind};
-pub(crate) use name::{Namer, RustIdent};
+pub(crate) use name::{Namer, REPORT, RustIdent};
 
 /// Which of a type's two possible forms a contract is, and where its other half lives.
 ///
@@ -1363,6 +1363,29 @@ mod tests {
         assert!(err.to_string().contains("already belongs"), "{err}");
     }
 
+    /// The report names are in `types` only under lenient decoding, so a component gives way there
+    /// alone.
+    #[test_util::test]
+    fn a_component_gives_way_to_the_report_of_a_lenient_decode() {
+        let document = with_schemas(json!({
+            "Site": {"type": "object", "properties": {"id": {"type": "string"}}},
+        }));
+        let (contracts, diagnostics) = contracts_of(document.clone(), &Config::default())?;
+        named(&contracts, "Site2")?;
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.detail().contains("taken already")),
+            "{diagnostics:?}"
+        );
+        let strict = Config {
+            decoding: crate::config::Decoding::Strict,
+            ..Config::default()
+        };
+        let (contracts, _) = contracts_of(document, &strict)?;
+        named(&contracts, "Site")?;
+    }
+
     #[test_util::test]
     fn a_configured_name_claims_first_and_a_later_component_steps_aside() {
         let mut config = Config::default();
@@ -2020,7 +2043,7 @@ mod tests {
                 "BlockedAddress": {"type": "object", "required": ["address"], "properties": {
                     "address": {"$ref": "#/components/schemas/Address"}
                 }},
-                "Lenient": {"type": "object", "properties": {
+                "Relaxed": {"type": "object", "properties": {
                     "choice": {"$ref": "#/components/schemas/Choice"},
                     "addresses": {"type": "array", "items": {"$ref": "#/components/schemas/Address"}}
                 }},
@@ -2028,7 +2051,7 @@ mod tests {
             &config,
         )?;
 
-        for name in ["Leaf", "Good", "Lenient"] {
+        for name in ["Leaf", "Good", "Relaxed"] {
             assert!(
                 named(&contracts, name)?
                     .derives()

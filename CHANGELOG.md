@@ -65,6 +65,12 @@
 - **Breaking: a `204` has no body, whatever the description declares for it,** and neither has any other
   status that HTTP sends without one. The client reported a decode error for a correct reply where a
   JSON type was declared that cannot be `null`. `bodiless-status` reports the bodies that are left out.
+- **A paginated stream compiles and runs for more pages.** A list that a strict page leaves out is an
+  empty page, nullable items come as `Option`, and `preserve-optional-nullable` no longer refuses an
+  optional, nullable cursor.
+- **Breaking: a component or an operation gives way to the names of the generated modules.** A component
+  `Site` becomes `Site2` under lenient decoding, and an operation `new` becomes `new2`, as for any other
+  name that is taken. A `names` entry that asks for one of them is refused. Most of these did not compile.
 
 ## v0.3.0
 

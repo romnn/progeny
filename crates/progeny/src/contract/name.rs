@@ -204,6 +204,17 @@ const SHADOWED: [&str; 12] = [
     "Box", "Option", "Result", "String", "Vec", "bool", "char", "f32", "f64", "i64", "str", "u64",
 ];
 
+/// What the `types` module names of the report that a lenient decode hands back.
+pub(crate) const REPORT: [&str; 7] = [
+    "Decoded",
+    "Degradation",
+    "DegradationKind",
+    "Degradations",
+    "Lenient",
+    "MemberSite",
+    "Site",
+];
+
 /// Hands out type names, keeping them unique.
 #[derive(Debug, Default)]
 pub(crate) struct Namer {
@@ -218,6 +229,13 @@ pub(crate) struct Named {
 }
 
 impl Namer {
+    /// A namer that never hands out one of `names`, which the generated source has already.
+    pub(crate) fn holding(names: &[&str]) -> Self {
+        Self {
+            taken: names.iter().map(|name| ((*name).to_owned(), 1)).collect(),
+        }
+    }
+
     /// Claim a name built from these segments.
     ///
     /// On a collision the longer context is tried first — `PetFriend` before `PetFriend2` — because

@@ -170,8 +170,6 @@ fn scopes(scheme: &SecurityScheme) -> Vec<String> {
 /// Run after every operation has claimed its method name, so an operation keeps the name its
 /// `operationId` asked for and a setter is the one that yields.
 pub(crate) fn name_setters(schemes: &mut [CredentialScheme], methods: &mut Namer) {
-    // The constructor every client has, which no operation claims.
-    methods.take(&RustIdent::method(&["with_client".to_owned()]));
     for scheme in schemes {
         scheme.setter = methods.unique(scheme.setter.clone());
     }

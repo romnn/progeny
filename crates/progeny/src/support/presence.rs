@@ -19,6 +19,15 @@ impl<T> Presence<T> {
         matches!(self, Self::Omitted)
     }
 
+    /// The carried value, or `None` for a property that is absent or `null`.
+    #[must_use]
+    pub fn into_value(self) -> Option<T> {
+        match self {
+            Self::Omitted | Self::Null => None,
+            Self::Value(value) => Some(value),
+        }
+    }
+
     /// The same presence with a carried value put through `f`.
     ///
     /// `Omitted` and `Null` carry nothing and pass through unchanged, so a value's read form
@@ -104,6 +113,14 @@ mod tests {
         assert_eq!(Presence::<i64>::Omitted.map(|n| n + 1), Presence::Omitted);
         assert_eq!(Presence::<i64>::Null.map(|n| n + 1), Presence::Null);
         assert_eq!(Presence::Value(1).map(|n| n + 1), Presence::Value(2));
+    }
+
+    /// An absent property and an explicit `null` both hold nothing.
+    #[test]
+    fn only_a_value_is_carried() {
+        assert_eq!(Presence::<i64>::Omitted.into_value(), None);
+        assert_eq!(Presence::<i64>::Null.into_value(), None);
+        assert_eq!(Presence::Value(1).into_value(), Some(1));
     }
 
     #[test_util::test]

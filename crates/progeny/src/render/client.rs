@@ -27,8 +27,8 @@ use quote::{format_ident, quote};
 
 use crate::api::{
     ApiModel, BodyContract, CredentialScheme, FormSpec, HeaderTypes, Location, OperationContract,
-    ParamContract, PartKind, PartSpec, Piece, Place, ResponseArm, ResponseBody, ResponseHeader,
-    Style, type_suffix,
+    PaginationContract, ParamContract, PartKind, PartSpec, Piece, Place, ResponseArm, ResponseBody,
+    ResponseHeader, Style, Wrap, type_suffix,
 };
 use crate::config::{BytesRepr, Config};
 use crate::contract::{Contracts, RustIdent, TypeRef};
@@ -202,7 +202,7 @@ fn reading_docs(model: &ApiModel, decoding: Decoding) -> TokenStream {
 /// `Degraded` names the operation as an `operations::Operation`, which is a type this document
 /// generated — so the verbatim runtime, which knows nothing about any one description, cannot
 /// declare either of these. `Observer` is the client's own business: only `Client::observe` makes
-/// one and only `Client::observed` calls it, so it is not part of what the module exports.
+/// one and only `observed` calls it, so it is not part of what the module exports.
 ///
 /// A strict client has `Degraded` alone, because nothing it decodes is ever degraded: see
 /// [`observer_hook`].
@@ -318,12 +318,14 @@ fn observer_hook(decoding: Decoding) -> ObserverHook {
         },
         observed: quote! {
             /// A response on its way back to the caller, shown to the observer if degraded.
+            ///
+            /// No method, because an operation of the name would define it a second time.
             fn observed<T>(
-                &self,
+                client: &Client,
                 operation: operations::Operation,
                 response: ResponseValue<T>,
             ) -> ResponseValue<T> {
-                if let ::std::option::Option::Some(observer) = &self.observer
+                if let ::std::option::Option::Some(observer) = &client.observer
                     && response.is_degraded()
                 {
                     observer.notify(Degraded {
@@ -432,8 +434,6 @@ fn client_struct(
 
             #credential_setters
 
-            #observed
-
             /// The base URL every request is built against.
             #[must_use]
             pub fn base_url(&self) -> &str {
@@ -448,6 +448,8 @@ fn client_struct(
 
             #(#methods)*
         }
+
+        #observed
     }
 }
 
@@ -908,21 +910,15 @@ fn stream(
     let item = type_tokens(&pagination.item, contracts, config);
     let failure = error_type(operation, contracts, config).name;
     let cursor = ident(&pagination.cursor_param);
-    // The next cursor is bound bare — the page member is an `Option` by [`attach`]'s own rule,
-    // and the `map` peels it — while the params field wraps the parameter's type in one
-    // `Option` per fact that makes it optional: an omitted `required`, and a nullable type of
-    // its own. The assignment restores exactly those layers.
-    let layers = operation
-        .params
+    let value = pagination
+        .cursor_wraps
         .iter()
-        .find(|param| param.rust_name == pagination.cursor_param)
-        .map_or(1, |param| {
-            usize::from(!param.required) + usize::from(matches!(param.ty, TypeRef::Option(_)))
+        .rev()
+        .fold(quote! { cursor }, |value, wrap| match wrap {
+            Wrap::Option => quote! { ::std::option::Option::Some(#value) },
+            Wrap::Presence => quote! { support::Presence::Value(#value) },
+            Wrap::Box => quote! { ::std::boxed::Box::new(#value) },
         });
-    let mut value = quote! { cursor };
-    for _ in 0..layers {
-        value = quote! { ::std::option::Option::Some(#value) };
-    }
     let assign = quote! { page_request.params.#cursor = #value; };
     // A page whose arm types a header is its payload, and the walk starts at its body.
     let body = success_arms(operation)
@@ -1004,59 +1000,93 @@ fn stream(
 
 /// The statements that take one page apart into `next` and `items`.
 ///
-/// Strict: two field walks, the next cursor cloned first so one living beside the items still
-/// reads after they are moved out. Lenient: every member on either path is an `Option`, so the
-/// page's report is asked first whether any of those members was degraded — absent, unreadable,
-/// or a list with an element skipped — and the page is refused if so, because a walk that
-/// stopped at a `None` could not tell the last page from a drifted one. After that check a
-/// `None` on the way to the items cannot happen, and the walk defaults to an empty page rather
-/// than pretending otherwise.
+/// The next cursor is cloned out of the page, so that one living beside the items still reads after
+/// they are moved out, and an absent list is an empty page.
+/// Under lenient decoding the page's report is asked first whether a member on either path was
+/// degraded — absent, unreadable, or a list with an element skipped — and the page is refused if
+/// so, because a walk that stopped at a `None` could not tell the last page from a drifted one.
 fn page_walk(
-    pagination: &crate::api::PaginationContract,
+    pagination: &PaginationContract,
     body: Option<&TokenStream>,
     contracts: &Contracts,
     config: &Config,
     decoding: Decoding,
 ) -> TokenStream {
-    let next_path = pagination
+    let guard = decoding.is_lenient().then(|| {
+        // Each member's site is the constant the holder's read form carries for it, spelled
+        // through that type's path from here: nothing in the client restates a pointer the types
+        // module owns.
+        let sites = pagination
+            .next_cursor
+            .iter()
+            .chain(&pagination.items)
+            .map(|step| {
+                let holder =
+                    type_ref_in(&TypeRef::Named(step.holder), contracts, config, Scope::Edge);
+                let constant = super::lenient::site_const(&step.rust_name);
+                quote! { #holder::#constant.site() }
+            });
+        quote! {
+            let degradations = page.degradations();
+            if [#(#sites),*].into_iter().any(|site| degradations.touches(site)) {
+                // The body is what the guard refuses; the status, the headers and the report are
+                // what a caller still needs, so the page goes back whole with its body set aside.
+                return ::std::result::Result::Err(Error::DegradedPage(
+                    ::std::boxed::Box::new(page.map(|_| ())),
+                ));
+            }
+        }
+    });
+    // The page keeps the cursor until its items are taken, so all but the cursor is borrowed.
+    let to_cursor = pagination
         .next_cursor
-        .iter()
-        .map(|step| ident(&step.rust_name));
-    let items_path = pagination.items.iter().map(|step| ident(&step.rust_name));
-    if !decoding.is_lenient() {
-        return quote! {
-            let page = page_request.send().await?.into_value() #body;
-            let next = ::std::clone::Clone::clone(&page #(.#next_path)*);
-            let items = page #(.#items_path)*;
-        };
-    }
-    // Each member's site is the constant the holder's read form carries for it, spelled through
-    // that type's path from here: nothing in the client restates a pointer the types module owns.
-    let sites = pagination
-        .next_cursor
-        .iter()
-        .chain(&pagination.items)
-        .map(|step| {
-            let holder = type_ref_in(&TypeRef::Named(step.holder), contracts, config, Scope::Edge);
-            let constant = super::lenient::site_const(&step.rust_name);
-            quote! { #holder::#constant.site() }
+        .split_last()
+        .map(|(cursor, holders)| {
+            let holders = holders.iter().map(|step| {
+                let member = ident(&step.rust_name);
+                // A holder is always there, but a read form has it in an `Option` all the same.
+                if step.wraps.contains(&Wrap::Option) {
+                    quote! { .and_then(|step| step.#member.as_ref()) }
+                } else {
+                    quote! { .map(|step| &step.#member) }
+                }
+            });
+            let member = ident(&cursor.rust_name);
+            let cursor = taken(
+                &cursor.wraps,
+                &quote! { ::std::clone::Clone::clone(&step.#member) },
+            );
+            quote! { #(#holders)* #cursor }
         });
-    let next_steps = next_path.map(|member| quote! { .and_then(|step| step.#member.as_ref()) });
-    let items_steps = items_path.map(|member| quote! { .and_then(|step| step.#member) });
+    let items = pagination.items.iter().map(|step| {
+        let member = ident(&step.rust_name);
+        taken(&step.wraps, &quote! { step.#member })
+    });
     quote! {
         let page = page_request.send().await?;
-        let degradations = page.degradations();
-        if [#(#sites),*].into_iter().any(|site| degradations.touches(site)) {
-            // The body is what the guard refuses; the status, the headers and the report are
-            // what a caller still needs, so the page goes back whole with its body set aside.
-            return ::std::result::Result::Err(Error::DegradedPage(
-                ::std::boxed::Box::new(page.map(|_| ())),
-            ));
-        }
+        #guard
         let page = page.into_value() #body;
-        let next = ::std::option::Option::Some(&page) #(#next_steps)* .cloned();
-        let items = ::std::option::Option::Some(page) #(#items_steps)* .unwrap_or_default();
+        let next = ::std::option::Option::Some(&page) #to_cursor;
+        let items = ::std::option::Option::Some(page) #(#items)* .unwrap_or_default();
     }
+}
+
+/// The step from an `Option` of a holder to an `Option` of the value that its `member` has in
+/// `wraps`.
+fn taken(wraps: &[Wrap], member: &TokenStream) -> TokenStream {
+    let mut wraps = wraps.iter();
+    let first = match wraps.next() {
+        None => quote! { .map(|step| #member) },
+        Some(Wrap::Option) => quote! { .and_then(|step| #member) },
+        Some(Wrap::Presence) => quote! { .and_then(|step| #member.into_value()) },
+        Some(Wrap::Box) => quote! { .map(|step| *#member) },
+    };
+    let rest = wraps.map(|wrap| match wrap {
+        Wrap::Option => quote! { .flatten() },
+        Wrap::Presence => quote! { .and_then(support::Presence::into_value) },
+        Wrap::Box => quote! { .map(|value| *value) },
+    });
+    quote! { #first #(#rest)* }
 }
 
 /// A per-operation response type, and the tokens declaring it when one is needed.
@@ -1991,7 +2021,7 @@ fn decode(
     };
     let observed = |response: TokenStream| {
         let variant = reading.variant;
-        quote! { self.client.observed(operations::Operation::#variant, #response) }
+        quote! { observed(self.client, operations::Operation::#variant, #response) }
     };
     let decoded = if let Some(types) = &arm.header_types {
         let group = ident(&types.group);
