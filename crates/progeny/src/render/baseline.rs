@@ -6,6 +6,8 @@
 //! Deciding them from the model would be a second copy of every one of those choices, so the
 //! manifest asks the rendered source instead, one crate at a time: a dependency nothing names is
 //! one Cargo's `unused_dependencies` lint reports in the consumer's build.
+//! It is asked while it is still parsed, because parsing the text of a large client a second time
+//! takes a good part of a run.
 //!
 //! The scan reads tokens, never text.
 //! A string literal, a doc comment included, is one token whose contents are never looked at, so
@@ -15,9 +17,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use camino::{Utf8Path, Utf8PathBuf};
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use quote::ToTokens as _;
+
+use super::manifest::Dependency;
 
 /// A crate generated code may name, which the manifest declares only where it does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -34,29 +37,20 @@ impl Baseline {
     // ast-grep-ignore: no-hand-listed-enum-variants
     const ALL: [Self; 4] = [Self::Serde, Self::SerdeJson, Self::Indoc, Self::Thiserror];
 
-    /// The name the crate is declared and spelled under.
+    /// The name the crate is spelled under.
     fn name(self) -> &'static str {
-        match self {
-            Self::Serde => "serde",
-            Self::SerdeJson => "serde_json",
-            Self::Indoc => "indoc",
-            Self::Thiserror => "thiserror",
-        }
+        self.dependency().name
     }
 
-    /// The crate's `[dependencies]` line.
-    fn dependency(self, optional: bool) -> &'static str {
-        match (self, optional) {
-            (Self::Serde, false) => r#"serde = { version = "1.0.164", features = ["derive"] }"#,
-            (Self::Serde, true) => {
-                r#"serde = { version = "1.0.164", optional = true, features = ["derive"] }"#
-            }
-            (Self::SerdeJson, false) => r#"serde_json = "1""#,
-            (Self::SerdeJson, true) => r#"serde_json = { version = "1", optional = true }"#,
-            (Self::Indoc, false) => r#"indoc = "2""#,
-            (Self::Indoc, true) => r#"indoc = { version = "2", optional = true }"#,
-            (Self::Thiserror, false) => r#"thiserror = "2""#,
-            (Self::Thiserror, true) => r#"thiserror = { version = "2", optional = true }"#,
+    fn dependency(self) -> Dependency {
+        match self {
+            Self::Serde => Dependency {
+                features: &["derive"],
+                ..Dependency::new("serde", "1.0.164")
+            },
+            Self::SerdeJson => Dependency::new("serde_json", "1"),
+            Self::Indoc => Dependency::new("indoc", "2"),
+            Self::Thiserror => Dependency::new("thiserror", "2"),
         }
     }
 
@@ -81,41 +75,38 @@ pub(super) struct BaselineUse {
 }
 
 impl BaselineUse {
-    /// Scans every `.rs` file under `src` in `files`, the rendered sources of one crate.
-    ///
-    /// An out-of-line module the crate root declares behind `#[cfg(feature = "…")]` is gated by
-    /// that feature throughout its file.
-    pub(super) fn scan(files: &BTreeMap<Utf8PathBuf, String>, src: &Utf8Path) -> Self {
-        let module_gates = files
-            .get(&src.join("lib.rs"))
-            .map(|root| module_gates(root))
-            .unwrap_or_default();
-        let mut usage = Self::default();
-        let sources = files
-            .iter()
-            .filter(|(path, _)| path.starts_with(src) && path.extension() == Some("rs"));
-        for (path, text) in sources {
-            let module = path
-                .strip_prefix(src)
-                .ok()
-                .and_then(Utf8Path::file_stem)
-                .unwrap_or_default();
-            let gate = module_gates.get(module).map(String::as_str);
-            // A file that does not parse does not compile either, so it needs no dependency.
-            if let Ok(file) = syn::parse_file(text) {
-                usage.file(&file, gate);
-            }
+    /// Scans one file of the crate, all of it behind the feature `gate` where there is one.
+    pub(super) fn scan(&mut self, file: &syn::File, gate: Option<&str>) {
+        for attribute in &file.attrs {
+            self.tokens(attribute.to_token_stream(), gate);
         }
-        usage
+        self.items(&file.items, gate);
     }
 
-    /// The `[dependencies]` lines of the named crates: plain where any use is ungated, optional
+    /// Scans each item under its own gate, those of an inline module included.
+    fn items(&mut self, items: &[syn::Item], gate: Option<&str>) {
+        for item in items {
+            if let syn::Item::Mod(module) = item
+                && let Some((_, items)) = &module.content
+            {
+                let mut attributes = module.attrs.iter();
+                let own = attributes.find_map(|attribute| cfg_feature(&attribute.meta));
+                self.items(items, own.as_deref().or(gate));
+                continue;
+            }
+            let tokens = item.to_token_stream();
+            let own = item_gate(&tokens);
+            self.tokens(tokens, own.as_deref().or(gate));
+        }
+    }
+
+    /// The named crates as dependencies: plain where any use is ungated, optional
     /// where every use is behind a feature.
-    pub(super) fn dependencies(&self) -> Vec<&'static str> {
-        self.crates
-            .iter()
-            .map(|(krate, usage)| krate.dependency(!usage.ungated))
-            .collect()
+    pub(super) fn dependencies(&self) -> impl Iterator<Item = Dependency> {
+        self.crates.iter().map(|(krate, usage)| Dependency {
+            optional: !usage.ungated,
+            ..krate.dependency()
+        })
     }
 
     /// Each feature that gates an optional crate's uses, with the `dep:` entries it turns on.
@@ -134,26 +125,6 @@ impl BaselineUse {
         }
         features
     }
-}
-
-/// The feature each out-of-line module declared in a crate root is gated by.
-fn module_gates(root: &str) -> BTreeMap<String, String> {
-    let Ok(file) = syn::parse_file(root) else {
-        return BTreeMap::new();
-    };
-    file.items
-        .iter()
-        .filter_map(|item| match item {
-            syn::Item::Mod(module) if module.content.is_none() => {
-                let feature = module
-                    .attrs
-                    .iter()
-                    .find_map(|attribute| cfg_feature(&attribute.meta))?;
-                Some((module.ident.to_string(), feature))
-            }
-            _ => None,
-        })
-        .collect()
 }
 
 /// The feature a `cfg(feature = "…")` names.
@@ -185,17 +156,6 @@ fn simple_feature(predicate: TokenStream) -> Option<String> {
 }
 
 impl BaselineUse {
-    fn file(&mut self, file: &syn::File, gate: Option<&str>) {
-        for attribute in &file.attrs {
-            self.tokens(attribute.to_token_stream(), gate);
-        }
-        for item in &file.items {
-            let tokens = item.to_token_stream();
-            let own = item_gate(&tokens);
-            self.tokens(tokens, own.as_deref().or(gate));
-        }
-    }
-
     /// Records every crate followed by `::`, at any depth. String literals and doc comments are
     /// single literal tokens, so prose names nothing.
     fn tokens(&mut self, stream: TokenStream, gate: Option<&str>) {
@@ -259,18 +219,19 @@ fn is_path_separator(first: &TokenTree, second: &TokenTree) -> bool {
 mod tests {
     use std::collections::BTreeMap;
 
-    use camino::{Utf8Path, Utf8PathBuf};
     use color_eyre::eyre;
 
     use super::{Baseline, BaselineUse, Usage};
 
-    /// Scans one crate whose `src` holds the given files.
-    fn scan(files: &[(&str, &str)]) -> BaselineUse {
-        let files: BTreeMap<Utf8PathBuf, String> = files
-            .iter()
-            .map(|&(path, text)| (Utf8Path::new("src").join(path), text.to_owned()))
-            .collect();
-        BaselineUse::scan(&files, Utf8Path::new("src"))
+    fn scan(text: &str) -> eyre::Result<BaselineUse> {
+        let mut usage = BaselineUse::default();
+        usage.scan(&syn::parse_file(text)?, None);
+        Ok(usage)
+    }
+
+    /// The lines that declare what `usage` names.
+    fn lines(usage: &BaselineUse) -> Vec<String> {
+        usage.dependencies().map(|it| it.to_string()).collect()
     }
 
     fn ungated() -> Usage {
@@ -291,16 +252,13 @@ mod tests {
     /// identifier.
     #[test_util::test]
     fn a_crate_is_named_where_a_path_continues_after_it() {
-        let usage = scan(&[(
-            "lib.rs",
-            indoc::indoc! {"
+        let usage = scan(indoc::indoc! {"
                 use serde::Serialize;
                 pub fn value() -> ::serde_json::Value {
                     let thiserror = 1;
                     ::serde_json::Value::Null
                 }
-            "},
-        )]);
+            "})?;
         assert_eq!(
             usage.crates,
             BTreeMap::from([
@@ -314,46 +272,27 @@ mod tests {
     /// compile, is prose and names nothing.
     #[test_util::test]
     fn literals_and_doc_comments_name_nothing() {
-        let usage = scan(&[(
-            "types.rs",
-            indoc::indoc! {r#"
+        let usage = scan(indoc::indoc! {r#"
                     /// ```
                     /// let value = serde_json::json!({});
                     /// ```
                     #[doc = "thiserror::Error"]
                     pub struct Pet;
                     pub const NAME: &str = "indoc::indoc";
-                "#},
-        )]);
+                "#})?;
         assert_eq!(usage.crates, BTreeMap::new());
     }
 
-    /// An item's own `cfg(feature)` gates it, and a module the crate root declares behind a
-    /// feature is gated throughout its file.
+    /// An item's own `cfg(feature)` gates it, and so does the gate of the file it is in.
     #[test_util::test]
     fn a_simple_feature_gate_is_tracked() {
-        let usage = scan(&[
-            (
-                "lib.rs",
-                indoc::indoc! {r#"
-                        #[cfg(feature = "client")]
-                        pub mod client;
-                        pub mod types;
-                    "#},
-            ),
-            (
-                "client.rs",
-                r#"pub fn text() -> &'static str { indoc::indoc!("a") }"#,
-            ),
-            (
-                "types.rs",
-                indoc::indoc! {r#"
-                        #[cfg(feature = "schema")]
-                        impl Pet { fn schema() -> serde_json::Value { serde_json::Value::Null } }
-                        pub struct Pet;
-                    "#},
-            ),
-        ]);
+        let mut usage = scan(indoc::indoc! {r#"
+            #[cfg(feature = "schema")]
+            impl Pet { fn schema() -> serde_json::Value { serde_json::Value::Null } }
+            pub struct Pet;
+        "#})?;
+        let client = r#"pub fn text() -> &'static str { indoc::indoc!("a") }"#;
+        usage.scan(&syn::parse_file(client)?, Some("client"));
         assert_eq!(
             usage.crates,
             BTreeMap::from([
@@ -370,7 +309,7 @@ mod tests {
             ]),
         );
         assert_eq!(
-            usage.dependencies(),
+            lines(&usage),
             [
                 r#"serde_json = { version = "1", optional = true }"#,
                 r#"indoc = { version = "2", optional = true }"#,
@@ -382,9 +321,7 @@ mod tests {
     /// makes the crate a plain dependency however many gated uses it also has.
     #[test_util::test]
     fn any_other_predicate_counts_as_ungated() {
-        let usage = scan(&[(
-            "lib.rs",
-            indoc::indoc! {r#"
+        let usage = scan(indoc::indoc! {r#"
                     #[cfg(any(feature = "a", feature = "b"))]
                     pub fn one() -> serde_json::Value { serde_json::Value::Null }
                     #[cfg_attr(all(feature = "a"), derive(thiserror::Error))]
@@ -392,8 +329,7 @@ mod tests {
                     #[cfg(feature = "a")]
                     pub fn three() -> &'static str { indoc::indoc!("a") }
                     pub fn four() -> &'static str { indoc::indoc!("b") }
-                "#},
-        )]);
+                "#})?;
         assert_eq!(
             usage.crates,
             BTreeMap::from([
@@ -409,7 +345,7 @@ mod tests {
             ]),
         );
         assert_eq!(
-            usage.dependencies(),
+            lines(&usage),
             [
                 r#"serde_json = "1""#,
                 r#"indoc = "2""#,
