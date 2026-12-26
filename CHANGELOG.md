@@ -47,7 +47,6 @@
   parameter, response, request body, header or path item of another operation, such as
   `#/paths/~1a/get/parameters/0`, and with percent-encoded names such as `Foo%20Bar`. They were
   reported as `dangling-ref`.
-
 - **Breaking: a required `readOnly` member is demanded of responses only, and a `writeOnly` one of
   requests only.** A create request can leave out the `id` that the service gives, and the generated
   server accepts it. A type that travels both ways holds such a member as an `Option`, and a union is no
