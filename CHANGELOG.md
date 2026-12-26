@@ -57,8 +57,8 @@
   or as a `Presence` where it can be `null`. A union is no longer told apart by one, which can make it
   arbitrary JSON.
 - **Breaking: a `204` has no body, whatever the description declares for it,** and neither has any other
-  status that HTTP sends without one. The client reported a decode error for a correct reply unless the
-  declared type could be `null`. `bodiless-status` reports the bodies that are left out.
+  status that HTTP sends without one. The client reported a decode error for a correct reply where a
+  JSON type was declared that cannot be `null`. `bodiless-status` reports the bodies that are left out.
 
 ## v0.3.0
 

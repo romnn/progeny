@@ -143,13 +143,17 @@ impl Build<'_> {
                 Action::Degrade,
                 at.clone(),
                 "the response references a component the document does not declare; the arm is \
-                 generated with its body typed as arbitrary JSON rather than dropped",
+                 generated rather than dropped, with a body it may have typed as arbitrary JSON",
             ));
             return ResponseArm {
                 status,
-                body: ResponseBody::Json {
-                    ty: TypeRef::Value,
-                    content_type: "application/json".to_owned(),
+                body: if status.is_bodiless() {
+                    ResponseBody::Empty
+                } else {
+                    ResponseBody::Json {
+                        ty: TypeRef::Value,
+                        content_type: "application/json".to_owned(),
+                    }
                 },
                 headers: Vec::new(),
                 header_types: None,
