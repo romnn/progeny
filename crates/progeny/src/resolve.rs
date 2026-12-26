@@ -348,13 +348,14 @@ fn materialize(parsed: &mut ParsedDocument, ctx: &mut Ctx) -> Materialized {
             let Some(pointer) = JsonPointer::from_fragment(fragment) else {
                 continue;
             };
-            if known.contains(&pointer.to_string()) {
-                continue;
-            }
+            // Where a rewrite moved the position first: another schema may stand there now.
             if let Some(rewritten) = crate::normalize::moved_address(&pointer, &parsed.moves)
                 && known.contains(&rewritten)
             {
                 aliases.push((pointer.to_string(), rewritten));
+                continue;
+            }
+            if known.contains(&pointer.to_string()) {
                 continue;
             }
             if !holds_schema(&parsed.document, pointer.tokens()) {

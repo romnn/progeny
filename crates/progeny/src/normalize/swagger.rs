@@ -209,7 +209,7 @@ impl Upgrade<'_> {
     /// Returns `None` for a list that is not an array of objects, which stays where it is for the
     /// parameter reader to report.
     fn parameter_list(
-        &self,
+        &mut self,
         node: &mut Map<String, Value>,
         at: &JsonPointer,
     ) -> Option<Vec<Declared>> {
@@ -225,10 +225,24 @@ impl Upgrade<'_> {
             .into_iter()
             .enumerate()
             .filter_map(|(index, parameter)| match parameter {
-                Value::Object(parameter) => Some(Declared {
-                    source: at.child("parameters").child(index.to_string()),
-                    parameter: inlined(parameter, "parameters", &self.written),
-                }),
+                Value::Object(parameter) => {
+                    let source = at.child("parameters").child(index.to_string());
+                    let parameter = inlined(parameter, "parameters", &self.written);
+                    let reference = parameter.get("$ref").and_then(Value::as_str);
+                    // Not left for resolution, which could find another parameter at a position
+                    // that the conversion gave it.
+                    if reference.and_then(local_pointer).is_some() {
+                        self.ctx.report(Diagnostic::new(
+                            BreakageClass::DanglingRef,
+                            Action::Degrade,
+                            source.child("$ref"),
+                            "`$ref` addresses no parameter in this document, so nothing reads \
+                             the node it stands for",
+                        ));
+                        return None;
+                    }
+                    Some(Declared { source, parameter })
+                }
                 // Unreachable: the guard above checked every element.
                 _ => None,
             })
@@ -1594,14 +1608,13 @@ mod tests {
         let (converted, diagnostics) = upgraded(document)?;
         let item = &converted["paths"]["/a"];
         assert_eq!(item.get("parameters"), None);
-        // The operation's own `q` replaces the path item's, and a reference that names no
-        // top-level parameter is left for resolution to report.
+        // The operation's own `q` replaces the path item's, and a reference to no parameter leaves
+        // the list.
         assert_eq!(
             item["get"]["parameters"],
             json!([
                 {"name": "page", "in": "query", "schema": {"type": "integer"}},
                 {"name": "q", "in": "query", "schema": {"type": "integer"}},
-                {"$ref": "#/parameters/Missing"},
             ])
         );
         assert_eq!(
@@ -1611,32 +1624,34 @@ mod tests {
                 {"name": "q", "in": "query", "schema": {"type": "string"}},
             ])
         );
-        assert_eq!(diagnostics, []);
+        assert_eq!(
+            found(&diagnostics),
+            ["degrade: dangling-ref at /paths/~1a/get/parameters/1/$ref"]
+        );
     }
 
-    /// An operation's list that is not one of parameters is left for the parameter reader, and
-    /// nothing the path item declares is merged over it.
     /// A bundler writes a shared parameter or response out at its first use and points every other
     /// use there, at the position it has in the Swagger document: before the path item's
     /// parameters are in the operation's list, and with a body in it.
     #[test_util::test]
     fn a_reference_to_a_parameter_or_response_of_another_operation_is_followed() {
-        let shared = |parameters: Value, responses: Value| json!({"post": {"parameters": parameters, "responses": responses}});
-        let mut first = shared(
-            json!([
-                {"name": "pet", "in": "body", "schema": {"type": "string"}},
-                {"name": "limit", "in": "query", "type": "integer"},
-            ]),
-            json!({"200": {"description": "the first"}}),
-        );
-        first["parameters"] = json!([{"name": "trace", "in": "header", "type": "string"}]);
-        let second = shared(
-            json!([
+        let first = json!({
+            "parameters": [{"name": "trace", "in": "header", "type": "string"}],
+            "post": {
+                "parameters": [
+                    {"name": "pet", "in": "body", "schema": {"type": "string"}},
+                    {"name": "limit", "in": "query", "type": "integer"},
+                ],
+                "responses": {"200": {"description": "the first"}},
+            },
+        });
+        let second = json!({"post": {
+            "parameters": [
                 {"$ref": "#/paths/~1first/post/parameters/0"},
                 {"$ref": "#/paths/~1first/post/parameters/1"},
-            ]),
-            json!({"200": {"$ref": "#/paths/~1first/post/responses/200"}}),
-        );
+            ],
+            "responses": {"200": {"$ref": "#/paths/~1first/post/responses/200"}},
+        }});
         let (converted, diagnostics) = upgraded(json!({
             "swagger": "2.0",
             "consumes": ["application/json"],
@@ -1651,6 +1666,8 @@ mod tests {
         assert_eq!(second["responses"], first["responses"]);
     }
 
+    /// An operation's list that is not one of parameters is left for the parameter reader, and
+    /// nothing the path item declares is merged over it.
     #[test_util::test]
     fn a_malformed_parameter_list_is_kept_and_inherits_nothing() {
         let (converted, diagnostics) = upgraded(with_paths(&json!({"/a": {

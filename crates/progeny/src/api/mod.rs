@@ -606,30 +606,25 @@ pub(crate) mod tests {
         Value::Object(root)
     }
 
-    /// `nullable` moves a schema with an `allOf` into a branch of an `anyOf`, and a reference to a
-    /// position in it still finds what the document wrote there, an `anyOf` of its own included.
+    /// `nullable` moves an `anyOf` and an `allOf` into a branch of an `anyOf` of its own, and a
+    /// reference to a position in one still finds what the document wrote there.
     #[test_util::test]
     fn a_reference_into_a_nullable_composition_finds_what_was_written() {
         let mut document = with_paths(json!({}));
         document["openapi"] = json!("3.0.3");
         document["components"] = json!({"schemas": {
-            "Member": {"$ref": "#/components/schemas/T/properties/a"},
-            "Branch": {"$ref": "#/components/schemas/T/anyOf/1/properties/b"},
+            "Branch": {"$ref": "#/components/schemas/T/anyOf/1"},
+            "Member": {"$ref": "#/components/schemas/T/allOf/0/properties/a"},
             "T": {
-                "type": "object",
                 "nullable": true,
-                "properties": {"a": {"type": "integer"}},
-                "allOf": [{"type": "object"}],
-                "anyOf": [
-                    {"type": "object"},
-                    {"type": "object", "properties": {"b": {"type": "boolean"}}},
-                ],
+                "allOf": [{"type": "object", "properties": {"a": {"type": "boolean"}}}],
+                "anyOf": [{"type": "integer"}, {"type": "string"}],
             },
         }});
         let (_, contracts, _) = model_and_contracts(document, &Config::default())?;
         for (name, expected) in [
-            ("Member", contract::TypeRef::Integer(shape::IntType::I64)),
-            ("Branch", contract::TypeRef::Bool),
+            ("Branch", contract::TypeRef::String),
+            ("Member", contract::TypeRef::Bool),
         ] {
             let mut types = contracts.types().iter();
             let alias = types

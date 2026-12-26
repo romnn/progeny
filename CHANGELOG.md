@@ -43,12 +43,13 @@
 - **An empty body is no longer missing where it is a value,** such as a required file without bytes
   or a required form with nothing set, which the generated server refused with a `400`. An optional
   multipart body that is left out is `None`, also without a `Content-Type`.
-- **References into the document are followed wherever they point,** as bundlers write them:
-  `#/paths/~1a/get/parameters/0` for a parameter, response, request body, header or path item, in
-  Swagger 2.0 for a parameter or response, and percent-encoded names such as `Foo%20Bar`. They were
+- **References into other parts of the document are followed,** as bundlers write them: to a
+  parameter, response, request body, header or path item of another operation, such as
+  `#/paths/~1a/get/parameters/0`, and with percent-encoded names such as `Foo%20Bar`. They were
   reported as `dangling-ref`.
-- **Breaking: `nullable: true` beside a `type` and an `allOf` is an `Option`.** The `null` was lost, and
-  the referenced type was generated a second time, as `Failure2`.
+- **Breaking: a nullable reference with a `type` beside it is an `Option`.** With `nullable: true` and
+  an `allOf` of that one reference, the `null` was lost and the referenced type generated a second
+  time, as `Failure2`.
 
 ## v0.3.0
 
