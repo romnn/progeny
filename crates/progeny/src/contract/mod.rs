@@ -1186,6 +1186,9 @@ mod tests {
             names(pet(json!({"anyOf": [collar, {"type": "null"}]})))?,
             ["Pet", "PetWorn", "PetWornTag"]
         );
+        // A component has the name already.
+        let worn = json!({"Worn": {"anyOf": [collar, {"type": "null"}]}});
+        assert_eq!(names(with_schemas(worn))?, ["Worn", "Worn0", "Worn0Tag"]);
         let mut nullable = pet(json!({"nullable": true, "oneOf": [collar, cord]}));
         nullable["openapi"] = json!("3.0.3");
         // Each branch has one member, whose name tells which it is.

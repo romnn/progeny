@@ -108,7 +108,7 @@ pub(super) fn run(
         types: Vec::new(),
         hints: BTreeMap::new(),
         sites: BTreeMap::new(),
-        whole_branches: whole_branches(shapes),
+        whole_branches: BTreeSet::new(),
         by_address: BTreeMap::new(),
         components: BTreeMap::new(),
         needs_name: BTreeSet::new(),
@@ -155,6 +155,7 @@ pub(super) fn run(
         .map(|root| root.key.clone())
         .collect();
     lower.needs_name = names_needed(shapes, &declared);
+    lower.whole_branches = whole_branches(shapes, &declared);
     lower.shared_titles = shared_titles(resolved, shapes, &lower.needs_name, &declared);
     for root in shapes.roots() {
         lower.key(&root.key, ctx);
@@ -249,8 +250,10 @@ fn usable_title(resolved: &ResolvedDocument, key: &ShapeKey) -> Option<String> {
 ///
 /// Such a union is no choice, so what is in the branch is named after the union rather than after
 /// the number of the branch.
-fn whole_branches(shapes: &Shapes) -> BTreeSet<Vec<String>> {
-    let branches = shapes.entries().filter_map(|(key, shape)| {
+/// A union that is `declared` as a component keeps its name for itself.
+fn whole_branches(shapes: &Shapes, declared: &BTreeSet<ShapeKey>) -> BTreeSet<Vec<String>> {
+    let unnamed = shapes.entries().filter(|(key, _)| !declared.contains(*key));
+    let branches = unnamed.filter_map(|(key, shape)| {
         let (Shape::Optional(ShapeRef::Key(inner)) | Shape::Alias(ShapeRef::Key(inner))) =
             peel(shape).1
         else {
