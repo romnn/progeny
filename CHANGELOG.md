@@ -22,8 +22,6 @@
 - **A YAML description that cannot be read says where the problem is,** by its place in the document.
 - **The CLI does not replace a manifest, crate root or module that it did not write.** A run into such
   a directory stops before it writes anything.
-- **Configured derives compile.** `type-derives` adds to `derives` instead of replacing it, also derives
-  on the types that a named one holds, and `eq`, `ord` and `partial-ord` bring the derives they need.
 - **Breaking: `type-derives` adds to `derives`** instead of replacing it, and also derives on the types
   that a named one holds. `eq`, `ord` and `partial-ord` bring the derives they need. The example in the
   documentation generated a crate that did not compile.
