@@ -1245,10 +1245,10 @@ fn body_extraction(
 
 /// A flag that can be undecided, as the shipped style rows hold it.
 pub(super) fn option_tokens(flag: Option<bool>) -> TokenStream {
-    match flag {
-        Some(flag) => quote! { ::std::option::Option::Some(#flag) },
-        None => quote! { ::std::option::Option::None },
-    }
+    flag.map_or_else(
+        || quote! { ::std::option::Option::None },
+        |flag| quote! { ::std::option::Option::Some(#flag) },
+    )
 }
 
 pub(crate) fn group_name(operation: &OperationContract, suffix: &str) -> proc_macro2::Ident {

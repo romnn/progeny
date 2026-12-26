@@ -17,6 +17,8 @@
 //! Aliases, newtypes and flattened unions add no level, so the plan follows them by name, and a
 //! name it meets again on the same path is a cycle, which reads as [`Reading::Spelled`].
 
+use std::cell::Cell;
+
 use crate::api::{FormSpec, PartKind, PartSpec, Style};
 use crate::contract::{
     Capture, ContractKind, Contracts, FieldContract, TypeContract, TypeIndex, TypeRef,
@@ -114,7 +116,7 @@ pub(crate) fn parameter(ty: &TypeRef, style: Style, contracts: &Contracts) -> Re
     } else {
         PARAMETER_LEVELS
     };
-    Plan { contracts }.of(ty, levels, &[])
+    Plan::new(contracts).of(ty, levels, &[])
 }
 
 /// The plan for an `application/x-www-form-urlencoded` body of type `ty`.
@@ -124,7 +126,7 @@ pub(crate) fn parameter(ty: &TypeRef, style: Style, contracts: &Contracts) -> Re
 /// its value type at a member's level, exactly as a declared member does.
 /// A declared member whose row in `specs` is a `deepObject` reads like such a parameter.
 pub(crate) fn form(ty: &TypeRef, specs: &[FormSpec], contracts: &Contracts) -> Reading {
-    let plan = Plan { contracts };
+    let plan = Plan::new(contracts);
     let mut reading = plan.body(ty, Arrival::Rebuilt(MEMBER_LEVELS));
     if let Reading::Object { members, .. } = &mut reading
         && let TypeRef::Named(index) = ty
@@ -155,7 +157,7 @@ pub(crate) fn form(ty: &TypeRef, specs: &[FormSpec], contracts: &Contracts) -> R
 /// A captured member has no row in the part table, so it reads as one JSON part of the whole value
 /// or as repeated parts of a sequence, whichever arrived.
 pub(crate) fn multipart(ty: &TypeRef, parts: &[PartSpec], contracts: &Contracts) -> Reading {
-    let mut reading = Plan { contracts }.body(ty, Arrival::Whole);
+    let mut reading = Plan::new(contracts).body(ty, Arrival::Whole);
     if let Reading::Object { members, .. } = &mut reading {
         for member in members {
             let Some(part) = parts.iter().find(|part| part.wire_name == member.wire_name) else {
@@ -222,11 +224,27 @@ impl Rows {
     }
 }
 
+/// How many named types one plan looks into.
+///
+/// A plan writes a type out once for every way that leads to it, and a few types that share their
+/// members have more ways within the brackets of a `deepObject` than any server can hold.
+/// The real descriptions need some hundred.
+const MAX_LOOKUPS: usize = 10_000;
+
 struct Plan<'a> {
     contracts: &'a Contracts,
+    /// How many of [`MAX_LOOKUPS`] are left.
+    lookups: Cell<usize>,
 }
 
-impl Plan<'_> {
+impl<'a> Plan<'a> {
+    fn new(contracts: &'a Contracts) -> Self {
+        Self {
+            contracts,
+            lookups: Cell::new(MAX_LOOKUPS),
+        }
+    }
+
     fn kind(&self, index: TypeIndex) -> Option<&ContractKind> {
         self.contracts.get(index).map(TypeContract::kind)
     }
@@ -311,9 +329,10 @@ impl Plan<'_> {
         if path.contains(&index) {
             return Reading::Spelled;
         }
-        let Some(kind) = self.kind(index) else {
+        let (Some(left), Some(kind)) = (self.lookups.get().checked_sub(1), self.kind(index)) else {
             return Reading::Spelled;
         };
+        self.lookups.set(left);
         match kind {
             ContractKind::StringEnum { .. } => Reading::Keep,
             ContractKind::Alias { target: inner } | ContractKind::Newtype { inner } => {
@@ -898,6 +917,32 @@ mod tests {
                 ]),
             )])
         );
+    }
+
+    /// Two types that each hold both of the next two, thirty times over, have a billion ways to
+    /// the last.
+    #[test_util::test]
+    fn types_that_share_their_members_do_not_multiply() {
+        for (style, combine) in [
+            (
+                "deepObject",
+                (|a, b| json!({"type": "object", "properties": {"a": a, "b": b}})) as fn(_, _) -> _,
+            ),
+            ("form", |a, b| json!({"oneOf": [a, b]})),
+        ] {
+            let mut schemas = json!({"A30": {"type": "string"}, "B30": {"type": "integer"}});
+            for level in 0..30 {
+                let next = |name: &str| json!({"$ref": format!("#/components/schemas/{name}{}", level + 1)});
+                schemas[format!("A{level}")] = combine(next("A"), next("B"));
+                schemas[format!("B{level}")] = combine(next("B"), next("A"));
+            }
+            let parameter = json!({
+                "name": "p", "in": "query", "style": style,
+                "schema": {"$ref": "#/components/schemas/A0"},
+            });
+            let reading = parameter_reading_in(&parameter, &schemas)?;
+            assert_ne!(reading, Reading::Keep, "{style}");
+        }
     }
 
     /// `5` is a string where every branch is one, on its own or in a list.
