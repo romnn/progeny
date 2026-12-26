@@ -22,6 +22,14 @@
 - **A YAML description that cannot be read says where the problem is,** by its place in the document.
 - **The CLI does not replace a manifest, crate root or module that it did not write.** A run into such
   a directory stops before it writes anything.
+- **Configured derives compile.** `type-derives` adds to `derives` instead of replacing it, also derives
+  on the types that a named one holds, and `eq`, `ord` and `partial-ord` bring the derives they need.
+- **Breaking: `type-derives` adds to `derives`** instead of replacing it, and also derives on the types
+  that a named one holds. `eq`, `ord` and `partial-ord` bring the derives they need. The example in the
+  documentation generated a crate that did not compile.
+- **Breaking: a `type-unknown-fields` entry that cannot apply is an error,** such as one for a union, an
+  enum, an alias or an object with `additionalProperties: false`. So is a `json-schema` or `extra-derives`
+  selector that names an alias of no generated type.
 - **Breaking: `packaging = "workspace"` writes no `README.md`.** How to publish the packages is a
   comment in the workspace's `Cargo.toml`; delete the file an earlier version left.
 - **Breaking: an object within a `deepObject` is sent in brackets,** `filter[born][after]=7`, where
@@ -43,14 +51,6 @@
 - **An empty body is no longer missing where it is a value,** such as a required file without bytes
   or a required form with nothing set, which the generated server refused with a `400`. An optional
   multipart body that is left out is `None`, also without a `Content-Type`.
-- **Configured derives compile.** `type-derives` adds to `derives` instead of replacing it, also derives
-  on the types that a named one holds, and `eq`, `ord` and `partial-ord` bring the derives they need.
-- **Breaking: `type-derives` adds to `derives`** instead of replacing it, and also derives on the types
-  that a named one holds. `eq`, `ord` and `partial-ord` bring the derives they need. The example in the
-  documentation generated a crate that did not compile.
-- **Breaking: a `type-unknown-fields` entry that cannot apply is an error,** such as one for a union, an
-  enum, an alias or an object with `additionalProperties: false`. So is a `json-schema` or `extra-derives`
-  selector that names an alias of no generated type.
 
 ## v0.3.0
 
