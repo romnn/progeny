@@ -43,6 +43,10 @@
 - **An empty body is no longer missing where it is a value,** such as a required file without bytes
   or a required form with nothing set, which the generated server refused with a `400`. An optional
   multipart body that is left out is `None`, also without a `Content-Type`.
+- **`packaging = "module"` says which dependencies the including crate needs,** as the lines for its
+  `Cargo.toml` in a comment at the top of the file.
+- **Generating a crate or a workspace takes about a third less time.** The generated source is no longer
+  parsed a second time for its manifest.
 
 ## v0.3.0
 

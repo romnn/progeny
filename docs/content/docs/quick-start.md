@@ -55,12 +55,21 @@ Every diagnostic is printed, followed by a summary line counting what was repair
 
 `progeny` takes bytes and a `Config` and returns rendered source as a map of path to string. It performs no I/O, so a build script decides where the files go.
 
+`packaging = "module"` renders the whole interface as one file, `progeny.rs`, to `include!`. The crate that includes it declares what the generated code uses, which for a client and a server is this. Formats, pagination and other settings add to it, and the comment at the top of the file lists what yours needs:
+
 ```toml {title="Cargo.toml"}
 [build-dependencies]
 progeny = "0.3.0"
-```
 
-`packaging = "module"` renders the whole interface as one file, `progeny.rs`, to `include!`:
+[dependencies]
+serde = { version = "1.0.164", features = ["derive"] }
+serde_json = "1"
+indoc = "2"
+thiserror = "2"
+reqwest = { version = "0.13", features = ["json", "query"] }
+axum = "0.8"
+tokio = { version = "1", default-features = false, features = ["rt", "macros"] }
+```
 
 ```rust {title="build.rs"}
 use std::path::PathBuf;
@@ -91,7 +100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 include!(concat!(env!("OUT_DIR"), "/progeny.rs"));
 ```
 
-The file is edition 2024 source, like the generated crates, so the crate that includes it has to be on edition 2024 and Rust 1.88 or later, and it declares the dependencies the generated code uses itself. `Output::diagnostics` is not optional: the only way to obtain generated source is to obtain the diagnostics with it. A document progeny cannot use at all — unparsable bytes, a version it does not implement, neither `paths` nor `webhooks` — is a `RejectError` instead, and there is no partial rejection.
+The file is edition 2024 source, like the generated crates, so the crate that includes it has to be on edition 2024 and Rust 1.88 or later. `Output::diagnostics` is not optional: the only way to obtain generated source is to obtain the diagnostics with it. A document progeny cannot use at all — unparsable bytes, a version it does not implement, neither `paths` nor `webhooks` — is a `RejectError` instead, and there is no partial rejection.
 
 ### Numbers
 

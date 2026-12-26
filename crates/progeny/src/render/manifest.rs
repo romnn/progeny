@@ -15,6 +15,96 @@ use crate::contract::{Contracts, Gate, TypeRef};
 use crate::shape::Format;
 use crate::support::LeafUse;
 
+/// One entry of a manifest's `[dependencies]`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Dependency {
+    pub(super) name: &'static str,
+    pub(super) version: &'static str,
+    pub(super) optional: bool,
+    pub(super) default_features: bool,
+    pub(super) features: &'static [&'static str],
+}
+
+impl Dependency {
+    pub(super) const fn new(name: &'static str, version: &'static str) -> Self {
+        Self {
+            name,
+            version,
+            optional: false,
+            default_features: true,
+            features: &[],
+        }
+    }
+}
+
+impl std::fmt::Display for Dependency {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut settings = vec![format!("version = {:?}", self.version)];
+        if self.optional {
+            settings.push("optional = true".to_owned());
+        }
+        if !self.default_features {
+            settings.push("default-features = false".to_owned());
+        }
+        if !self.features.is_empty() {
+            settings.push(format!("features = [{}]", quoted(self.features)));
+        }
+        if settings.len() == 1 {
+            write!(f, "{} = {:?}", self.name, self.version)
+        } else {
+            write!(f, "{} = {{ {} }}", self.name, settings.join(", "))
+        }
+    }
+}
+
+/// What the client module names beside the crates its types bring.
+///
+/// Only the two `reqwest` features the emitted calls name; the rest are the consumer's, and
+/// `forwards` says whether the crate has features that forward them.
+/// The stream helpers only when something declared pagination: a crate that did not ask for streams
+/// must not pay to compile them.
+fn client_dependencies(streams: bool, forwards: bool) -> Vec<Dependency> {
+    let mut dependencies = vec![Dependency {
+        default_features: !forwards,
+        features: &["json", "query"],
+        ..Dependency::new("reqwest", "0.13")
+    }];
+    if streams {
+        dependencies.push(Dependency::new("futures-core", "0.3"));
+        dependencies.push(Dependency {
+            default_features: false,
+            ..Dependency::new("futures-util", "0.3")
+        });
+    }
+    dependencies
+}
+
+/// What the server module names beside the crates its types bring.
+///
+/// `axum` is the router the registrability classifier asked at generation time; a different major
+/// here would mean the routes were checked against a router this crate does not use.
+/// A handler is an `async fn`, so a generated server needs a runtime to be worth having.
+/// Only `rt` and `macros`: which flavour and how many threads is the service's decision.
+fn server_dependencies() -> [Dependency; 2] {
+    [
+        Dependency::new("axum", "0.8"),
+        Dependency {
+            default_features: false,
+            features: &["rt", "macros"],
+            ..Dependency::new("tokio", "1")
+        },
+    ]
+}
+
+const BYTES: Dependency = Dependency::new("bytes", "1");
+
+/// Writes one line per dependency.
+fn write_dependencies(out: &mut String, dependencies: impl IntoIterator<Item = Dependency>) {
+    for dependency in dependencies {
+        let _ = writeln!(out, "{dependency}");
+    }
+}
+
 /// The `reqwest` features a generated client forwards, and whether it turns each on by default.
 ///
 /// Every name is forwarded under itself, so a consumer reads the generated manifest and gets the
@@ -67,14 +157,10 @@ pub(super) fn types_crate(
     let mut out = package(&package_name(config, "types"), &config.package.version);
     out.push_str(&features_table(gate_features(contracts), baseline));
     out.push_str("[dependencies]\n");
-    for line in baseline.dependencies() {
-        let _ = writeln!(out, "{line}");
-    }
     let named = crates_named(Some(contracts), None, config).union(supported);
-    for line in dependency_lines(named) {
-        let _ = writeln!(out, "{line}");
-    }
-    out.extend(schemars_dependency(contracts));
+    write_dependencies(&mut out, baseline.dependencies());
+    write_dependencies(&mut out, leaf_dependencies(named));
+    write_dependencies(&mut out, schemars_dependency(contracts));
     out
 }
 
@@ -148,14 +234,14 @@ fn gate_features(contracts: &Contracts) -> Vec<Feature> {
 }
 
 /// The `schemars` dependency line, when some type implements `JsonSchema`.
-fn schemars_dependency(contracts: &Contracts) -> Option<&'static str> {
+fn schemars_dependency(contracts: &Contracts) -> Option<Dependency> {
     let gate = contracts
         .types()
         .iter()
         .find_map(crate::contract::TypeContract::json_schema)?;
-    Some(match gate {
-        Gate::Always => "schemars = \"1\"\n",
-        Gate::Feature(_) => "schemars = { version = \"1\", optional = true }\n",
+    Some(Dependency {
+        optional: matches!(gate, Gate::Feature(_)),
+        ..Dependency::new("schemars", "1")
     })
 }
 
@@ -182,23 +268,14 @@ pub(super) fn client_crate(
         r#"{types} = {{ path = "../{types}", version = "={}" }}"#,
         config.package.version
     );
-    for line in baseline.dependencies() {
-        let _ = writeln!(out, "{line}");
-    }
-    out.push_str(
-        "reqwest = { version = \"0.13\", default-features = false, features = [\"json\", \
-         \"query\"] }\n",
+    let bytes = client_uses_bytes(api, config).then_some(BYTES);
+    write_dependencies(&mut out, baseline.dependencies());
+    write_dependencies(&mut out, client_dependencies(streams, true));
+    write_dependencies(&mut out, bytes);
+    write_dependencies(
+        &mut out,
+        leaf_dependencies(crates_named(None, Some(api), config)),
     );
-    if streams {
-        out.push_str("futures-core = \"0.3\"\n");
-        out.push_str("futures-util = { version = \"0.3\", default-features = false }\n");
-    }
-    if client_uses_bytes(api, config) {
-        out.push_str("bytes = \"1\"\n");
-    }
-    for line in dependency_lines(crates_named(None, Some(api), config)) {
-        let _ = writeln!(out, "{line}");
-    }
     out
 }
 
@@ -212,19 +289,14 @@ pub(super) fn server_crate(api: &ApiModel, config: &Config, baseline: &BaselineU
         r#"{types} = {{ path = "../{types}", version = "={}" }}"#,
         config.package.version
     );
-    for line in baseline.dependencies() {
-        let _ = writeln!(out, "{line}");
-    }
-    out.push_str("axum = \"0.8\"\n");
-    out.push_str(
-        "tokio = { version = \"1\", default-features = false, features = [\"rt\", \"macros\"] }\n",
+    let bytes = server_uses_bytes(api, config).then_some(BYTES);
+    write_dependencies(&mut out, baseline.dependencies());
+    write_dependencies(&mut out, server_dependencies());
+    write_dependencies(&mut out, bytes);
+    write_dependencies(
+        &mut out,
+        leaf_dependencies(crates_named(None, Some(api), config)),
     );
-    if server_uses_bytes(api, config) {
-        out.push_str("bytes = \"1\"\n");
-    }
-    for line in dependency_lines(crates_named(None, Some(api), config)) {
-        let _ = writeln!(out, "{line}");
-    }
     out
 }
 
@@ -289,116 +361,129 @@ fn has_raw_responses(api: &ApiModel) -> bool {
     })
 }
 
-/// The one-crate manifest.
-///
-/// `baseline` is what the crate's rendered source names of the crates every rendering may use.
-pub(super) fn render(
-    contracts: &Contracts,
-    api: &ApiModel,
-    config: &Config,
-    client: bool,
-    server: bool,
-    streams: bool,
-    baseline: &BaselineUse,
-) -> String {
-    let client_bytes = client && client_uses_bytes(api, config);
-    let server_bytes = server && server_uses_bytes(api, config);
-    let bytes = client_bytes || server_bytes;
-    let mut out = crate_package(config);
-    let mut features = Vec::new();
-    if client || server {
-        // Each half is a feature so that a consumer of one does not compile the other's HTTP stack.
-        // Both are on by default because progeny only emits a module when it was asked to; turning
-        // one off is `default-features = false` plus the half that is wanted.
-        let mut default: Vec<&str> = [("client", client), ("server", server)]
-            .into_iter()
-            .filter_map(|(name, wanted)| wanted.then_some(name))
-            .collect();
-        if client {
-            let on = REQWEST_FEATURES
-                .iter()
-                .filter_map(|(name, on_by_default)| on_by_default.then_some(*name));
-            default.extend(on);
-        }
-        features.push(feature("default", &default));
-        if client {
-            let mut wants = vec!["dep:reqwest"];
-            // The stream helpers ride on the client feature, because a stream is a way of calling
-            // the operation and there is nothing to call without it.
-            if streams {
-                wants.extend(["dep:futures-core", "dep:futures-util"]);
-            }
-            if client_bytes {
-                wants.push("dep:bytes");
-            }
-            features.push(feature("client", &wants));
-        }
-        if server {
-            let wants = if server_bytes {
-                vec!["dep:axum", "dep:tokio", "dep:bytes"]
-            } else {
-                vec!["dep:axum", "dep:tokio"]
-            };
-            features.push(feature("server", &wants));
-        }
-        if client {
-            // `reqwest` is public here — the consumer hands `with_client` a `Client` and gets one
-            // back from `client()` — so which TLS backend, HTTP version and proxy source it is
-            // built with is their decision. Feature unification alone cannot express that: it only
-            // ever adds, so a stack named here is one a consumer can never drop. Forwarding gives
-            // the choice an off switch, and `default` keeps the crate working untouched.
-            for (name, _) in REQWEST_FEATURES {
-                features.push(feature(name, &[format!("reqwest?/{name}").as_str()]));
-            }
-        }
-    }
-    // The configuration refused a gate named like one of the features above, so each is a key of
-    // its own.
-    features.extend(gate_features(contracts));
-    out.push_str(&features_table(features, baseline));
+/// The crate that holds all of the generated code: the one the default packaging writes, or the one
+/// that includes the one-file module.
+#[derive(Clone, Copy)]
+pub(super) struct OneCrate<'a> {
+    pub(super) contracts: &'a Contracts,
+    pub(super) api: &'a ApiModel,
+    pub(super) config: &'a Config,
+    pub(super) client: bool,
+    pub(super) server: bool,
+    pub(super) streams: bool,
+    /// What the rendered source names of the crates every rendering may use.
+    pub(super) baseline: &'a BaselineUse,
+}
 
-    out.push_str("[dependencies]\n");
-    for line in baseline.dependencies() {
-        let _ = writeln!(out, "{line}");
-    }
-    if client {
-        out.push_str(
-            // Only the two features the emitted calls name; the rest are the consumer's, forwarded
-            // through this crate's own features.
-            "reqwest = { version = \"0.13\", optional = true, default-features = false, \
-             features = [\"json\", \"query\"] }\n",
-        );
-        // Only when something declared pagination. A crate that did not ask for streams must not
-        // pay to compile them, which is the same rule the two halves already follow.
-        if streams {
-            out.push_str("futures-core = { version = \"0.3\", optional = true }\n");
-            out.push_str(
-                "futures-util = { version = \"0.3\", optional = true, default-features = false }\n",
-            );
+impl OneCrate<'_> {
+    /// Everything the crate names.
+    ///
+    /// `gated` says that the client and the server are features of the crate, so that what only
+    /// they name is optional.
+    fn dependencies(self, gated: bool) -> Vec<Dependency> {
+        let mut edges = Vec::new();
+        if self.client {
+            edges.extend(client_dependencies(self.streams, gated));
         }
+        if self.client && client_uses_bytes(self.api, self.config)
+            || self.server && server_uses_bytes(self.api, self.config)
+        {
+            edges.push(BYTES);
+        }
+        if self.server {
+            edges.extend(server_dependencies());
+        }
+        for edge in &mut edges {
+            edge.optional = gated;
+        }
+        let leaves = crates_named(Some(self.contracts), Some(self.api), self.config);
+        let mut dependencies: Vec<Dependency> = self.baseline.dependencies().collect();
+        dependencies.extend(edges);
+        dependencies.extend(leaf_dependencies(leaves));
+        dependencies.extend(schemars_dependency(self.contracts));
+        dependencies
     }
-    // Outside the `if client`: the `server` feature names `dep:bytes` for its own raw bodies
-    // and responses, and a feature naming a dependency the manifest never declares is one cargo
-    // refuses to parse — a server-only crate shipped exactly that.
-    if bytes {
-        out.push_str("bytes = { version = \"1\", optional = true }\n");
+
+    /// The tables that the crate including the one-file module needs in its manifest.
+    ///
+    /// The module's client and server are always there, so the features are only the gates that the
+    /// configuration names.
+    pub(super) fn module_tables(self) -> String {
+        let mut out = features_table(gate_features(self.contracts), self.baseline);
+        out.push_str("[dependencies]\n");
+        write_dependencies(&mut out, self.dependencies(false));
+        out
     }
-    if server {
-        // `axum` is the router the registrability classifier asked at generation time; a different
-        // major here would mean the routes were checked against a router this crate does not use.
-        out.push_str("axum = { version = \"0.8\", optional = true }\n");
-        // A handler is an `async fn`, so a generated server needs a runtime to be worth having.
-        // Only `rt` and `macros`: which flavour and how many threads is the service's decision.
-        out.push_str(
-            "tokio = { version = \"1\", optional = true, default-features = false, \
-             features = [\"rt\", \"macros\"] }\n",
-        );
+
+    /// The manifest of the default packaging.
+    pub(super) fn manifest(self) -> String {
+        let Self {
+            contracts,
+            api,
+            config,
+            client,
+            server,
+            streams,
+            baseline,
+        } = self;
+        let client_bytes = client_uses_bytes(api, config);
+        let server_bytes = server_uses_bytes(api, config);
+        let mut out = crate_package(config);
+        let mut features = Vec::new();
+        if client || server {
+            // Each half is a feature so that a consumer of one does not compile the other's HTTP stack.
+            // Both are on by default because progeny only emits a module when it was asked to; turning
+            // one off is `default-features = false` plus the half that is wanted.
+            let mut default: Vec<&str> = [("client", client), ("server", server)]
+                .into_iter()
+                .filter_map(|(name, wanted)| wanted.then_some(name))
+                .collect();
+            if client {
+                let on = REQWEST_FEATURES
+                    .iter()
+                    .filter_map(|(name, on_by_default)| on_by_default.then_some(*name));
+                default.extend(on);
+            }
+            features.push(feature("default", &default));
+            if client {
+                let mut wants = vec!["dep:reqwest"];
+                // The stream helpers ride on the client feature, because a stream is a way of calling
+                // the operation and there is nothing to call without it.
+                if streams {
+                    wants.extend(["dep:futures-core", "dep:futures-util"]);
+                }
+                if client_bytes {
+                    wants.push("dep:bytes");
+                }
+                features.push(feature("client", &wants));
+            }
+            if server {
+                let wants = if server_bytes {
+                    vec!["dep:axum", "dep:tokio", "dep:bytes"]
+                } else {
+                    vec!["dep:axum", "dep:tokio"]
+                };
+                features.push(feature("server", &wants));
+            }
+            if client {
+                // `reqwest` is public here — the consumer hands `with_client` a `Client` and gets one
+                // back from `client()` — so which TLS backend, HTTP version and proxy source it is
+                // built with is their decision. Feature unification alone cannot express that: it only
+                // ever adds, so a stack named here is one a consumer can never drop. Forwarding gives
+                // the choice an off switch, and `default` keeps the crate working untouched.
+                for (name, _) in REQWEST_FEATURES {
+                    features.push(feature(name, &[format!("reqwest?/{name}").as_str()]));
+                }
+            }
+        }
+        // The configuration refused a gate named like one of the features above, so each is a key of
+        // its own.
+        features.extend(gate_features(contracts));
+        out.push_str(&features_table(features, baseline));
+        out.push_str("[dependencies]\n");
+        write_dependencies(&mut out, self.dependencies(true));
+        out
     }
-    for line in extra_dependencies(contracts, api, config) {
-        let _ = writeln!(out, "{line}");
-    }
-    out.extend(schemars_dependency(contracts));
-    out
 }
 
 /// The one-crate manifest's `[package]` table.
@@ -415,11 +500,6 @@ fn crate_package(config: &Config) -> String {
 
     "});
     out
-}
-
-/// The dependencies the rendered surface actually names.
-fn extra_dependencies(contracts: &Contracts, api: &ApiModel, config: &Config) -> Vec<String> {
-    dependency_lines(crates_named(Some(contracts), Some(api), config))
 }
 
 /// The crates the rendered surface names beyond serde, which is one question asked twice: the
@@ -480,26 +560,25 @@ pub(super) fn crates_named(
     }
 }
 
-fn dependency_lines(named: LeafUse) -> Vec<String> {
-    let mut lines = Vec::new();
-    if named.chrono {
-        lines.push(r#"chrono = { version = "0.4", features = ["serde"] }"#.to_owned());
-    }
-    if named.time {
-        // Not `serde`: `support::Rfc3339` holds the value and reads and writes its text with these.
-        lines
-            .push(r#"time = { version = "0.3", features = ["formatting", "parsing"] }"#.to_owned());
-    }
-    if named.jiff {
-        lines.push(r#"jiff = { version = "0.2", features = ["serde"] }"#.to_owned());
-    }
-    if named.uuid {
-        lines.push(r#"uuid = { version = "1", features = ["serde"] }"#.to_owned());
-    }
-    if named.indexmap {
-        lines.push(r#"indexmap = { version = "2", features = ["serde"] }"#.to_owned());
-    }
-    lines
+fn leaf_dependencies(named: LeafUse) -> impl Iterator<Item = Dependency> {
+    let serde = |name, version| Dependency {
+        features: &["serde"],
+        ..Dependency::new(name, version)
+    };
+    // Not `serde`: `support::Rfc3339` holds the value and reads and writes its text with these.
+    let time = Dependency {
+        features: &["formatting", "parsing"],
+        ..Dependency::new("time", "0.3")
+    };
+    [
+        (named.chrono, serde("chrono", "0.4")),
+        (named.time, time),
+        (named.jiff, serde("jiff", "0.2")),
+        (named.uuid, serde("uuid", "1")),
+        (named.indexmap, serde("indexmap", "2")),
+    ]
+    .into_iter()
+    .filter_map(|(is_named, dependency)| is_named.then_some(dependency))
 }
 
 fn collect(ty: &TypeRef, formats: &mut BTreeSet<Format>, maps: &mut bool) {
