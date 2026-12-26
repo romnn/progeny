@@ -55,7 +55,7 @@ Every diagnostic is printed, followed by a summary line counting what was repair
 
 `progeny` takes bytes and a `Config` and returns rendered source as a map of path to string. It performs no I/O, so a build script decides where the files go.
 
-`packaging = "module"` renders the whole interface as one file, `progeny.rs`, to `include!`. The crate that includes it declares what the generated code uses, which for a client and a server is this. Formats, pagination and other settings add to it, and the comment at the top of the file lists what yours needs:
+`packaging = "module"` renders the whole interface as one file, `progeny.rs`, to `include!`. The crate that includes it declares what the generated code uses, which for a client and a server is this. Formats, pagination and other settings add to it, and the comment at the top of the file lists what yours needs, except for the crates of derives you name in `extra-derives`:
 
 ```toml {title="Cargo.toml"}
 [build-dependencies]

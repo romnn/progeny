@@ -80,10 +80,22 @@ impl BaselineUse {
         for attribute in &file.attrs {
             self.tokens(attribute.to_token_stream(), gate);
         }
-        for item in &file.items {
+        self.items(&file.items, gate);
+    }
+
+    /// Scans each item under its own gate, those of an inline module included.
+    fn items(&mut self, items: &[syn::Item], gate: Option<&str>) {
+        for item in items {
             let tokens = item.to_token_stream();
             let own = item_gate(&tokens);
-            self.tokens(tokens, own.as_deref().or(gate));
+            let gate = own.as_deref().or(gate);
+            match item {
+                syn::Item::Mod(syn::ItemMod {
+                    content: Some((_, items)),
+                    ..
+                }) => self.items(items, gate),
+                _ => self.tokens(tokens, gate),
+            }
         }
     }
 
