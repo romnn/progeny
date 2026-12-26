@@ -1141,7 +1141,8 @@ mod tests {
         };
         let (values, keys) = (repeated("*a"), repeated("{*a : 1}"));
         // Each anchor around a list keeps the whole list.
-        let anchors: String = (0..20).map(|level| format!("&b{level} [")).collect();
+        let anchors: Vec<String> = (0..20).map(|level| format!("&b{level} [")).collect();
+        let anchors = anchors.concat();
         let aliases = vec!["*a"; 100].join(", ");
         let nested = indoc::formatdoc! {"
             a: &a {text}
