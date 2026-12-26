@@ -998,10 +998,11 @@ mod tests {
         let document = with_schemas(json!({
             "Id": {"type": "integer", "readOnly": true},
             "Secret": {"allOf": [{"type": "string"}, {"writeOnly": true}]},
-            "User": {"type": "object", "required": ["both", "id", "name", "secret"], "properties": {
+            "User": {"type": "object", "required": ["both", "id", "name", "pin", "secret"], "properties": {
                 "both": {"type": "string", "readOnly": true, "writeOnly": true},
                 "id": {"$ref": "#/components/schemas/Id"},
                 "name": {"type": "string"},
+                "pin": {"anyOf": [{"$ref": "#/components/schemas/Secret"}, {"type": "null"}]},
                 "secret": {"allOf": [{"$ref": "#/components/schemas/Secret"}]},
             }},
         }));
@@ -1017,6 +1018,7 @@ mod tests {
                 super::Required::In(crate::Direction::Received),
                 super::Required::Always,
                 super::Required::In(crate::Direction::Sent),
+                super::Required::In(crate::Direction::Sent),
             ]
         );
     }
@@ -1028,7 +1030,7 @@ mod tests {
         let document = with_schemas(json!({
             "Either": {"anyOf": [
                 {"type": "object", "required": ["secret"], "properties": {
-                    "secret": {"type": ["string", "null"], "writeOnly": true},
+                    "secret": {"type": "string", "writeOnly": true},
                 }},
                 {},
             ]},

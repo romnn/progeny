@@ -14,7 +14,7 @@ use super::listed::Narrowed;
 use super::{Docs, MAX_FIXED_ARRAY, Part, Reading, ShapeKey};
 use crate::doc::Direction;
 use crate::resolve::ResolvedDocument;
-use crate::schema::{Schema, SchemaId, SchemaObject, TypeName};
+use crate::schema::{OneOrMany, Schema, SchemaId, SchemaObject, TypeName};
 
 /// How deep a chain of `$ref`/`allOf` expansion goes before the walk calls it a loop.
 const MAX_PARTS: usize = 512;
@@ -1105,37 +1105,58 @@ fn property_annotations(view: &mut View, resolved: &ResolvedDocument, name: &str
             .entry(name.to_owned())
             .or_insert_with(|| default.clone());
     }
-    if annotated(resolved, id, |schema| schema.read_only) {
+    let (read_only, write_only) = access(resolved, id);
+    if read_only {
         view.read_only.insert(name.to_owned());
     }
-    if annotated(resolved, id, |schema| schema.write_only) {
+    if write_only {
         view.write_only.insert(name.to_owned());
     }
 }
 
-/// Whether the schema at `id`, one it refers to or one of an `allOf` sets an annotation.
+/// Whether the schema of a property marks it `readOnly` and whether it marks it `writeOnly`.
 ///
 /// JSON Schema collects an annotation from each schema that applies to the value, and reads one of
-/// these two as set where any of them sets it.
-fn annotated(
-    resolved: &ResolvedDocument,
-    id: SchemaId,
-    annotation: fn(&SchemaObject) -> Option<bool>,
-) -> bool {
+/// these two as set where any of them sets it: the schema itself, what it refers to, the members
+/// of its `allOf` and what it admits beside `null`.
+fn access(resolved: &ResolvedDocument, id: SchemaId) -> (bool, bool) {
+    let (mut read_only, mut write_only) = (false, false);
     let mut pending = vec![id];
     let mut seen = BTreeSet::new();
     while let Some(id) = pending.pop() {
         let Schema::Object(schema) = resolved.schema(id) else {
             continue;
         };
-        if !seen.insert(id) {
-            continue;
+        if seen.insert(id) {
+            read_only |= schema.read_only == Some(true);
+            write_only |= schema.write_only == Some(true);
+            pending.extend(resolved.follow(id));
+            pending.extend(schema.all_of.iter().flatten());
+            pending.extend(beside_null(resolved, id));
         }
-        if annotation(schema) == Some(true) {
-            return true;
-        }
-        pending.extend(resolved.follow(id));
-        pending.extend(schema.all_of.iter().flatten());
     }
-    false
+    (read_only, write_only)
+}
+
+/// The schema that `id` puts in an `anyOf` with `null` alone, if it is one.
+///
+/// This is what normalization makes of a composition that 3.0 calls `nullable`.
+fn beside_null(resolved: &ResolvedDocument, id: SchemaId) -> Option<SchemaId> {
+    let Schema::Object(object) = resolved.schema(id) else {
+        return None;
+    };
+    let plain = SchemaObject {
+        any_of: object.any_of.clone(),
+        ..annotations(object)
+    };
+    let [schema, null] = object.any_of.as_deref()? else {
+        return None;
+    };
+    let only_null = SchemaObject {
+        types: Some(OneOrMany::One(TypeName::Null)),
+        ..SchemaObject::default()
+    };
+    (plain == **object
+        && matches!(resolved.schema(*null), Schema::Object(null) if **null == only_null))
+    .then_some(*schema)
 }

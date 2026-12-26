@@ -53,7 +53,7 @@ pub(super) struct Twinned {
 pub(super) fn run(types: &mut Vec<Provisional>, reach: &[Reach], decoding: Decoding) -> Twinned {
     if decoding == Decoding::Strict {
         for (contract, &at) in types.iter_mut().zip(reach) {
-            relax(contract, at);
+            relax(contract, at, decoding);
         }
         return Twinned::default();
     }
@@ -109,7 +109,7 @@ pub(super) fn run(types: &mut Vec<Provisional>, reach: &[Reach], decoding: Decod
             },
             _ => reach.get(index).copied().unwrap_or(read),
         };
-        relax(contract, at);
+        relax(contract, at, decoding);
         if !matches!(contract.form, Form::Lenient { .. }) {
             continue;
         }
@@ -174,9 +174,11 @@ fn differs(types: &[Provisional]) -> BTreeSet<usize> {
 ///
 /// OpenAPI applies `required` to a `readOnly` member in responses alone, and to a `writeOnly` one
 /// in requests alone.
-/// Such a member should not be there at all in the other direction, so its `null` is not told from
-/// an absent member, whatever the configuration asks of optional members.
-fn relax(contract: &mut Provisional, at: Reach) {
+/// Such a member should not be there at all in the other direction, so a form for that direction
+/// does not tell its `null` from an absent member.
+/// The one form of strict decoding serves the direction that demands the member too, where a
+/// `null` has to be written, so it tells the two apart.
+fn relax(contract: &mut Provisional, at: Reach, decoding: Decoding) {
     let ContractKind::Struct { fields } = &mut contract.kind else {
         return;
     };
@@ -187,15 +189,13 @@ fn relax(contract: &mut Provisional, at: Reach) {
         if demanded {
             continue;
         }
-        field.skip_serializing_if = SkipRule::WhenNone;
-        field.presence = match field.presence {
-            Presence::Required => {
-                field.ty =
-                    TypeRef::Option(Box::new(std::mem::replace(&mut field.ty, TypeRef::Unit)));
-                Presence::Optional
-            }
-            _ => Presence::OptionalNullable,
+        (field.presence, field.skip_serializing_if) = match (field.presence, decoding) {
+            (Presence::Required, _) => (Presence::Optional, SkipRule::WhenNone),
+            (_, Decoding::Strict) => (Presence::OptionalNullable, SkipRule::WhenOmitted),
+            (_, Decoding::Lenient) => (Presence::OptionalNullable, SkipRule::WhenNone),
         };
+        let demanded = std::mem::replace(&mut field.ty, TypeRef::Unit);
+        field.ty = super::lower::spelled(field.presence, field.skip_serializing_if, demanded);
     }
 }
 
@@ -375,6 +375,18 @@ mod tests {
             };
             assert_eq!(demanded(&contracts, strict).as_deref(), Some(both[0]));
             assert_eq!(demanded(&contracts, read).as_deref(), Some(both[1]));
+
+            // The one strict form still writes the `null` that the other direction demands.
+            let Some(ContractKind::Struct { fields }) =
+                contracts.get(strict).map(super::super::TypeContract::kind)
+            else {
+                eyre::bail!("`Sent` is a struct");
+            };
+            let stamp = fields.iter().find(|field| field.wire_name == "stamp");
+            assert_eq!(
+                stamp.is_some_and(|field| matches!(field.ty, TypeRef::Presence(_))),
+                decoding == Decoding::Strict
+            );
         }
     }
 

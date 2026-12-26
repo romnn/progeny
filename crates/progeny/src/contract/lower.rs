@@ -1589,7 +1589,7 @@ fn body_struct<'a>(shapes: &'a Shapes, key: &ShapeKey) -> Option<&'a crate::shap
 ///
 /// The skip rule tells the two optional-and-nullable spellings apart: [`SkipRule::WhenOmitted`]
 /// belongs to the three-state presence type, and [`SkipRule::WhenNone`] to the collapsed `Option`.
-fn spelled(presence: Presence, skip: SkipRule, inner: TypeRef) -> TypeRef {
+pub(super) fn spelled(presence: Presence, skip: SkipRule, inner: TypeRef) -> TypeRef {
     match (presence, skip) {
         (Presence::Required | Presence::Nullable, _) => inner,
         (Presence::Optional, _) => TypeRef::Option(Box::new(inner)),

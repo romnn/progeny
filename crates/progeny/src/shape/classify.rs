@@ -3187,19 +3187,20 @@ fn view_overreaches(resolved: &ResolvedDocument, view: &View, depth: usize) -> b
             .chain(view.prefix_items.iter().flatten())
             .any(member),
         // A required name is enforced only by a field that is not an `Option`, which reads an
-        // absent member as `None`.
+        // absent member as `None`, and one that a single direction requires may become one.
         Some(Kind::Object) => {
-            let mut required = view.required.iter().chain(view.required_in.keys());
-            required.any(|name| {
-                view.properties
-                    .get(name)
-                    .is_none_or(|key| generates_option(resolved, key, 0))
-            }) || view
-                .properties
-                .values()
-                .chain(&view.additional)
-                .chain(&view.uniform_pattern)
-                .any(member)
+            !view.required_in.is_empty()
+                || view.required.iter().any(|name| {
+                    view.properties
+                        .get(name)
+                        .is_none_or(|key| generates_option(resolved, key, 0))
+                })
+                || view
+                    .properties
+                    .values()
+                    .chain(&view.additional)
+                    .chain(&view.uniform_pattern)
+                    .any(member)
         }
         // An open or long tuple, which [`kind_of`] reads as arbitrary JSON although it describes a
         // list.
