@@ -331,7 +331,7 @@ pub(super) fn restores_null(resolved: &ResolvedDocument, key: &ShapeKey) -> bool
     }
     let composed: BTreeSet<SchemaId> = ids()
         .filter(|&id| lists_null(id) == Some(true))
-        .flat_map(|id| key_of(resolved, id).parts().to_vec())
+        .flat_map(|id| key_of(resolved, id).parts)
         .map(Part::id)
         .collect();
     refusing.all(|id| composed.contains(&id))
