@@ -24,8 +24,8 @@ pub use crate::resolve::Counts as Resolution;
 pub use convergence::{Convergence, convergence};
 pub use payload::{Formatted, Payload, Payloads, payloads};
 pub use probe::{
-    Probe, ProbeAnswer, ProbeBody, ProbeField, ProbeGroup, ProbeHead, ProbeHeader, ProbeHeaders,
-    ProbeInput, ProbeOp, ProbeResponse, ProbeValue, probe,
+    Probe, ProbeAnswer, ProbeBody, ProbeGroup, ProbeHead, ProbeHeader, ProbeHeaders, ProbeInput,
+    ProbeOp, ProbeResponse, ProbeValue, probe,
 };
 pub use stats::{AnyOfShapes, Stats, stats};
 pub use trip::{RoundTrip, round_trip};

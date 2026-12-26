@@ -16,10 +16,11 @@ use proc_macro2::{Ident, TokenStream};
 use quote::format_ident;
 
 use crate::api::{
-    BodyContract, Location, OperationContract, ResponseArm, ResponseBody, StatusPattern,
+    BodyContract, Location, OperationContract, ParamContract, ResponseArm, ResponseBody,
+    StatusPattern,
 };
 use crate::config::Config;
-use crate::contract::{ContractKind, Contracts, Presence, TypeIndex, TypeRef};
+use crate::contract::{ContractKind, Contracts, Presence, SkipRule, TypeIndex, TypeRef};
 use crate::diag::{Ctx, RejectError};
 use crate::shape::Format;
 use crate::{api, contract, doc, load, normalize, render, resolve, shape};
@@ -38,8 +39,6 @@ pub struct Probe {
     /// `None` when the document has no driven, parameterless `GET` to send it to, which
     /// `xtask probe` says out loud rather than passing silently.
     pub head: Option<ProbeHead>,
-    /// Whether the client decodes leniently, and so reports what of a response did not match.
-    pub reports: bool,
 }
 
 /// A `HEAD` request axum serves with a `GET` handler, and the route the reflection must name.
@@ -63,15 +62,14 @@ pub struct ProbeOp {
     pub route: Ident,
     /// Whether exercising the operation deliberately calls deprecated API.
     pub deprecated: bool,
-    /// The grouped parameter arguments, in trait-signature order.
+    /// The grouped parameter arguments, in trait-signature order, which hold one field of the
+    /// params literal per parameter; `body` follows when there is one.
     pub groups: Vec<ProbeGroup>,
     /// The body argument, when the operation takes one.
     pub body: Option<ProbeBody>,
     /// The params struct's name inside the generated `client` module, when the operation takes
     /// any input.
     pub params: Option<Ident>,
-    /// One field of the params literal per parameter; `body` follows when there is one.
-    pub inputs: Vec<ProbeInput>,
     /// What the double answers, and what the driver expects back.
     pub response: ProbeResponse,
     /// Why this operation is implemented as `unimplemented!()` and never driven, when it is.
@@ -85,19 +83,8 @@ pub struct ProbeGroup {
     pub arg: Ident,
     /// The struct's name inside the generated `server` module.
     pub ty: Ident,
-    /// The fields the driver sets, each of which the double compares with what was sent.
-    pub fields: Vec<ProbeField>,
-}
-
-/// One parameter field that the generated double checks.
-#[derive(Debug, Clone)]
-pub struct ProbeField {
-    /// The field's Rust name.
-    pub name: Ident,
-    /// Whether reading the field deliberately exercises deprecated API.
-    pub deprecated: bool,
-    /// The JSON value the driver sets it to.
-    pub json: String,
+    /// Its parameters, each of which the double compares with what the driver sent.
+    pub fields: Vec<ProbeInput>,
 }
 
 /// The request body the driver sets.
@@ -131,6 +118,8 @@ pub struct ProbeInput {
     /// Whether the document requires the parameter: a required field takes the value bare, an
     /// optional one wrapped in `Some`.
     pub required: bool,
+    /// Whether reading the field in the double deliberately exercises deprecated API.
+    pub deprecated: bool,
 }
 
 /// The response the double constructs, and the status the driver asserts came back.
@@ -255,11 +244,7 @@ pub fn probe(input: &[u8], config: &Config) -> Result<Probe, RejectError> {
             path: operation.path.to_string(),
         });
     let operations = planned.into_iter().map(|(_, planned)| planned).collect();
-    Ok(Probe {
-        operations,
-        head,
-        reports: render::client_reports(&contracts, &model, config),
-    })
+    Ok(Probe { operations, head })
 }
 
 /// The plan for one servable operation, with the reason when it cannot be driven.
@@ -267,32 +252,27 @@ fn plan(operation: &OperationContract, contracts: &Contracts, config: &Config) -
     // Skips are decided after the signature is known, because the double has to *implement* a
     // skipped operation's trait method either way — only the driver test is dropped.
     let mut skip = None;
-    let inputs = probe_inputs(operation, contracts, &mut skip);
-
-    let groups = render::server::LOCATIONS
-        .iter()
-        .filter_map(|&(location, suffix)| {
-            let mut any = false;
-            let fields: Vec<ProbeField> = operation
-                .params_at(location)
-                .inspect(|_| any = true)
-                .filter_map(|param| {
-                    let name = ident(&param.rust_name);
-                    let input = inputs.iter().find(|input| input.field == name)?;
-                    Some(ProbeField {
-                        json: input.json.clone()?,
-                        name,
-                        deprecated: param.docs.deprecated,
-                    })
-                })
-                .collect();
-            any.then(|| ProbeGroup {
-                arg: format_ident!("{}", argument_of(location)),
-                ty: render::server::group_name(operation, suffix),
-                fields,
-            })
-        })
-        .collect();
+    let mut groups = Vec::new();
+    for &(location, suffix) in &render::server::LOCATIONS {
+        let mut params = operation.params_at(location).peekable();
+        if params.peek().is_none() {
+            continue;
+        }
+        let mut fields = Vec::new();
+        for param in params {
+            match probe_input(param, operation, contracts) {
+                Ok(input) => fields.push(input),
+                Err(reason) => {
+                    skip.get_or_insert(reason);
+                }
+            }
+        }
+        groups.push(ProbeGroup {
+            arg: format_ident!("{}", argument_of(location)),
+            ty: render::server::group_name(operation, suffix),
+            fields,
+        });
+    }
 
     let body = operation.body.as_ref().map(|body| {
         let ty = render::client::body_type(body, contracts, config, render::types::Scope::External);
@@ -351,7 +331,6 @@ fn plan(operation: &OperationContract, contracts: &Contracts, config: &Config) -
         body,
         params: render::client::takes_params(operation)
             .then(|| render::client::params_name(operation)),
-        inputs,
         response,
         skip,
     }
@@ -488,71 +467,60 @@ fn ident(name: &contract::RustIdent) -> Ident {
 }
 
 /// One synthesized params field per parameter, recording a skip where none can be.
-fn probe_inputs(
+/// One parameter as the driver sets it, or why no request can carry it.
+fn probe_input(
+    param: &ParamContract,
     operation: &OperationContract,
     contracts: &Contracts,
-    skip: &mut Option<String>,
-) -> Vec<ProbeInput> {
-    let mut inputs = Vec::new();
-    for param in &operation.params {
-        if param.style.erased_by_explosion() {
-            // The wire erases the parameter's name, so the server can never see it. Optional: the
-            // driver writes the field as `None` — the literal must still name it — and the
-            // operation is probeable. Required: the handler rejects every request without it, so
-            // the operation cannot cross the wire at all — a named skip, not a red test and not a
-            // silent cap.
-            if param.required {
-                skip.get_or_insert(format!(
-                    "parameter `{}` is a required exploded `form` object, whose name the wire \
-                     erases; no request can carry it in a form the server can read",
-                    param.wire_name
-                ));
-                continue;
-            }
-            inputs.push(ProbeInput {
-                field: ident(&param.rust_name),
-                json: None,
-                required: false,
-            });
-            continue;
+) -> Result<ProbeInput, String> {
+    let input = |json| ProbeInput {
+        field: ident(&param.rust_name),
+        json,
+        required: param.required,
+        deprecated: param.docs.deprecated,
+    };
+    // An exploded `form` object cannot be read back by name: the encoding erases the parameter's
+    // name from the wire, so the server can never see it.
+    // An optional one is left out, and a required one takes its operation with it, because the
+    // handler rejects every request without it.
+    if param.style.erased_by_explosion() {
+        if param.required {
+            return Err(format!(
+                "parameter `{}` is a required exploded `form` object, whose name the wire erases; \
+                 no request can carry it in a form the server can read",
+                param.wire_name
+            ));
         }
-        // The raw text and byte fixtures are both the five bytes `probe`. A different synthesized
-        // `Content-Length` makes the HTTP server wait forever for bytes the client will never send,
-        // which the Cloudflare R2 `PUT object` operation exposed.
-        let value = if param.style.location() == Location::Header
-            && param.wire_name.eq_ignore_ascii_case("content-length")
-            && matches!(
-                operation.body,
-                Some(BodyContract::Text { .. } | BodyContract::Bytes { .. })
-            ) {
-            Ok(serde_json::json!(5))
-        } else if arbitrary_json(&param.ty) && !param.style.content() {
-            // A style-encoded parameter is text on the wire, and an object would be exploded into
-            // members that no name ties back to it, so arbitrary JSON in one, nullable or not, is
-            // driven as a string.
-            // A parameter declared with JSON `content` carries an object under its name, so it
-            // keeps the object, which is what would catch it losing that.
-            Ok(serde_json::json!("probe"))
-        } else {
-            synthesize(&param.ty, contracts, &mut Vec::new())
-        };
-        match value {
-            Ok(value) => {
-                inputs.push(ProbeInput {
-                    field: ident(&param.rust_name),
-                    json: Some(value.to_string()),
-                    required: param.required,
-                });
-            }
-            Err(reason) => {
-                skip.get_or_insert(format!(
-                    "parameter `{}` cannot be synthesized: {reason}",
-                    param.wire_name
-                ));
-            }
-        }
+        return Ok(input(None));
     }
-    inputs
+    // The raw text and byte fixtures are both the five bytes `probe`. A different synthesized
+    // `Content-Length` makes the HTTP server wait forever for bytes the client will never send,
+    // which the Cloudflare R2 `PUT object` operation exposed.
+    let value = if param.style.location() == Location::Header
+        && param.wire_name.eq_ignore_ascii_case("content-length")
+        && matches!(
+            operation.body,
+            Some(BodyContract::Text { .. } | BodyContract::Bytes { .. })
+        ) {
+        Ok(serde_json::json!(5))
+    } else if arbitrary_json(&param.ty) && !param.style.content() {
+        // A style-encoded parameter is text on the wire, and an object would be exploded into
+        // members that no name ties back to it, so arbitrary JSON in one, nullable or not, is
+        // driven as a string.
+        // A parameter declared with JSON `content` carries an object under its name, so it
+        // keeps the object, which is what would catch it losing that.
+        Ok(serde_json::json!("probe"))
+    } else {
+        synthesize(&param.ty, contracts, &mut Vec::new())
+    };
+    value
+        .map(|value| input(Some(value.to_string())))
+        .map_err(|reason| {
+            format!(
+                "parameter `{}` cannot be synthesized: {reason}",
+                param.wire_name
+            )
+        })
 }
 
 /// The first arm the driver can wait for: an exact 2xx, or a 2XX range.
@@ -637,11 +605,18 @@ fn synthesize(
         TypeRef::Option(inner) | TypeRef::Presence(inner) | TypeRef::Boxed(inner) => {
             synthesize(inner, contracts, visiting)?
         }
-        TypeRef::Vec(inner) => json!([synthesize(inner, contracts, visiting)?]),
+        // An empty list or map ends a type that reaches itself.
+        TypeRef::Vec(inner) => match synthesize(inner, contracts, visiting) {
+            Err(SynthesisError::Recursive { .. }) => json!([]),
+            element => json!([element?]),
+        },
         // One member, not none: an empty map writes nothing on the wire, and a probe that sends
         // nothing asserts nothing — `jellyfin`'s `deepObject` maps only round-trip because this
         // carries a byte.
-        TypeRef::Map(inner) => json!({"probe": synthesize(inner, contracts, visiting)?}),
+        TypeRef::Map(inner) => match synthesize(inner, contracts, visiting) {
+            Err(SynthesisError::Recursive { .. }) => json!({}),
+            value => json!({"probe": value?}),
+        },
         TypeRef::Array(inner, len) => {
             let element = synthesize(inner, contracts, visiting)?;
             Value::Array(std::iter::repeat_n(element, *len as usize).collect())
@@ -695,6 +670,10 @@ fn synthesize_named(
                     continue;
                 }
                 match synthesize(&field.ty, contracts, visiting) {
+                    // An optional member held in one `Option` reads a `null` as no member at all.
+                    Ok(Value::Null)
+                        if field.presence == Presence::OptionalNullable
+                            && field.skip_serializing_if == SkipRule::WhenNone => {}
                     Ok(value) => {
                         members.insert(field.wire_name.clone(), value);
                     }
@@ -866,7 +845,8 @@ mod tests {
         let inputs: Vec<(String, Option<&str>)> = probe
             .operations
             .iter()
-            .flat_map(|operation| &operation.inputs)
+            .flat_map(|operation| &operation.groups)
+            .flat_map(|group| &group.fields)
             .map(|input| (input.field.to_string(), input.json.as_deref()))
             .collect();
         assert_eq!(

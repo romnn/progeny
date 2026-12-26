@@ -201,10 +201,7 @@ fn render(package: &str, plan: &Probe) -> TokenStream {
     let handlers = plan.operations.iter().map(handler);
     let drivers = plan.operations.iter().filter_map(|operation| {
         let answer = operation.response.answer.as_ref()?;
-        operation
-            .skip
-            .is_none()
-            .then(|| driver(operation, answer, plan.reports))
+        operation.skip.is_none().then(|| driver(operation, answer))
     });
     let head = plan.head.as_ref().map(head_driver);
     quote! {
@@ -453,11 +450,12 @@ fn handler_arguments(operation: &ProbeOp) -> Vec<TokenStream> {
     // The double asks nothing of the request beyond what the description declares.
     let mut arguments = vec![quote! { _context: () }];
     for group in &operation.groups {
-        let arg = if operation.skip.is_some() || group.fields.is_empty() {
-            format_ident!("_{}", group.arg)
-        } else {
-            group.arg.clone()
-        };
+        let arg =
+            if operation.skip.is_some() || group.fields.iter().all(|field| field.json.is_none()) {
+                format_ident!("_{}", group.arg)
+            } else {
+                group.arg.clone()
+            };
         let ty = &group.ty;
         arguments.push(quote! { #arg: server::#ty });
     }
@@ -483,20 +481,22 @@ fn arrival_assertions(operation: &ProbeOp) -> Vec<TokenStream> {
     let mut assertions = Vec::new();
     for group in &operation.groups {
         let arg = &group.arg;
-        assertions.extend(group.fields.iter().map(|field| {
-            let name = &field.name;
-            same(
+        assertions.extend(group.fields.iter().filter_map(|field| {
+            let name = &field.field;
+            Some(same(
                 &format!("the parameter `{name}`"),
                 &quote! { &#arg.#name },
+                field.required,
                 field.deprecated,
-                &field.json,
-            )
+                field.json.as_deref()?,
+            ))
         }));
     }
     if let Some(body) = &operation.body {
         assertions.push(same(
             "the request body",
             &quote! { &body },
+            body.required,
             false,
             &body.json,
         ));
@@ -505,7 +505,16 @@ fn arrival_assertions(operation: &ProbeOp) -> Vec<TokenStream> {
 }
 
 /// The comparison of a value that arrived, which `value` borrows, with the JSON it was sent as.
-fn same(what: &str, value: &TokenStream, deprecated: bool, json: &str) -> TokenStream {
+///
+/// One that is not `required` is an `Option`, which has to be `Some`: an absent value is written
+/// like a `null`.
+fn same(
+    what: &str,
+    value: &TokenStream,
+    required: bool,
+    deprecated: bool,
+    json: &str,
+) -> TokenStream {
     let deprecated = deprecated.then(|| {
         quote! {
             #[expect(
@@ -514,10 +523,15 @@ fn same(what: &str, value: &TokenStream, deprecated: bool, json: &str) -> TokenS
             )]
         }
     });
+    let present = (!required).then(|| {
+        let message = format!("{what} was dropped on the way");
+        quote! { assert!(value.is_some(), #message); }
+    });
     quote! {
         {
             #deprecated
             let value = #value;
+            #present
             assert_same(#what, value, #json);
         }
     }
@@ -544,11 +558,7 @@ fn answer_value(answer: &progeny::harness::ProbeAnswer) -> TokenStream {
 /// One driver test: build the params literal, send, and expect the declared response back.
 ///
 /// The literal names no type: each value takes its type from the params struct's field.
-fn driver(
-    operation: &ProbeOp,
-    answer: &progeny::harness::ProbeAnswer,
-    reports: bool,
-) -> TokenStream {
+fn driver(operation: &ProbeOp, answer: &progeny::harness::ProbeAnswer) -> TokenStream {
     let method = &operation.method;
     let test = format_ident!("probe_{}", method);
     let deprecated = operation.deprecated.then(|| {
@@ -560,7 +570,8 @@ fn driver(
         }
     });
     let call = if let Some(params) = &operation.params {
-        let inputs = operation.inputs.iter().map(|input| {
+        let inputs = operation.groups.iter().flat_map(|group| &group.fields);
+        let inputs = inputs.map(|input| {
             let field = &input.field;
             let value = match input.json.as_deref() {
                 // An optional parameter whose name the wire erases: the literal must still name
@@ -585,50 +596,49 @@ fn driver(
     };
     let status = Literal::u16_unsuffixed(answer.status);
     let route = &operation.route;
-    let undegraded = reports.then(|| {
-        quote! { assert!(!response.is_degraded(), "{:?}", response.degradations()); }
-    });
     let answered = answer_assertions(answer);
     quote! {
         #[test_util::test]
         async fn #test() {
             let (client, matched) = serving().await?;
             #deprecated
-            let response = #call.send().await?;
+            let response = #call.keep_raw_body().send().await?;
             assert_eq!(response.status().as_u16(), #status);
             assert_matched(&matched, operations::Route::#route)?;
-            #undegraded
             #answered
         }
     }
 }
 
 /// The driver's half of the differential: the body and every typed header the double set read back
-/// in the client as they were set.
-fn answer_assertions(answer: &progeny::harness::ProbeAnswer) -> Option<TokenStream> {
+/// in the client as they were set, with nothing degraded.
+fn answer_assertions(answer: &progeny::harness::ProbeAnswer) -> TokenStream {
+    use progeny::harness::ProbeValue;
+
+    let empty = matches!(answer.value, ProbeValue::Empty);
     let headers = answer.headers.as_ref();
     let body = if headers.is_some() {
-        quote! { &payload.body }
+        quote! { payload.body }
     } else {
         quote! { payload }
     };
     let body = match &answer.value {
-        progeny::harness::ProbeValue::Json { json } => {
-            Some(same("the response body", &body, false, json))
+        ProbeValue::Empty => None,
+        ProbeValue::Json { json } => Some(same(
+            "the response body",
+            &quote! { &#body },
+            true,
+            false,
+            json,
+        )),
+        ProbeValue::Text(text) => {
+            let text = text.as_str();
+            Some(quote! { assert_eq!(#body.as_str(), #text); })
         }
-        progeny::harness::ProbeValue::Text(text) => Some(same(
-            "the response body",
-            &body,
-            false,
-            &serde_json::Value::from(text.as_str()).to_string(),
-        )),
-        progeny::harness::ProbeValue::Bytes(bytes) => Some(same(
-            "the response body",
-            &quote! { &(#body).to_vec() },
-            false,
-            &serde_json::Value::from(bytes.as_slice()).to_string(),
-        )),
-        progeny::harness::ProbeValue::Empty => None,
+        ProbeValue::Bytes(bytes) => {
+            let bytes = bytes.iter().map(|byte| Literal::u8_unsuffixed(*byte));
+            Some(quote! { assert_eq!(#body[..], [#(#bytes),*]); })
+        }
     };
     let headers = headers.into_iter().flat_map(|headers| &headers.fields);
     let headers: Vec<TokenStream> = headers
@@ -637,27 +647,32 @@ fn answer_assertions(answer: &progeny::harness::ProbeAnswer) -> Option<TokenStre
             same(
                 &format!("the response header `{}`", header.wire_name),
                 &quote! { &payload.headers.#field },
+                true,
                 header.deprecated,
                 &header.json,
             )
         })
         .collect();
-    if body.is_none() && headers.is_empty() {
-        return None;
-    }
+    let payload = if body.is_none() && headers.is_empty() {
+        quote! { _payload }
+    } else {
+        quote! { payload }
+    };
     let payload = if let Some(success) = &answer.success {
         let variant = &answer.variant;
         quote! {
-            let client::#success::#variant(payload) = response.value() else {
+            let client::#success::#variant(#payload) = response.value() else {
                 eyre::bail!("the response decoded as another success arm");
             };
         }
     } else {
-        quote! { let payload = response.value(); }
+        quote! { let #payload = response.value(); }
     };
-    Some(quote! {
+    quote! {
+        assert_eq!(response.raw_body().is_none_or(<[u8]>::is_empty), #empty);
+        assert!(!response.is_degraded(), "{:?}", response.degradations());
         #payload
         #body
         #(#headers)*
-    })
+    }
 }
