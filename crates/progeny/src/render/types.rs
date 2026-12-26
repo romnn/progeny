@@ -708,7 +708,7 @@ fn tagged_enum(
 /// says so first, because its members are not the description's members.
 fn type_docs(contract: &TypeContract, setting: crate::config::Docs) -> TokenStream {
     let described = if contract.docs().is_empty() || setting == crate::config::Docs::None {
-        let origin = format!(" Generated from `{}`.", contract.origin());
+        let origin = one_line(&format!(" Generated from `{}`.", contract.origin()));
         let deprecated = contract.docs().deprecated.then(|| quote! { #[deprecated] });
         quote! { #[doc = #origin] #deprecated }
     } else {
@@ -1207,11 +1207,23 @@ pub(super) fn docs_prose(docs: &Docs, setting: crate::config::Docs) -> TokenStre
         }
         lines.extend(wrap(description));
     }
-    let attributes = lines.iter().map(|line| {
+    if lines.is_empty() {
+        return TokenStream::new();
+    }
+    let prose = super::doc_code::labelled(&lines.join("\n"));
+    let attributes = prose.split('\n').map(|line| {
         let text = format!(" {line}");
         quote! { #[doc = #text] }
     });
     quote! { #(#attributes)* }
+}
+
+/// A line of progeny's own prose that names something the document declares.
+///
+/// A key can hold a line break, and what follows it would be markdown of its own, such as a code
+/// block that rustdoc compiles and runs.
+pub(super) fn one_line(text: &str) -> String {
+    text.replace(['\n', '\r'], " ")
 }
 
 /// Split a description into doc-comment lines, in markdown a consumer's build will not complain

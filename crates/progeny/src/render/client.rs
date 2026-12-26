@@ -35,7 +35,7 @@ use crate::contract::{Contracts, RustIdent, TypeRef};
 use crate::support::Decoding;
 
 use super::types::{
-    Scope, docs as docs_of, docs_prose, response_body_is_boxed, response_enum_type_path,
+    Scope, docs as docs_of, docs_prose, one_line, response_body_is_boxed, response_enum_type_path,
     response_type_path, type_path as type_tokens, type_ref_in,
 };
 
@@ -566,9 +566,11 @@ fn setter(index: usize, scheme: &CredentialScheme, docs: crate::config::Docs) ->
                 #prose
             }
         });
-    let notes = notes
-        .iter()
-        .map(|note| quote! { #[doc = ""] #[doc = #note] });
+    let summary = one_line(&summary);
+    let notes = notes.iter().map(|note| {
+        let note = one_line(note);
+        quote! { #[doc = ""] #[doc = #note] }
+    });
     quote! {
         #[doc = #summary]
         #description
@@ -621,7 +623,9 @@ fn default_base_url(model: &ApiModel) -> TokenStream {
     let Some(url) = model.default_server_url() else {
         return TokenStream::new();
     };
-    let docs = format!(" The first server the description declares: `{url}`.");
+    let docs = one_line(&format!(
+        " The first server the description declares: `{url}`."
+    ));
     quote! {
         impl ::std::default::Default for Client {
             #[doc = #docs]
@@ -682,11 +686,11 @@ fn interface(
 
     let success_decl = &success.declaration;
     let failure_decl = &failure.declaration;
-    let struct_docs = format!(
+    let struct_docs = one_line(&format!(
         " The prepared request for [`Client::{operation_name}`]: `{} {}`.",
         operation.method.wire(),
         operation.path
-    );
+    ));
     let holds = if takes {
         format!(
             " Holds the client and the operation's [`{params}`]. Everything the description \
@@ -812,7 +816,7 @@ fn params_struct(
             quote! { ::std::option::Option<#ty> }
         };
         let docs = docs_prose(&param.docs, config.docs);
-        let note = requirement_note(param);
+        let note = one_line(&requirement_note(param));
         // The blank line is load-bearing. This sentence is progeny's, appended after the vendor's
         // prose, and without a paragraph break markdown reads it as a continuation of whatever the
         // description ended inside — `okta` ends several in a list item, which made progeny's own
@@ -837,11 +841,11 @@ fn params_struct(
             pub body: #ty,
         }
     });
-    let struct_docs = format!(
+    let struct_docs = one_line(&format!(
         " The parameters of [`Client::{operation_name}`]: `{} {}`.",
         operation.method.wire(),
         operation.path
-    );
+    ));
     quote! {
         #docs
         #[doc = ""]
@@ -2266,7 +2270,7 @@ fn header_docs(header: &ResponseHeader, decoding: Decoding, config: &Config) -> 
     let name = format!(" The `{}` header.", header.wire_name);
     let prose = docs_prose(&header.docs, config.docs);
     let described = if prose.is_empty() {
-        let origin = format!(" Generated from `{}`.", header.origin);
+        let origin = one_line(&format!(" Generated from `{}`.", header.origin));
         quote! { #[doc = #origin] }
     } else {
         prose
