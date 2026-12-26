@@ -8,6 +8,30 @@ use super::number::{self, Held};
 use super::repeated_key;
 use crate::diag::{Ctx, JsonPointer};
 
+/// Where the scan is: inside an object, under its current key, or an array, at an index.
+enum Frame {
+    Object {
+        key: Option<String>,
+        /// How often it has written each key.
+        written: BTreeMap<String, usize>,
+    },
+    Array {
+        index: usize,
+    },
+}
+
+fn location(frames: &[Frame]) -> JsonPointer {
+    let mut pointer = JsonPointer::root();
+    for frame in frames {
+        match frame {
+            Frame::Object { key: Some(key), .. } => pointer.push(key.clone()),
+            Frame::Object { key: None, .. } => {}
+            Frame::Array { index } => pointer.push(index.to_string()),
+        }
+    }
+    pointer
+}
+
 /// Report every key that an object writes more than once, and every number the model holds only as a
 /// nearest value.
 ///
@@ -16,28 +40,6 @@ use crate::diag::{Ctx, JsonPointer};
 /// Each literal is parsed again on its own, by the parser that produced the loaded value, so the
 /// finding is about the number the model holds.
 pub(super) fn report_losses(input: &[u8], ctx: &mut Ctx) {
-    /// Where the scan is: inside an object, under its current key, or an array, at an index.
-    enum Frame {
-        Object {
-            key: Option<String>,
-            /// How often it has written each key.
-            written: BTreeMap<String, usize>,
-        },
-        Array {
-            index: usize,
-        },
-    }
-    let location = |frames: &[Frame]| {
-        let mut pointer = JsonPointer::root();
-        for frame in frames {
-            match frame {
-                Frame::Object { key: Some(key), .. } => pointer.push(key.clone()),
-                Frame::Object { key: None, .. } => {}
-                Frame::Array { index } => pointer.push(index.to_string()),
-            }
-        }
-        pointer
-    };
     let mut frames: Vec<Frame> = Vec::new();
     // Whether the next string in an object is a key rather than a value.
     let mut expecting_key = false;
@@ -112,7 +114,9 @@ pub(super) fn report_losses(input: &[u8], ctx: &mut Ctx) {
                     })
                     .map_or(input.len(), |length| at + length);
                 let literal = std::str::from_utf8(input.get(at..end).unwrap_or_default());
-                if let Ok(literal) = literal
+                // With arbitrary precision every literal is exact.
+                if cfg!(not(feature = "exact-numbers"))
+                    && let Ok(literal) = literal
                     && let Held::Rounded(number) = number::hold(literal)
                 {
                     ctx.report(number::rounded(

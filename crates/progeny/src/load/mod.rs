@@ -75,15 +75,17 @@ pub(crate) fn load(input: &[u8], ctx: &mut Ctx) -> Result<Loaded, RejectError> {
             format: SourceFormat::Yaml,
         }),
         Err(yaml_error) if yaml_error.kind() == RejectKind::Unparsable => {
-            let location = yaml_error.location().cloned().unwrap_or_default();
-            Err(RejectError::new(
+            let error = RejectError::new(
                 RejectKind::Unparsable,
                 format!(
                     "the document parses as neither JSON ({json_error}) nor YAML ({})",
                     yaml_error.detail()
                 ),
-            )
-            .at(location))
+            );
+            Err(match yaml_error.location() {
+                Some(location) => error.at(location.clone()),
+                None => error,
+            })
         }
         // A YAML-specific rejection (a mapping key that is not a scalar) is a real finding
         // about a real YAML document, not a format guess gone wrong. Report it as-is.
@@ -167,10 +169,12 @@ mod tests {
     /// there, the same way for both formats.
     #[test_util::test]
     fn a_key_written_twice_is_reported_where_it_sits() -> eyre::Result<()> {
-        let json = r#"{
-            "paths": {"/pets": {"get": 1}, "/a/b": {}, "/pets": {"post": 1}, "/pets": {"put": 1}},
-            "list": [{"n": 1.5}, {"n": null, "n": true}]
-        }"#;
+        let json = indoc::indoc! {r#"
+            {
+                "paths": {"/pets": {"get": 1}, "/a/b": {}, "/pets": {"post": 1}, "/pets": {"put": 1}},
+                "list": [{"n": 1.5}, {"n": null, "n": true}]
+            }
+        "#};
         let yaml = indoc::indoc! {"
             paths:
               /pets: {get: 1}
