@@ -877,6 +877,9 @@ pub(crate) fn build(
             ),
         ));
     }
+    for (key, &policy) in &config.type_unknown_fields {
+        select::unknown_fields(&lowered.types, key, policy)?;
+    }
     let deduped = dedup::run(
         lowered.types,
         &mut lowered.by_shape,
@@ -1890,6 +1893,108 @@ mod tests {
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         let pet = named(&contracts, "Pet")?.derives();
         assert!(pet.contains(&Derive::Clone) && pet.contains(&Derive::Debug));
+    }
+
+    /// The two lists add up, a derive brings the ones it needs, and one asked of a type by name
+    /// also lands on what the type holds, as far as the type does not derive without it.
+    #[test_util::test]
+    fn a_configured_derive_comes_with_everything_it_does_not_compile_without() {
+        use crate::config::Derive;
+
+        let document = with_schemas(json!({
+            "Order": {"type": "object", "properties": {"pet": {"$ref": "#/components/schemas/Pet"}}},
+            "Pet": {"type": "object", "properties": {"kind": {"$ref": "#/components/schemas/Kind"}}},
+            "Kind": {"type": "string", "enum": ["cat", "dog"]},
+        }));
+        let of = |everywhere: &[Derive], name: &str, by_name: &[Derive]| {
+            let config = Config {
+                derives: everywhere.iter().copied().collect(),
+                type_derives: [(name.to_owned(), by_name.iter().copied().collect())].into(),
+                ..Config::default()
+            };
+            let (contracts, diagnostics) = contracts_of(document.clone(), &config)?;
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            let added = |name: &str| -> eyre::Result<String> {
+                let derives = named(&contracts, name)?.derives().iter();
+                let added =
+                    derives.filter(|derive| !matches!(derive, Derive::Clone | Derive::Debug));
+                Ok(added
+                    .map(|derive| derive.name())
+                    .collect::<Vec<_>>()
+                    .join(" "))
+            };
+            Ok::<_, eyre::Report>([added("Order")?, added("Pet")?, added("Kind")?])
+        };
+        assert_eq!(
+            of(&[Derive::PartialEq], "Pet", &[Derive::Eq, Derive::Hash])?,
+            ["PartialEq", "PartialEq Eq Hash", "PartialEq Eq Hash"]
+        );
+        assert_eq!(
+            of(&[], "Pet", &[Derive::Ord])?,
+            [
+                "",
+                "PartialEq Eq PartialOrd Ord",
+                "PartialEq Eq PartialOrd Ord"
+            ]
+        );
+        // An `Option` has a default whatever is in it, and a string enum has none.
+        assert_eq!(
+            of(&[], "Order", &[Derive::Default])?,
+            ["Default", "Default", ""]
+        );
+    }
+
+    /// An entry that changes nothing about the type it names is refused, and says why.
+    #[test_util::test]
+    fn an_unknown_field_policy_that_cannot_apply_stops_generation() {
+        use crate::config::UnknownFields;
+
+        let object = |member: &str| {
+            json!({"type": "object", "required": [member, "at"], "properties": {
+                member: {"type": "string"}, "at": {"type": "string"},
+            }})
+        };
+        let mut closed = object("number");
+        closed["additionalProperties"] = json!(false);
+        let document = with_schemas(json!({
+            "Payment": {"oneOf": [
+                {"$ref": "#/components/schemas/Card"},
+                {"$ref": "#/components/schemas/Cash"},
+            ]},
+            "Card": closed,
+            "Cash": object("amount"),
+            "State": {"type": "string", "enum": ["on", "off"]},
+            "Tags": {"type": "object", "additionalProperties": {"type": "string"}},
+        }));
+        let of = |name: &str, policy| {
+            let config = Config {
+                type_unknown_fields: [(name.to_owned(), policy)].into(),
+                ..Config::default()
+            };
+            contracts_of(document.clone(), &config)
+                .err()
+                .map(|error| error.to_string())
+        };
+        for (name, policy, why) in [
+            (
+                "Payment",
+                UnknownFields::Deny,
+                "name what it holds instead: `Card`, `Cash`",
+            ),
+            ("State", UnknownFields::Deny, "it is not an object"),
+            ("Tags", UnknownFields::Deny, "it is not an object"),
+            (
+                "Card",
+                UnknownFields::Capture,
+                "the description says itself",
+            ),
+        ] {
+            let refused = of(name, policy).unwrap_or_default();
+            assert!(refused.contains(name) && refused.contains(why), "{refused}");
+        }
+        assert_eq!(of("Cash", UnknownFields::Deny), None);
+        // What the description says already.
+        assert_eq!(of("Card", UnknownFields::Deny), None);
     }
 
     #[test_util::test]

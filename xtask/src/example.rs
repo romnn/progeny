@@ -138,6 +138,7 @@ fn lint(output: &progeny::Output, toolchain: &str) -> eyre::Result<()> {
     let path = crate::paths::corpus_root().join(CHOICES);
     let bytes = std::fs::read(&path).wrap_err_with(|| format!("reading {path}"))?;
     for choice in &CHOICE_RUNS {
+        let (everywhere, by_name) = choice.derives;
         let config = progeny::Config {
             package: progeny::Package {
                 name: format!("choices-{}", choice.name),
@@ -151,6 +152,8 @@ fn lint(output: &progeny::Output, toolchain: &str) -> eyre::Result<()> {
             },
             map: choice.map,
             unknown_fields: choice.unknown_fields,
+            derives: everywhere.iter().copied().collect(),
+            type_derives: [("Event".to_owned(), by_name.iter().copied().collect())].into(),
             ..progeny::Config::default()
         };
         let what = format!("{CHOICES} with {}", choice.name);
@@ -177,31 +180,36 @@ struct Choice {
     map: progeny::MapKind,
     date_time: progeny::DateTimeCrate,
     unknown_fields: progeny::UnknownFields,
+    /// The derives every type gets, and those that `Event` gets by name.
+    derives: (&'static [progeny::Derive], &'static [progeny::Derive]),
 }
 
 /// The configurations [`CHOICES`] is linted under, with UUIDs, bytes and integers by format on in
 /// each.
 ///
-/// A crate holds one date and time crate at a time, so three runs build each once, and every map
-/// and unknown-field value goes along in one of them.
+/// A crate holds one date and time crate at a time, so three runs build each once, and every map,
+/// unknown-field value and way to ask for a derive goes along in one of them.
 const CHOICE_RUNS: [Choice; 3] = [
     Choice {
         name: "hash-map",
         map: progeny::MapKind::HashMap,
         date_time: progeny::DateTimeCrate::Time,
         unknown_fields: progeny::UnknownFields::Deny,
+        derives: (&[progeny::Derive::PartialEq], &[progeny::Derive::Eq]),
     },
     Choice {
         name: "index-map",
         map: progeny::MapKind::IndexMap,
         date_time: progeny::DateTimeCrate::Chrono,
         unknown_fields: progeny::UnknownFields::Capture,
+        derives: (&[progeny::Derive::Eq, progeny::Derive::Default], &[]),
     },
     Choice {
         name: "b-tree-map",
         map: progeny::MapKind::BTreeMap,
         date_time: progeny::DateTimeCrate::Jiff,
         unknown_fields: progeny::UnknownFields::Ignore,
+        derives: (&[], &[progeny::Derive::Ord, progeny::Derive::Hash]),
     },
 ];
 

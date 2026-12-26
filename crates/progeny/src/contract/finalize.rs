@@ -13,7 +13,7 @@ use super::{
     ContractKind, Contracts, DeserStrategy, Form, Format, Presence, TypeContract, TypeIndex,
     TypeRef,
 };
-use crate::config::{Config, Derive, MapKind, SerdeImpl, UnknownFields};
+use crate::config::{Config, Derive, MapKind, SerdeImpl, TypeSelection, UnknownFields};
 use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, RejectError, RejectKind};
 use crate::schema::cycles::Sccs;
 
@@ -68,12 +68,13 @@ pub(super) fn run(
 
     let mut extensions = super::select::run(&types, config)?;
     let supported = supported_derives(&types, config);
+    let everywhere = Derive::with_needed(&config.derives);
+    let NamedDerives { own, held } = named_derives(&types, config)?;
     let mut frozen = Vec::with_capacity(types.len());
     for (index, contract) in types.iter().enumerate() {
         let available = supported.get(index).cloned().unwrap_or_default();
-        let requested =
-            config.derives_for(contract.component.as_deref(), &contract.origin.to_string());
-        let named = config.type_derives.keys().any(|key| matches(contract, key));
+        let own = own.get(index).cloned().unwrap_or_default();
+        let held = held.get(index).cloned().unwrap_or_default();
         let read_form = is_read_form(contract, index, multipart);
 
         let mut derives: Vec<Derive> = BASE.to_vec();
@@ -88,7 +89,13 @@ pub(super) fn run(
         {
             derives.push(Derive::Default);
         }
-        for &derive in requested {
+        let requested: BTreeSet<Derive> = own
+            .iter()
+            .chain(&held)
+            .chain(&everywhere)
+            .copied()
+            .collect();
+        for derive in requested {
             // A request the type already meets, such as one of the base derives, is satisfied.
             if derives.contains(&derive) {
                 continue;
@@ -97,6 +104,7 @@ pub(super) fn run(
                 derives.push(derive);
                 continue;
             }
+            let named = own.contains(&derive);
             if named && !read_form {
                 return Err(RejectError::new(
                     RejectKind::UnsatisfiableConfig,
@@ -114,12 +122,16 @@ pub(super) fn run(
                      take it, so it was left off here and kept on the form a request sends",
                     derive.name()
                 )
-            } else {
+            } else if config.derives.contains(&derive) {
                 format!(
                     "the configuration asks every type to derive `{}`; this one cannot, so it was \
                      left off",
                     derive.name()
                 )
+            } else {
+                // The type that holds this one derives without it, as an `Option` has a default
+                // whatever is in it.
+                continue;
             };
             ctx.report(Diagnostic::new(
                 BreakageClass::UnsatisfiableDerive,
@@ -165,6 +177,31 @@ pub(super) fn run(
         collapses: Vec::new(),
         twins: BTreeMap::new(),
     })
+}
+
+/// The derives that `type-derives` asks for, by type.
+struct NamedDerives {
+    /// Those of a type that an entry names.
+    own: Vec<BTreeSet<Derive>>,
+    /// Those of a type that a named one holds, which the outer derive does not compile without.
+    held: Vec<BTreeSet<Derive>>,
+}
+
+fn named_derives(types: &[Provisional], config: &Config) -> Result<NamedDerives, RejectError> {
+    let mut own = vec![BTreeSet::new(); types.len()];
+    let mut held = own.clone();
+    for (key, derives) in &config.type_derives {
+        let derives = Derive::with_needed(derives);
+        let selection = TypeSelection::Only(vec![key.clone()]);
+        for index in super::select::closure(types, &selection, true, config, "type-derives")? {
+            let is_named = types.get(index).is_some_and(|it| matches(it, key));
+            let asked = if is_named { &mut own } else { &mut held };
+            if let Some(asked) = asked.get_mut(index) {
+                asked.extend(&derives);
+            }
+        }
+    }
+    Ok(NamedDerives { own, held })
 }
 
 /// Whether a configuration key names this type, under the one [`Address`] grammar.

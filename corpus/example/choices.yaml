@@ -61,3 +61,10 @@ components:
         clock: {type: string, format: time}
         small: {type: integer, format: int32}
         tags: {type: object, additionalProperties: {type: string}}
+        source: {$ref: "#/components/schemas/Source"}
+    Source:
+      type: object
+      required: [name]
+      properties:
+        name: {type: string}
+        kind: {type: string, enum: [door, lamp]}
