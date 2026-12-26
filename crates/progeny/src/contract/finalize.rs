@@ -67,70 +67,10 @@ pub(super) fn run(
     reopen_nullable_members(&mut types);
 
     let mut extensions = super::select::run(&types, config)?;
-    let supported = supported_derives(&types, config);
+    let mut derives = asked_derives(&types, config, multipart, ctx)?;
+    derive_what_types_hold(&types, &mut derives);
     let mut frozen = Vec::with_capacity(types.len());
-    for (index, contract) in types.iter().enumerate() {
-        let available = supported.get(index).cloned().unwrap_or_default();
-        let requested =
-            config.derives_for(contract.component.as_deref(), &contract.origin.to_string());
-        let named = config.type_derives.keys().any(|key| matches(contract, key));
-        let read_form = is_read_form(contract, index, multipart);
-
-        let mut derives: Vec<Derive> = BASE.to_vec();
-        // A struct a response decodes into always has a `Default`: every member of a read form
-        // is optional, and a shared struct is shared because nothing in it is required, so there
-        // is always one, and it is what lets a server or a test build a response value out of
-        // only the members it means to set. Always derivable — an `Option` defaults whatever it
-        // holds — so no configuration can ask for something this cannot honour.
-        if matches!(contract.form, Form::Lenient { .. } | Form::Shared)
-            && matches!(contract.kind, ContractKind::Struct { .. })
-            && available.contains(&Derive::Default)
-        {
-            derives.push(Derive::Default);
-        }
-        for &derive in requested {
-            // A request the type already meets, such as one of the base derives, is satisfied.
-            if derives.contains(&derive) {
-                continue;
-            }
-            if available.contains(&derive) {
-                derives.push(derive);
-                continue;
-            }
-            if named && !read_form {
-                return Err(RejectError::new(
-                    RejectKind::UnsatisfiableConfig,
-                    format!(
-                        "`{}` cannot derive `{}`, and the configuration asks for it by name",
-                        contract.rust_name,
-                        derive.name()
-                    ),
-                )
-                .at(contract.origin.clone()));
-            }
-            let detail = if named {
-                format!(
-                    "the configuration asks for `{}` by name; this read form of the type cannot \
-                     take it, so it was left off here and kept on the form a request sends",
-                    derive.name()
-                )
-            } else {
-                format!(
-                    "the configuration asks every type to derive `{}`; this one cannot, so it was \
-                     left off",
-                    derive.name()
-                )
-            };
-            ctx.report(Diagnostic::new(
-                BreakageClass::UnsatisfiableDerive,
-                Action::Warn,
-                contract.origin.clone(),
-                detail,
-            ));
-        }
-        derives.sort_unstable();
-        derives.dedup();
-
+    for ((index, contract), derives) in types.iter().enumerate().zip(derives) {
         let attributes_read = extensions
             .attributes_read
             .get(index)
@@ -147,7 +87,7 @@ pub(super) fn run(
             ),
             kind: contract.kind.clone(),
             unknown_fields: contract.unknown_fields,
-            derives,
+            derives: derives.into_iter().collect(),
             extra_derives: extensions
                 .derives
                 .get_mut(index)
@@ -167,10 +107,141 @@ pub(super) fn run(
     })
 }
 
-/// Whether a configuration key names this type, under the one [`Address`] grammar.
-fn matches(contract: &Provisional, key: &str) -> bool {
-    crate::config::Address::parse(key)
-        .names(contract.component.as_deref(), &contract.origin.to_string())
+/// What each type derives because every type does or because the configuration asks for it, with
+/// what those derives need on the same type.
+///
+/// # Errors
+///
+/// Returns a rejection for a named request that the type cannot honour.
+fn asked_derives(
+    types: &[Provisional],
+    config: &Config,
+    multipart: &BTreeMap<TypeIndex, TypeIndex>,
+    ctx: &mut Ctx,
+) -> Result<Vec<BTreeSet<Derive>>, RejectError> {
+    let supported = supported_derives(types, config);
+    let mut all = Vec::with_capacity(types.len());
+    for ((index, contract), available) in types.iter().enumerate().zip(supported) {
+        let mut derives = BTreeSet::from(BASE);
+        // A struct a response decodes into always has a `Default`: every member of a read form
+        // is optional, and a shared struct is shared because nothing in it is required, so there
+        // is always one, and it is what lets a server or a test build a response value out of
+        // only the members it means to set. Always derivable — an `Option` defaults whatever it
+        // holds — so no configuration can ask for something this cannot honour.
+        if matches!(contract.form, Form::Lenient { .. } | Form::Shared)
+            && matches!(contract.kind, ContractKind::Struct { .. })
+            && available.contains(&Derive::Default)
+        {
+            derives.insert(Derive::Default);
+        }
+        let origin = contract.origin.to_string();
+        let named = config.named_derives(contract.component.as_deref(), &origin);
+        let requested: BTreeSet<Derive> = named
+            .into_iter()
+            .flatten()
+            .chain(&config.derives)
+            .copied()
+            .collect();
+        for derive in requested {
+            if available.contains(&derive) {
+                derives.insert(derive);
+                derives.extend(derive.needs());
+            }
+            // A request the type already meets, such as one of the base derives, is satisfied.
+            if derives.contains(&derive) {
+                continue;
+            }
+            let detail = if named.is_none_or(|named| !named.contains(&derive)) {
+                format!(
+                    "the configuration asks every type to derive `{}`; this one cannot, so it was \
+                     left off",
+                    derive.name()
+                )
+            } else if is_read_form(contract, index, multipart) {
+                format!(
+                    "the configuration asks for `{}` by name; this read form of the type cannot \
+                     take it, so it was left off here and kept on the form a request sends",
+                    derive.name()
+                )
+            } else {
+                return Err(RejectError::new(
+                    RejectKind::UnsatisfiableConfig,
+                    format!(
+                        "`{}` cannot derive `{}`, and the configuration asks for it by name",
+                        contract.rust_name,
+                        derive.name()
+                    ),
+                )
+                .at(contract.origin.clone()));
+            };
+            ctx.report(Diagnostic::new(
+                BreakageClass::UnsatisfiableDerive,
+                Action::Warn,
+                contract.origin.clone(),
+                detail,
+            ));
+        }
+        all.push(derives);
+    }
+    Ok(all)
+}
+
+/// Give each type a type holds the derives that the outer one does not compile without.
+///
+/// They can all take them, because a type supports a derive only where what it holds does.
+fn derive_what_types_hold(types: &[Provisional], derives: &mut [BTreeSet<Derive>]) {
+    let mut pending: Vec<(usize, Derive)> = Vec::new();
+    for (index, derives) in derives.iter().enumerate() {
+        // Every type has the base ones.
+        let added = derives.iter().filter(|derive| !BASE.contains(derive));
+        pending.extend(added.map(|&derive| (index, derive)));
+    }
+    while let Some((index, derive)) = pending.pop() {
+        let Some(contract) = types.get(index) else {
+            continue;
+        };
+        let mut held = Vec::new();
+        for ty in contract.kind.references() {
+            needing(derive, ty, &mut held);
+        }
+        for index in held.into_iter().map(TypeIndex::index) {
+            if derives
+                .get_mut(index)
+                .is_some_and(|inner| inner.insert(derive))
+            {
+                pending.push((index, derive));
+            }
+        }
+    }
+}
+
+/// The named types that need `derive` for `ty` to have it.
+fn needing(derive: Derive, ty: &TypeRef, out: &mut Vec<TypeIndex>) {
+    match ty {
+        TypeRef::Named(index) => out.push(*index),
+        // Each has a `Default` whatever it holds: the empty or absent one.
+        TypeRef::Vec(_) | TypeRef::Map(_) | TypeRef::Option(_) | TypeRef::Presence(_)
+            if derive == Derive::Default => {}
+        TypeRef::Vec(inner)
+        | TypeRef::Map(inner)
+        | TypeRef::Option(inner)
+        | TypeRef::Presence(inner)
+        | TypeRef::Boxed(inner)
+        | TypeRef::Array(inner, _) => needing(derive, inner, out),
+        TypeRef::Tuple(items) => {
+            for item in items {
+                needing(derive, item, out);
+            }
+        }
+        TypeRef::Unit
+        | TypeRef::Bool
+        | TypeRef::Integer(_)
+        | TypeRef::F64
+        | TypeRef::String
+        | TypeRef::Format(_)
+        | TypeRef::Upload
+        | TypeRef::Value => {}
+    }
 }
 
 /// **The eligibility function.** Exhaustive, with no wildcard arm.

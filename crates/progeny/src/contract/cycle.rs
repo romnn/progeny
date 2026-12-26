@@ -597,6 +597,7 @@ mod tests {
             docs: Docs::default(),
             kind,
             unknown_fields: UnknownFields::Ignore,
+            open: true,
             origin: address.clone(),
             declaration: address,
             declared: true,

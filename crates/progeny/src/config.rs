@@ -37,7 +37,8 @@ pub struct Config {
     /// Derives to add to every generated type, where the type is eligible for them.
     #[serde(default)]
     pub derives: BTreeSet<Derive>,
-    /// Derives to add to named types, where the caller asked for them by name.
+    /// Derives to add to named types and to the generated types they hold, beside
+    /// [`Config::derives`].
     ///
     /// Unlike [`Config::derives`], an ineligible request here is an error rather than a note: the
     /// caller named a type and stated an intent that cannot be honoured.
@@ -55,6 +56,9 @@ pub struct Config {
     #[serde(default)]
     pub unknown_fields: UnknownFields,
     /// The same, for named types.
+    ///
+    /// An entry that cannot change anything is an error: the type has to be an object, and one whose
+    /// undeclared members the description itself says nothing about.
     #[serde(default)]
     pub type_unknown_fields: BTreeMap<String, UnknownFields>,
     /// Whether optional and nullable properties retain absent, null, and value as distinct states.
@@ -498,6 +502,16 @@ impl Derive {
             Self::Copy => "Copy",
         }
     }
+
+    /// The derives this one does not compile without.
+    pub(crate) fn needs(self) -> &'static [Self] {
+        match self {
+            Self::Eq | Self::PartialOrd => &[Self::PartialEq],
+            Self::Ord => &[Self::PartialEq, Self::Eq, Self::PartialOrd],
+            Self::Copy => &[Self::Clone],
+            Self::Clone | Self::Debug | Self::PartialEq | Self::Hash | Self::Default => &[],
+        }
+    }
 }
 
 /// What to do with members a payload has and the document did not declare.
@@ -939,10 +953,11 @@ fn derive_path_validity(path: &str) -> Result<(), String> {
              cannot"
         ));
     }
+    // Written `r#PartialEq` it is the same derive.
     let last = parsed
         .segments
         .last()
-        .map(|segment| segment.ident.to_string())
+        .map(|segment| syn::ext::IdentExt::unraw(&segment.ident).to_string())
         .unwrap_or_default();
     if let Some((_, owner)) = OWNED_DERIVES.iter().find(|(name, _)| *name == last) {
         return Err(format!(
@@ -1012,10 +1027,14 @@ impl Config {
                 .contains_key(&address.to_string())
     }
 
-    /// Whichever of these derives the caller asked for by name, for a type named either by its
-    /// component name or by its JSON Pointer.
-    pub(crate) fn derives_for(&self, component: Option<&str>, address: &str) -> &BTreeSet<Derive> {
-        Self::keyed(&self.type_derives, component, address).unwrap_or(&self.derives)
+    /// The derives the caller asked for by name, for a type named either by its component name or by
+    /// its JSON Pointer.
+    pub(crate) fn named_derives(
+        &self,
+        component: Option<&str>,
+        address: &str,
+    ) -> Option<&BTreeSet<Derive>> {
+        Self::keyed(&self.type_derives, component, address)
     }
 
     /// The unknown-field policy for one type, falling back to the crate-wide one.
@@ -1363,6 +1382,7 @@ mod tests {
         };
         for (path, owner) in [
             ("Clone", "type-derives"),
+            ("r#PartialEq", "type-derives"),
             ("::core::hash::Hash", "type-derives"),
             ("serde::Serialize", "serde-impl"),
             ("::schemars::JsonSchema", "json-schema"),

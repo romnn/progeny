@@ -892,6 +892,9 @@ pub(crate) fn build(
             ),
         ));
     }
+    for key in config.type_unknown_fields.keys() {
+        select::unknown_fields(&lowered.types, key)?;
+    }
     let deduped = dedup::run(
         lowered.types,
         &mut lowered.by_shape,
@@ -1836,10 +1839,10 @@ mod tests {
                 .derives()
                 .contains(&crate::config::Derive::Eq)
         );
-        assert!(
-            !named(&contracts, "Fuzzy")?
-                .derives()
-                .contains(&crate::config::Derive::Eq)
+        // Nor does it leave behind the `PartialEq` that `Eq` would have needed.
+        assert_eq!(
+            named(&contracts, "Fuzzy")?.derives(),
+            [crate::config::Derive::Clone, crate::config::Derive::Debug]
         );
         assert!(
             diagnostics
@@ -1894,6 +1897,105 @@ mod tests {
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         let pet = named(&contracts, "Pet")?.derives();
         assert!(pet.contains(&Derive::Clone) && pet.contains(&Derive::Debug));
+    }
+
+    /// The two lists add up, a derive brings the ones it needs, and one asked of a type by name
+    /// also lands on what the type holds, and on nothing that the type derives without.
+    #[test_util::test]
+    fn a_configured_derive_comes_with_everything_it_does_not_compile_without() {
+        use crate::config::Derive;
+
+        let document = with_schemas(json!({
+            "Order": {"type": "object", "properties": {"pet": {"$ref": "#/components/schemas/Pet"}}},
+            "Pet": {"type": "object", "properties": {"kind": {"$ref": "#/components/schemas/Kind"}}},
+            "Kind": {"type": "string", "enum": ["cat", "dog"]},
+            "Tags": {"type": "object", "additionalProperties": {"type": "string"}},
+        }));
+        let of = |everywhere: &[Derive], name: &str, by_name: &[Derive]| {
+            let config = Config {
+                derives: everywhere.iter().copied().collect(),
+                type_derives: [(name.to_owned(), by_name.iter().copied().collect())].into(),
+                ..Config::default()
+            };
+            let (contracts, diagnostics) = contracts_of(document.clone(), &config)?;
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            let added = |name: &str| -> eyre::Result<String> {
+                let derives = named(&contracts, name)?.derives().iter();
+                let added =
+                    derives.filter(|derive| !matches!(derive, Derive::Clone | Derive::Debug));
+                Ok(added
+                    .map(|derive| derive.name())
+                    .collect::<Vec<_>>()
+                    .join(" "))
+            };
+            Ok::<_, eyre::Report>([added("Order")?, added("Pet")?, added("Kind")?])
+        };
+        assert_eq!(
+            of(&[Derive::PartialEq], "Order", &[Derive::Hash])?,
+            ["PartialEq Hash", "PartialEq Hash", "PartialEq Hash"]
+        );
+        assert_eq!(
+            of(&[], "Pet", &[Derive::Ord])?,
+            [
+                "",
+                "PartialEq Eq PartialOrd Ord",
+                "PartialEq Eq PartialOrd Ord"
+            ]
+        );
+        // An `Option` has a default whatever is in it.
+        assert_eq!(of(&[], "Order", &[Derive::Default])?, ["Default", "", ""]);
+        // An alias has the derives of what it names, here a standard map.
+        assert_eq!(of(&[], "Tags", &[Derive::Eq])?, ["", "", ""]);
+    }
+
+    /// Only an object that the description leaves open has undeclared members to decide about.
+    #[test_util::test]
+    fn an_unknown_field_policy_that_cannot_apply_stops_generation() {
+        let object = |member: &str| {
+            json!({"type": "object", "required": [member, "at"], "properties": {
+                member: {"type": "string"}, "at": {"type": "string"},
+            }})
+        };
+        let branches = json!([
+            {"$ref": "#/components/schemas/Card"},
+            {"$ref": "#/components/schemas/Cash"},
+        ]);
+        let mut closed = object("number");
+        closed["additionalProperties"] = json!(false);
+        let beside_a_union = json!({
+            "type": "object", "properties": {"id": {"type": "string"}}, "anyOf": branches,
+        });
+        let document = with_schemas(json!({
+            "Card": object("number"),
+            "Cash": object("amount"),
+            "Closed": closed,
+            "Order": beside_a_union,
+            "Payment": {"oneOf": branches},
+            "State": {"type": "string", "enum": ["on", "off"]},
+            "Tags": {"type": "object", "additionalProperties": {"$ref": "#/components/schemas/Card"}},
+        }));
+        let refused = |name: &str| {
+            let config = Config {
+                type_unknown_fields: [(name.to_owned(), crate::config::UnknownFields::Capture)]
+                    .into(),
+                ..Config::default()
+            };
+            contracts_of(document.clone(), &config)
+                .err()
+                .map(|error| error.to_string())
+        };
+        assert_eq!(refused("Card"), None);
+        for (name, end) in [
+            ("Closed", "the description leaves open"),
+            ("Order", "the description leaves open"),
+            ("Payment", "name its objects instead: `Card`, `Cash`"),
+            ("State", "the description leaves open"),
+            ("Tags", "the description leaves open"),
+        ] {
+            let why = refused(name).unwrap_or_default();
+            assert!(why.contains(&format!("names `{name}`")), "{name}: {why}");
+            assert!(why.ends_with(end), "{name}: {why}");
+        }
     }
 
     #[test_util::test]
