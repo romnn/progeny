@@ -104,6 +104,20 @@ impl Build<'_> {
         if !accept.is_empty() {
             accept.push("*/*;q=0.1".to_owned());
         }
+        // After `accept` is known, because a service can pick its version by the media type that a
+        // `204` declares.
+        for arm in &mut arms {
+            if arm.status.is_bodiless() && arm.body != ResponseBody::Empty {
+                arm.body = ResponseBody::Empty;
+                ctx.report(Diagnostic::new(
+                    BreakageClass::BodilessStatus,
+                    Action::Repair,
+                    arm.origin.clone(),
+                    "HTTP sends no body with this status, so the arm is generated without the \
+                     one it declares",
+                ));
+            }
+        }
         ResponseContract {
             arms,
             default,
@@ -149,16 +163,6 @@ impl Build<'_> {
             // A response with no content is a status and nothing else: 204, and every arm that
             // says only what went wrong.
             None => ResponseBody::Empty,
-            Some(_) if status.is_bodiless() => {
-                ctx.report(Diagnostic::new(
-                    BreakageClass::BodilessStatus,
-                    Action::Repair,
-                    at.child("content"),
-                    "HTTP sends no body with this status, so the arm is generated without the \
-                     one declared here",
-                ));
-                ResponseBody::Empty
-            }
             Some(content) => match self.select(content, at, ctx) {
                 None => ResponseBody::Empty,
                 Some((media_type, entry)) => self.response_body(media_type, entry, at, ctx),
@@ -762,21 +766,41 @@ mod tests {
         assert_eq!(arms[3].body, ResponseBody::Empty);
     }
 
-    /// The bodies of one document are one report, and a status that can carry one keeps it.
+    /// A status that can carry a body keeps it, and the request still asks for the media type that
+    /// a `204` declares.
+    /// The bodies of one document are one report, and `content: {}` declares none.
     #[test_util::test]
     fn a_status_without_a_body_has_none_whatever_it_declares() {
-        let body = json!({
-            "description": "done",
-            "content": {"application/json": {"schema": {"type": "object"}}},
-        });
+        let body = |media_type: &str| {
+            json!({
+                "description": "done",
+                "content": {media_type: {"schema": {"type": "object"}}},
+            })
+        };
         let (model, diagnostics) = model_of(with_paths(json!({
-            "/pets": {"delete": {
-                "operationId": "deletePets",
-                "responses": {"200": body, "204": body, "304": body, "2XX": body},
-            }},
+            "/pets": {
+                "delete": {
+                    "operationId": "deletePets",
+                    "responses": {
+                        "200": body("application/json"),
+                        "204": body("application/vnd.pets.v2+json"),
+                        "304": body("application/json"),
+                        "2XX": body("application/json"),
+                    },
+                },
+                "post": {
+                    "operationId": "feedPets",
+                    "responses": {"204": {"description": "done", "content": {}}},
+                },
+            },
         })))?;
-        let empty: Vec<StatusPattern> = model.operations()[0]
-            .responses
+        let responses = &model
+            .operations()
+            .iter()
+            .find(|operation| operation.rust_name.as_str() == "delete_pets")
+            .ok_or_eyre("the operation is generated")?
+            .responses;
+        let empty: Vec<StatusPattern> = responses
             .arms
             .iter()
             .filter(|arm| arm.body == ResponseBody::Empty)
@@ -786,12 +810,19 @@ mod tests {
             empty,
             [StatusPattern::Exact(204), StatusPattern::Exact(304)]
         );
+        assert!(
+            responses
+                .accept
+                .contains(&"application/vnd.pets.v2+json".to_owned()),
+            "{:?}",
+            responses.accept
+        );
         let reported: Vec<String> = diagnostics
             .iter()
             .filter(|found| found.class() == crate::BreakageClass::BodilessStatus)
             .map(|found| found.location().to_string())
             .collect();
-        assert_eq!(reported, ["/paths/~1pets/delete/responses/204/content"]);
+        assert_eq!(reported, ["/paths/~1pets/delete/responses/204"]);
     }
 
     /// Every arm's payload and header group, as `Operation.Arm: Payload / Group`, in model order;
