@@ -351,6 +351,12 @@ fn client_decoding(api: &ApiModel, decoding: crate::support::Decoding) -> crate:
     }
 }
 
+/// Whether the client decodes leniently, and so its responses carry a report.
+#[cfg(any(feature = "harness", test))]
+pub(crate) fn client_reports(contracts: &Contracts, api: &ApiModel, config: &Config) -> bool {
+    client_decoding(api, decoding(contracts, api, config)).is_lenient()
+}
+
 /// Whether any response arm is a JSON body, which a client decodes as its configuration says.
 fn reads_json(api: &ApiModel) -> bool {
     api.operations().iter().any(|operation| {

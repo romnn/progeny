@@ -6,19 +6,11 @@
 //! response of every servable operation, so `xtask probe` can generate the recorder double and the
 //! driver tests for any corpus document instead of hand-writing them for petstore.
 //!
-//! The plan deliberately does not assert value equality. The two defects the example crate caught —
-//! path parameters read from the wrong place, no coercion of the text a URL carries — both surfaced
-//! as *rejections of a well-formed request*. So the probe's claim is exactly that: a request built
-//! by the generated client, with every declared parameter set, extracts cleanly in the generated
-//! server, reaches the handler with every optional parameter present, and the declared response
-//! decodes back in the client. Anything an operation needs that cannot be synthesized — a recursive
-//! type with no optional escape, a success the document never declares — is a *named skip*, counted
-//! out loud, never a silent cap.
-//!
-//! Response headers are the exception to "no value equality", because a typed header has no
-//! rejection to surface its defects: a header the server writes in one spelling and the client
-//! reads in another simply arrives as something else. So the double answers with a value for every
-//! typed header of its arm, and the driver asserts that the client reads back the same value.
+//! The plan carries each value as JSON, so the double compares what arrives with what was sent, and
+//! the driver does the same with the response and its typed headers.
+//! Anything an operation needs that cannot be synthesized — a recursive type with no optional
+//! escape, a success the document never declares — is a *named skip*, counted out loud, never a
+//! silent cap.
 
 use proc_macro2::{Ident, TokenStream};
 use quote::format_ident;
@@ -27,7 +19,7 @@ use crate::api::{
     BodyContract, Location, OperationContract, ResponseArm, ResponseBody, StatusPattern,
 };
 use crate::config::Config;
-use crate::contract::{ContractKind, Contracts, TypeIndex, TypeRef};
+use crate::contract::{ContractKind, Contracts, Presence, TypeIndex, TypeRef};
 use crate::diag::{Ctx, RejectError};
 use crate::shape::Format;
 use crate::{api, contract, doc, load, normalize, render, resolve, shape};
@@ -46,6 +38,8 @@ pub struct Probe {
     /// `None` when the document has no driven, parameterless `GET` to send it to, which
     /// `xtask probe` says out loud rather than passing silently.
     pub head: Option<ProbeHead>,
+    /// Whether the client decodes leniently, and so reports what of a response did not match.
+    pub reports: bool,
 }
 
 /// A `HEAD` request axum serves with a `GET` handler, and the route the reflection must name.
@@ -91,18 +85,19 @@ pub struct ProbeGroup {
     pub arg: Ident,
     /// The struct's name inside the generated `server` module.
     pub ty: Ident,
-    /// The fields the document made optional, which the driver always sets — so the double
-    /// asserts each arrived `Some`, which is what catches a parameter dropped in transit.
-    pub optional_fields: Vec<ProbeField>,
+    /// The fields the driver sets, each of which the double compares with what was sent.
+    pub fields: Vec<ProbeField>,
 }
 
-/// One optional parameter field whose presence the generated double checks.
+/// One parameter field that the generated double checks.
 #[derive(Debug, Clone)]
 pub struct ProbeField {
     /// The field's Rust name.
     pub name: Ident,
     /// Whether reading the field deliberately exercises deprecated API.
     pub deprecated: bool,
+    /// The JSON value the driver sets it to.
+    pub json: String,
 }
 
 /// The request body the driver sets.
@@ -117,8 +112,7 @@ pub struct ProbeBody {
     pub deprecated: bool,
     /// A JSON value of that type, synthesized from its contract.
     pub json: String,
-    /// Whether the document marked it required. An optional body reaches the trait as an
-    /// `Option`, so the double's signature and its presence assertion both turn on this.
+    /// Whether the document marked it required. An optional body reaches the trait as an `Option`.
     pub required: bool,
 }
 
@@ -161,6 +155,9 @@ pub struct ProbeAnswer {
     /// The variant for the arm the double answers with, which is also the arm's variant in the
     /// client's success enum.
     pub variant: Ident,
+    /// The client's success enum, whose [`ProbeAnswer::variant`] the payload arrives in, or
+    /// `None` when the payload is the response's value itself.
+    pub success: Option<Ident>,
     /// Whether the response enum indirects this non-unit payload.
     pub boxed: bool,
     /// The payload in the native representation its response arm carries.
@@ -178,9 +175,6 @@ pub struct ProbeAnswer {
 pub struct ProbeHeaders {
     /// The header group's name inside the generated `server` module.
     pub group: Ident,
-    /// The client's success enum, whose [`ProbeAnswer::variant`] the payload arrives in, or
-    /// `None` when the payload is the response's value itself.
-    pub success: Option<Ident>,
     /// One per typed header, in the group's field order.
     pub fields: Vec<ProbeHeader>,
 }
@@ -261,32 +255,41 @@ pub fn probe(input: &[u8], config: &Config) -> Result<Probe, RejectError> {
             path: operation.path.to_string(),
         });
     let operations = planned.into_iter().map(|(_, planned)| planned).collect();
-    Ok(Probe { operations, head })
+    Ok(Probe {
+        operations,
+        head,
+        reports: render::client_reports(&contracts, &model, config),
+    })
 }
 
 /// The plan for one servable operation, with the reason when it cannot be driven.
 fn plan(operation: &OperationContract, contracts: &Contracts, config: &Config) -> ProbeOp {
+    // Skips are decided after the signature is known, because the double has to *implement* a
+    // skipped operation's trait method either way — only the driver test is dropped.
+    let mut skip = None;
+    let inputs = probe_inputs(operation, contracts, &mut skip);
+
     let groups = render::server::LOCATIONS
         .iter()
         .filter_map(|&(location, suffix)| {
             let mut any = false;
-            let optional_fields: Vec<ProbeField> = operation
+            let fields: Vec<ProbeField> = operation
                 .params_at(location)
                 .inspect(|_| any = true)
-                .filter(|param| !param.required)
-                // An exploded `form` object cannot be read back by name — the encoding erases the
-                // parameter's name from the wire — so the probe neither sets nor asserts it. Not a
-                // narrowing of the operation: everything recoverable is still exercised.
-                .filter(|param| !param.style.erased_by_explosion())
-                .map(|param| ProbeField {
-                    name: ident(&param.rust_name),
-                    deprecated: param.docs.deprecated,
+                .filter_map(|param| {
+                    let name = ident(&param.rust_name);
+                    let input = inputs.iter().find(|input| input.field == name)?;
+                    Some(ProbeField {
+                        json: input.json.clone()?,
+                        name,
+                        deprecated: param.docs.deprecated,
+                    })
                 })
                 .collect();
             any.then(|| ProbeGroup {
                 arg: format_ident!("{}", argument_of(location)),
                 ty: render::server::group_name(operation, suffix),
-                optional_fields,
+                fields,
             })
         })
         .collect();
@@ -300,12 +303,6 @@ fn plan(operation: &OperationContract, contracts: &Contracts, config: &Config) -
             required: body.required(),
         }
     });
-
-    // Skips are decided after the signature is known, because the double has to *implement* a
-    // skipped operation's trait method either way — only the driver test is dropped.
-    let mut skip = None;
-
-    let inputs = probe_inputs(operation, contracts, &mut skip);
 
     let body = body.map(|mut planned| {
         let ty = match operation.body.as_ref() {
@@ -379,22 +376,20 @@ fn probe_answer(
         ResponseBody::Bytes { .. } => ProbeValue::Bytes(b"probe".to_vec()),
         ResponseBody::Empty => ProbeValue::Empty,
     };
+    let several = render::client::success_arms(operation).len() > 1;
     Ok(ProbeAnswer {
         variant: ident(&arm.rust_name),
+        success: several.then(|| render::client::success_name(operation)),
         boxed: crate::render::types::response_body_is_boxed(&arm.body),
         value,
         status,
         ranged: matches!(arm.status, StatusPattern::Range(_)),
-        headers: probe_headers(operation, arm, contracts)?,
+        headers: probe_headers(arm, contracts)?,
     })
 }
 
 /// A value for every typed header of the answered arm, or `None` when it declares none.
-fn probe_headers(
-    operation: &OperationContract,
-    arm: &ResponseArm,
-    contracts: &Contracts,
-) -> Result<Option<ProbeHeaders>, String> {
+fn probe_headers(arm: &ResponseArm, contracts: &Contracts) -> Result<Option<ProbeHeaders>, String> {
     let Some(types) = &arm.header_types else {
         return Ok(None);
     };
@@ -416,10 +411,8 @@ fn probe_headers(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let several = render::client::success_arms(operation).len() > 1;
     Ok(Some(ProbeHeaders {
         group: ident(&types.group),
-        success: several.then(|| render::client::success_name(operation)),
         fields,
     }))
 }
@@ -705,14 +698,17 @@ fn synthesize_named(
                     Ok(value) => {
                         members.insert(field.wire_name.clone(), value);
                     }
-                    // An optional member that cannot be synthesized — a recursive type reaching
-                    // itself — is legitimately absent; that is what the escape *is*. A required
-                    // one fails the whole value.
-                    Err(reason) => {
-                        if !matches!(field.ty, TypeRef::Option(_)) {
-                            return Err(reason);
+                    // A member that cannot be synthesized, such as a recursive type reaching itself,
+                    // is absent or `null` where the document lets it be; that is what the escape
+                    // *is*. One that has to be there fails the whole value, also in a read form,
+                    // which holds it as an `Option` and reports it when it is absent.
+                    Err(reason) => match field.presence {
+                        Presence::Required => return Err(reason),
+                        Presence::Nullable => {
+                            members.insert(field.wire_name.clone(), Value::Null);
                         }
-                    }
+                        Presence::Optional | Presence::OptionalNullable => {}
+                    },
                 }
             }
             Value::Object(members)
