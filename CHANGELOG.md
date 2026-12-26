@@ -5,11 +5,14 @@
 - **A response declared without content is no longer decoded.** Its status decides the outcome
   whatever body arrives, which failed with `Error::Decode` before; `keep_raw_body()` hands the
   bytes over.
-- **Breaking: a response declared only under `*/*` is typed by its schema.** One with a structure
-  is read as JSON where it was `Vec<u8>`, and reported as `multi-media-type`; text, binary and an
-  empty schema stay bytes.
-- **Every request says in `Accept` what its responses decode,** not only one whose media type
-  `media-types` picked.
+- **Breaking: a body declared only under a wildcard is typed by its schema.** A response with a
+  structure is read as JSON where it was `Vec<u8>`, and reported as `multi-media-type`. A request
+  body under `*/*` that is a named or nullable string or has an empty schema is `Vec<u8>` where it
+  was JSON, and so is one under a range without JSON, such as `image/*`. The generated server
+  writes a real content type for such a response where it wrote the wildcard.
+- **Breaking: every request says in `Accept` what its responses decode,** not only one whose media
+  type `media-types` picked. Any other type stays acceptable at a low weight. An `Accept` among the
+  default headers of your own `reqwest::Client` no longer reaches the server; set it on the request.
 
 ## v0.3.0
 

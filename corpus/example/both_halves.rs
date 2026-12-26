@@ -1399,7 +1399,10 @@ async fn a_request_accepts_what_its_arms_decode() {
         .list_pets(client::ListPetsParams { limit: None })
         .send()
         .await?;
-    assert_eq!(values(pets.headers(), "x-saw-accept"), ["application/json"]);
+    assert_eq!(
+        values(pets.headers(), "x-saw-accept"),
+        ["application/json, */*;q=0.1"]
+    );
 }
 
 /// The Hypofy case: a payload the description no longer matches decodes as far as it allows,

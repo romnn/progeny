@@ -771,7 +771,7 @@ pub(super) fn json_content_type<'a>(
     ty: &TypeRef,
     contracts: &Contracts,
 ) -> Option<&'a str> {
-    if !media_type.contains('*') {
+    if !base_of(media_type).contains('*') {
         return is_json(media_type).then(|| media_type.trim());
     }
     let mut ty = contracts.unaliased(ty);

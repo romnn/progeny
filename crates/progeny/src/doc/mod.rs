@@ -341,7 +341,8 @@ pub(crate) fn is_json_media_type(media_type: &str) -> bool {
 /// schema says, and the type layer has to give that schema a read form.
 pub(crate) fn admits_json(media_type: &str) -> bool {
     let base = media_type.split(';').next().unwrap_or(media_type).trim();
-    is_json_media_type(base) || ["*/*", "*", "application/*"].contains(&base)
+    let is_open = |range: &&str| base.eq_ignore_ascii_case(range);
+    is_json_media_type(base) || ["*/*", "*", "application/*"].iter().any(is_open)
 }
 
 /// Whether a media type is `multipart/form-data`, whatever its parameters.

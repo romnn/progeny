@@ -323,7 +323,8 @@ pub(crate) struct ResponseContract {
     pub(crate) arms: Vec<ResponseArm>,
     /// The `default` arm, which catches what no other arm claims.
     pub(crate) default: Option<ResponseArm>,
-    /// The media ranges the arms decode, deduplicated in arm order: the request's `Accept`.
+    /// The media ranges the arms decode, deduplicated in arm order, and then any other: the
+    /// request's `Accept`.
     ///
     /// Which of a response's media types arrives is the server's choice, and this is how it hears
     /// which ones the client reads.

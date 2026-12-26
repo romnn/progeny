@@ -2463,7 +2463,7 @@ mod tests {
         syn::parse_file(&rendered)?;
         assert!(rendered.contains("} else {"), "{rendered}");
         assert!(
-            rendered.contains(r#"request.header(::reqwest::header::ACCEPT, "image/jpeg")"#),
+            rendered.contains(r#""image/jpeg, */*;q=0.1""#),
             "{rendered}"
         );
     }

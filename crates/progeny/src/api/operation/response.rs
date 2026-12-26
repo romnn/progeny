@@ -97,6 +97,11 @@ impl Build<'_> {
                 accept.push(range);
             }
         }
+        // A preference and not a condition: an arm without content or under a wildcard can come as
+        // anything, and a strict server would otherwise refuse with a `406` what it answers today.
+        if !accept.is_empty() {
+            accept.push("*/*;q=0.1".to_owned());
+        }
         ResponseContract {
             arms,
             default,
@@ -172,7 +177,7 @@ impl Build<'_> {
     ) -> ResponseBody {
         let ty = entry.schema.map_or(TypeRef::Value, |id| self.type_at(id));
         if let Some(content_type) = json_content_type(media_type, &ty, self.contracts) {
-            if media_type.contains('*') {
+            if base_of(media_type).contains('*') {
                 ctx.report(Diagnostic::new(
                     BreakageClass::MultiMediaType,
                     Action::Degrade,
@@ -191,21 +196,43 @@ impl Build<'_> {
                 content_type: content_type.to_owned(),
             };
         }
-        let content_type = media_type.to_owned();
-        if base_of(media_type).starts_with("text/") {
-            ResponseBody::Text { content_type }
+        // A wildcard is no content type a server can write, and neither is a stray member the
+        // document wrote beside its media types.
+        let base = base_of(media_type);
+        let is_media_type = base.split_once('/').is_some_and(|(kind, subtype)| {
+            let is_token = |part: &str| {
+                let is_token_char =
+                    |it: char| it.is_ascii_alphanumeric() || "!#$&^_.+-".contains(it);
+                !part.is_empty() && part.chars().all(is_token_char)
+            };
+            is_token(kind) && is_token(subtype)
+        });
+        let content_type = |fallback: &str| {
+            let content_type = if is_media_type { media_type } else { fallback };
+            content_type.to_owned()
+        };
+        if base.starts_with("text/") {
+            ResponseBody::Text {
+                content_type: content_type("text/plain"),
+            }
         } else {
-            ResponseBody::Bytes { content_type }
+            ResponseBody::Bytes {
+                content_type: content_type("application/octet-stream"),
+            }
         }
     }
 }
 
-/// The media range `Accept` names an arm's media type by: the type as declared, or any type at all
-/// for a key that names none, such as `*` or a stray member the document wrote beside its media
-/// types.
-fn media_range(media_type: &str) -> String {
-    let named = media_type.contains('/') && media_type.chars().all(|it| matches!(it, ' '..='~'));
-    if named { media_type } else { "*/*" }.to_owned()
+/// The media range `Accept` asks for a content type by.
+///
+/// Without a `charset`, which says how text is written and which a server that compares parameters
+/// would not find on what it offers, and without a `q`, which is a weight here.
+fn media_range(content_type: &str) -> String {
+    let kept = content_type.split(';').map(str::trim).filter(|part| {
+        let part = part.to_ascii_lowercase();
+        !part.starts_with("charset=") && !part.starts_with("q=")
+    });
+    kept.collect::<Vec<_>>().join(";")
 }
 
 /// Names the payload and the header group of every arm that types a header, once every
@@ -350,7 +377,7 @@ mod tests {
         // The pick also rides the request: a choice the server never hears is not one.
         assert_eq!(
             model.operations()[0].responses.accept,
-            vec!["image/jpeg".to_owned()]
+            ["image/jpeg", "*/*;q=0.1"]
         );
         assert_eq!(
             model.operations()[0].responses.arms[0].body,
@@ -398,10 +425,7 @@ mod tests {
         let (model, _) = crate::api::tests::model_with(document, &config)?;
         assert_eq!(
             model.operations()[0].responses.accept,
-            vec![
-                "application/json".to_owned(),
-                "application/problem+json".to_owned(),
-            ]
+            ["application/json", "application/problem+json", "*/*;q=0.1"]
         );
         Ok(())
     }
@@ -409,7 +433,7 @@ mod tests {
     /// `Accept` names what each arm decodes, once, whether or not the configuration picked it.
     ///
     /// An arm without content decodes nothing, and `cloudflare` declares a response whose only
-    /// media type is `string`, which no server could parse.
+    /// media type is `string`, which no server could write.
     #[test_util::test]
     fn a_request_accepts_what_every_arm_decodes() {
         let (model, _) = model_of(with_paths(json!({
@@ -423,7 +447,10 @@ mod tests {
                 }},
                 "204": {"description": "nothing"},
                 "400": {"description": "bad", "content": {
-                    "application/json": {"schema": {"type": "string"}},
+                    "application/json; charset=utf-8": {"schema": {"type": "string"}},
+                }},
+                "409": {"description": "worse", "content": {
+                    "text/csv;charset=UTF-8": {"schema": {"type": "string"}},
                 }},
                 "default": {"description": "odd", "content": {
                     "string": {"schema": {"type": "string"}},
@@ -432,7 +459,12 @@ mod tests {
         })))?;
         assert_eq!(
             model.operations()[0].responses.accept,
-            ["application/json", "image/*", "*/*"]
+            [
+                "application/json",
+                "application/octet-stream",
+                "text/csv",
+                "*/*;q=0.1"
+            ]
         );
     }
 
@@ -485,8 +517,9 @@ mod tests {
             ty: ty.clone(),
             content_type: "application/json".to_owned(),
         };
-        let bytes = |range: &str| ResponseBody::Bytes {
-            content_type: range.to_owned(),
+        // The server writes a content type where the document declares none.
+        let bytes = ResponseBody::Bytes {
+            content_type: "application/octet-stream".to_owned(),
         };
         let bodies: Vec<_> = arms.iter().map(|arm| arm.body.clone()).collect();
         assert_eq!(
@@ -494,10 +527,10 @@ mod tests {
             [
                 json(read),
                 json(&TypeRef::Value),
-                bytes("*/*"),
-                bytes("*/*"),
-                bytes("*/*"),
-                bytes("image/*"),
+                bytes.clone(),
+                bytes.clone(),
+                bytes.clone(),
+                bytes,
             ]
         );
         // Each choice of a content type the document left open is reported.
