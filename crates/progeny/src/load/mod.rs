@@ -10,12 +10,13 @@
 //! Without it, a number the model cannot hold as written is reported, never rounded silently.
 
 mod decimal;
+mod json;
 mod number;
 mod yaml;
 
 use serde_json::Value;
 
-use crate::diag::{Ctx, RejectError, RejectKind};
+use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer, RejectError, RejectKind};
 
 /// Which syntax the document was written in.
 ///
@@ -48,9 +49,7 @@ pub(crate) fn load(input: &[u8], ctx: &mut Ctx) -> Result<Loaded, RejectError> {
 
     let json_error = match serde_json::from_slice::<Value>(input) {
         Ok(value) => {
-            // With arbitrary precision every literal is exact, so only a build without it looks.
-            #[cfg(not(feature = "exact-numbers"))]
-            number::report_rounded_json(input, ctx);
+            json::report_losses(input, ctx);
             return Ok(Loaded {
                 value,
                 #[cfg(any(feature = "harness", test))]
@@ -75,17 +74,39 @@ pub(crate) fn load(input: &[u8], ctx: &mut Ctx) -> Result<Loaded, RejectError> {
             #[cfg(any(feature = "harness", test))]
             format: SourceFormat::Yaml,
         }),
-        Err(yaml_error) if yaml_error.kind() == RejectKind::Unparsable => Err(RejectError::new(
-            RejectKind::Unparsable,
-            format!(
-                "the document parses as neither JSON ({json_error}) nor YAML ({})",
-                yaml_error.detail()
-            ),
-        )),
+        Err(yaml_error) if yaml_error.kind() == RejectKind::Unparsable => {
+            let error = RejectError::new(
+                RejectKind::Unparsable,
+                format!(
+                    "the document parses as neither JSON ({json_error}) nor YAML ({})",
+                    yaml_error.detail()
+                ),
+            );
+            Err(match yaml_error.location() {
+                Some(location) => error.at(location.clone()),
+                None => error,
+            })
+        }
         // A YAML-specific rejection (a mapping key that is not a scalar) is a real finding
         // about a real YAML document, not a format guess gone wrong. Report it as-is.
         Err(yaml_error) => Err(yaml_error),
     }
+}
+
+/// The finding for a key at `location` that the object or mapping around it writes again.
+///
+/// Both formats keep the last value, so only the loader can say that there were others.
+fn repeated_key(location: JsonPointer) -> Diagnostic {
+    let key = location.tokens().last().cloned().unwrap_or_default();
+    Diagnostic::new(
+        BreakageClass::RepeatedKey,
+        Action::Degrade,
+        location,
+        format!(
+            "`{key}` is written more than once in one mapping, which YAML and OpenAPI forbid; the \
+             last value is the one read, and what the earlier ones declare is discarded"
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -141,6 +162,64 @@ mod tests {
                 crate::diag::BreakageClass::InexactNumber,
                 "/a~1b/1/x~0y".to_owned()
             )]
+        );
+    }
+
+    /// The value that stays is the last one, and the report says once per key that others were
+    /// there, the same way for both formats.
+    #[test_util::test]
+    fn a_key_written_twice_is_reported_where_it_sits() -> eyre::Result<()> {
+        let json = indoc::indoc! {r#"
+            {
+                "paths": {"/pets": {"get": 1}, "/a/b": {}, "/pets": {"post": 1}, "/pets": {"put": 1}},
+                "list": [{"n": 1.5}, {"n": null, "n": true}]
+            }
+        "#};
+        let yaml = indoc::indoc! {"
+            paths:
+              /pets: {get: 1}
+              /a/b: {}
+              /pets: {post: 1}
+              /pets: {put: 1}
+            list:
+              - n: 1.5
+              - {n: null, n: true}
+        "};
+        for input in [json, yaml] {
+            let mut ctx = Ctx::new();
+            let value = load(input.as_bytes(), &mut ctx)?.value;
+            assert_eq!(value["paths"]["/pets"], json!({"put": 1}));
+            assert_eq!(value["list"][1], json!({"n": true}));
+            let mut found: Vec<_> = ctx
+                .into_diagnostics()
+                .iter()
+                .map(|found| (found.class(), found.location().to_string()))
+                .collect();
+            found.sort();
+            assert_eq!(
+                found,
+                [
+                    (crate::BreakageClass::RepeatedKey, "/list/1/n".to_owned()),
+                    (
+                        crate::BreakageClass::RepeatedKey,
+                        "/paths/~1pets".to_owned()
+                    ),
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    /// A YAML document that is refused still says where.
+    #[test_util::test]
+    fn a_rejection_keeps_its_location() {
+        let mut ctx = Ctx::new();
+        let error = load(b"info:\n  title: *missing\n", &mut ctx)
+            .err()
+            .ok_or_eyre("the alias has no anchor")?;
+        assert_eq!(
+            error.location().map(ToString::to_string).as_deref(),
+            Some("/info/title")
         );
     }
 

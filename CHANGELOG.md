@@ -13,6 +13,13 @@
 - **Breaking: every request says in `Accept` what its responses decode,** not only one whose media
   type `media-types` picked. Any other type stays acceptable at a low weight. An `Accept` among the
   default headers of your own `reqwest::Client` no longer reaches the server; set it on the request.
+- **A code block in a description is never a doctest.** Rustdoc compiled and ran the ones without a
+  language with the tests of the generated crate; they are `text` now, and Rust ones are ignored.
+- **A key written twice in one mapping is reported as `repeated-key`.** The last value is still the
+  one read, and a `deny` policy can stop the build on it.
+- **YAML aliases count for what they hold.** A description that nests too deeply through them, or
+  copies a hundred megabytes, is rejected where it ended in a crash.
+- **A YAML description that cannot be read says where the problem is,** by its place in the document.
 
 ## v0.3.0
 

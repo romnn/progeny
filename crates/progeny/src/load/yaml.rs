@@ -34,12 +34,13 @@
 //! invariant is actually asking for. It is the only such boundary in the crate, and it is the
 //! reason a fuzz target exists from the first stage rather than the last.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use libyaml_safer::{EventData, ScalarStyle};
 use serde_json::{Map, Number, Value};
 
 use super::number::{self, Held};
+use super::repeated_key;
 use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer, RejectError, RejectKind};
 
 /// How deeply a document may nest.
@@ -50,6 +51,13 @@ use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer, RejectErr
 /// diagnostic. `serde_json` imposes the same limit on the JSON side by default, so this keeps the
 /// two formats answering alike. Real documents nest an order of magnitude less than this.
 const MAX_DEPTH: usize = 128;
+
+/// How much of a document may be copied for its anchors and aliases, as [`Extent::size`] counts.
+///
+/// An anchor keeps a copy and an alias places one, so a list of aliases of a list of aliases grows
+/// with every level, and a few hundred bytes can ask for more memory than any machine has.
+/// A description uses aliases to repeat a parameter or a response, which adds some thousand values.
+const MAX_COPIED_SIZE: usize = 100_000_000;
 
 /// The keywords where a number is an assertion about instances rather than an annotation.
 ///
@@ -80,6 +88,7 @@ pub(crate) fn load(text: &str, ctx: &mut Ctx) -> Result<Value, RejectError> {
         ctx,
         frames: Vec::new(),
         anchors: BTreeMap::new(),
+        copied_size: 0,
         root: None,
         supplied_break,
         last_scalar_was_block: false,
@@ -124,7 +133,9 @@ struct Loader<'a> {
     ctx: &'a mut Ctx,
     frames: Vec<Frame>,
     /// Completed nodes by anchor name, for aliases to copy.
-    anchors: BTreeMap<String, Anchored>,
+    anchors: BTreeMap<String, (Anchored, Extent)>,
+    /// How much anchors and aliases have copied so far.
+    copied_size: usize,
     root: Option<Value>,
     /// Whether the final line break had to be supplied.
     supplied_break: bool,
@@ -180,7 +191,7 @@ impl Loader<'_> {
             EventData::Alias { anchor } => self.alias(&anchor)?,
             EventData::SequenceStart { anchor, .. } => {
                 self.reject_collection_key("a sequence")?;
-                self.check_depth()?;
+                self.check_depth(1)?;
                 self.frames.push(Frame::Sequence {
                     anchor,
                     items: Vec::new(),
@@ -189,7 +200,7 @@ impl Loader<'_> {
             }
             EventData::MappingStart { anchor, .. } => {
                 self.reject_collection_key("a mapping")?;
-                self.check_depth()?;
+                self.check_depth(1)?;
                 self.frames.push(Frame::Mapping {
                     anchor,
                     entries: Vec::new(),
@@ -200,7 +211,7 @@ impl Loader<'_> {
             }
             EventData::SequenceEnd | EventData::MappingEnd => {
                 let (anchor, value) = self.close_frame();
-                self.remember(anchor, &value);
+                self.remember(anchor, &value)?;
                 self.place(value);
             }
         }
@@ -245,7 +256,11 @@ impl Loader<'_> {
             },
         };
         if let Some(anchor) = anchor {
-            self.anchors.insert(anchor, anchored.clone());
+            let extent = Extent {
+                depth: 0,
+                size: VALUE_SIZE.saturating_add(text.len()),
+            };
+            self.anchors.insert(anchor, (anchored.clone(), extent));
         }
         if self.expecting_key() {
             // A key is a member name, not a quantity, so nothing about it is rounded or
@@ -272,13 +287,14 @@ impl Loader<'_> {
     }
 
     fn alias(&mut self, anchor: &str) -> Result<(), RejectError> {
-        let Some(anchored) = self.anchors.get(anchor).cloned() else {
+        let Some((anchored, extent)) = self.anchors.get(anchor) else {
             return Err(RejectError::new(
                 RejectKind::Unparsable,
                 format!("`*{anchor}` aliases an anchor that was never defined"),
             )
             .at(self.location()));
         };
+        let copied_size = self.size_with_copy(*extent);
         if self.expecting_key() {
             // Only a scalar has a member name.
             let Some(name) = anchored.key() else {
@@ -288,8 +304,13 @@ impl Loader<'_> {
                 )
                 .at(self.location()));
             };
+            self.copied_size = copied_size?;
             self.begin_key(name, "", ScalarStyle::Plain, None);
         } else {
+            self.check_depth(extent.depth)?;
+            let copied_size = copied_size?;
+            let anchored = anchored.clone();
+            self.copied_size = copied_size;
             self.place_anchored(anchored);
         }
         Ok(())
@@ -321,8 +342,22 @@ impl Loader<'_> {
         }
     }
 
-    fn check_depth(&self) -> Result<(), RejectError> {
-        if self.frames.len() >= MAX_DEPTH {
+    /// How much is copied with one more copy of `extent`, asked before the copy is made.
+    fn size_with_copy(&self, extent: Extent) -> Result<usize, RejectError> {
+        let size = self.copied_size.saturating_add(extent.size);
+        if size > MAX_COPIED_SIZE {
+            return Err(RejectError::new(
+                RejectKind::Unparsable,
+                "the document's anchors and aliases copy more than any description needs",
+            )
+            .at(self.location()));
+        }
+        Ok(size)
+    }
+
+    /// Reject a document that would nest too deeply with `added` more levels at this place.
+    fn check_depth(&self, added: usize) -> Result<(), RejectError> {
+        if self.frames.len() + added > MAX_DEPTH {
             return Err(RejectError::new(
                 RejectKind::Unparsable,
                 format!("the document nests more than {MAX_DEPTH} levels deep"),
@@ -367,16 +402,17 @@ impl Loader<'_> {
     }
 
     /// Remember a collection an anchor names.
-    fn remember(&mut self, anchor: Option<String>, value: &Value) {
+    fn remember(&mut self, anchor: Option<String>, value: &Value) -> Result<(), RejectError> {
         if let Some(anchor) = anchor {
-            self.anchors.insert(
-                anchor,
-                Anchored::Node {
-                    value: value.clone(),
-                    key: None,
-                },
-            );
+            let extent = Extent::of(value);
+            self.copied_size = self.size_with_copy(extent)?;
+            let node = Anchored::Node {
+                value: value.clone(),
+                key: None,
+            };
+            self.anchors.insert(anchor, (node, extent));
         }
+        Ok(())
     }
 
     /// Finish the innermost collection.
@@ -396,10 +432,16 @@ impl Loader<'_> {
 
     fn build_mapping(&mut self, entries: Vec<(String, Value)>, merges: Vec<Value>) -> Value {
         let mut map = Map::new();
-        // Duplicate keys keep the last value, matching what every JSON parser does with them
-        // and therefore what every other generator sees.
+        // A repeated key keeps its last value, as it does in JSON.
+        let mut repeats = BTreeSet::new();
         for (key, value) in entries {
-            map.insert(key, value);
+            if map.insert(key.clone(), value).is_some() {
+                repeats.insert(key);
+            }
+        }
+        for key in repeats {
+            let location = self.location().child(key);
+            self.ctx.report(repeated_key(location));
         }
         for source in merges {
             self.merge_into(&mut map, source);
@@ -559,6 +601,49 @@ impl Anchored {
         match self {
             Self::Node { key, .. } => key.clone(),
             Self::Rounded { key, .. } | Self::Dropped { key, .. } => Some(key.clone()),
+        }
+    }
+}
+
+/// What a value takes beside its text, roughly, with its place in a list or a map.
+const VALUE_SIZE: usize = 100;
+
+/// How much of a document a value takes.
+#[derive(Clone, Copy)]
+struct Extent {
+    /// How many collections nest in it, itself included.
+    depth: usize,
+    /// The bytes it takes in memory, roughly: [`VALUE_SIZE`] for each value and all of the text.
+    size: usize,
+}
+
+impl Extent {
+    fn of(value: &Value) -> Self {
+        let leaf = |text: usize| Self {
+            depth: 0,
+            size: VALUE_SIZE.saturating_add(text),
+        };
+        let within = |all: Self, member: Self| Self {
+            depth: all.depth.max(member.depth + 1),
+            size: all.size.saturating_add(member.size),
+        };
+        let collection = Self {
+            depth: 1,
+            ..leaf(0)
+        };
+        match value {
+            Value::String(text) => leaf(text.len()),
+            Value::Number(number) => leaf(number.to_string().len()),
+            Value::Array(items) => items.iter().map(Self::of).fold(collection, within),
+            Value::Object(members) => members
+                .iter()
+                .map(|(key, member)| {
+                    let member = Self::of(member);
+                    let size = member.size.saturating_add(key.len());
+                    Self { size, ..member }
+                })
+                .fold(collection, within),
+            _ => leaf(0),
         }
     }
 }
@@ -1009,6 +1094,77 @@ mod tests {
             value,
             json!({"shared": ["a", "b"], "first": ["a", "b"], "second": ["a", "b"]})
         );
+    }
+
+    /// An alias nests as deeply as what it stands for, and a document may nest just as deeply
+    /// through aliases as in place.
+    #[test_util::test]
+    fn aliases_count_for_what_they_hold() {
+        let nested = |levels: usize, inner: &str| {
+            format!("{}{inner}{}", "[".repeat(levels), "]".repeat(levels))
+        };
+        // The mapping around both, 64 levels, and the 63 or 64 that the alias adds.
+        let first = nested(63, "leaf");
+        for (levels, fits) in [(64, true), (65, false)] {
+            let text = indoc::formatdoc! {"
+                a: &a {first}
+                b: {}
+            ", nested(levels, "*a")};
+            let loaded = load(&text, &mut Ctx::new());
+            assert_eq!(loaded.is_ok(), fits, "{levels}");
+            if let Err(error) = loaded {
+                assert_eq!(error.kind(), RejectKind::Unparsable);
+                assert!(error.detail().contains("nests more than"), "{error}");
+                let location = error.location().map(ToString::to_string);
+                assert_eq!(location, Some(format!("/b{}", "/0".repeat(levels))));
+            }
+        }
+    }
+
+    /// Nine lists of nine aliases each stand for 9⁹ strings, in less than 500 bytes.
+    /// A long text needs fewer, as a value, as a key and in nested anchors.
+    #[test_util::test]
+    fn aliases_that_multiply_are_rejected() {
+        let mut lines = vec!["l0: &l0 [a, a, a, a, a, a, a, a, a]".to_owned()];
+        for level in 1..9 {
+            let aliases = vec![format!("*l{}", level - 1); 9].join(", ");
+            lines.push(format!("l{level}: &l{level} [{aliases}]"));
+        }
+        let lists = lines.join("\n");
+        assert!(lists.len() < 500);
+        let text = "a".repeat(100_000);
+        let repeated = |alias: &str| {
+            indoc::formatdoc! {"
+                a: &a {text}
+                b: [{}]
+            ", vec![alias; 1_000].join(", ")}
+        };
+        let (values, keys) = (repeated("*a"), repeated("{*a : 1}"));
+        // Each anchor around a list keeps the whole list.
+        let anchors: Vec<String> = (0..20).map(|level| format!("&b{level} [")).collect();
+        let anchors = anchors.concat();
+        let aliases = vec!["*a"; 100].join(", ");
+        let nested = indoc::formatdoc! {"
+            a: &a {text}
+            b: {anchors}{aliases}{}
+        ", "]".repeat(20)};
+        let around = format!("/b{}", "/0".repeat(11));
+        for (document, location) in [
+            (lists, "/l5"),
+            (values, "/b/999"),
+            (keys, "/b/999"),
+            (nested, &around),
+        ] {
+            let error = load(&document, &mut Ctx::new())
+                .err()
+                .ok_or_eyre("the document is far too large")?;
+            assert_eq!(error.kind(), RejectKind::Unparsable);
+            assert!(error.detail().contains("aliases copy"), "{error}");
+            assert_eq!(
+                error.location().map(ToString::to_string).as_deref(),
+                Some(location)
+            );
+        }
     }
 
     #[test_util::test]

@@ -91,6 +91,8 @@ prettyplease = "0.3.0"
 # either a server that panics at startup or routes dropped that would have worked. Must stay on the
 # major version axum depends on; `crates/progeny/src/api/registrable.rs` has the test that says so.
 matchit = "0.8"
+# The parser rustdoc reads doc comments with, so a code block is one here exactly when it is one there.
+pulldown-cmark = { version = "0.13", default-features = false }
 # Only to check that claim, which needs the version axum actually resolves rather than the one this
 # workspace names — and, with reqwest below, to compile the two shipped support files that name an
 # HTTP crate. Until they compiled here, they were the only two files whose tested source was not

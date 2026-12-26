@@ -11,7 +11,7 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
 use super::serde_impl::implementation_type;
-use super::types::{Scope, type_ref_in};
+use super::types::{Scope, one_line, type_ref_in};
 use crate::config::{Config, UnknownFields};
 use crate::contract::{
     Capture, ContractKind, Contracts, FieldContract, Form, Presence, RustIdent, SkipRule,
@@ -74,7 +74,7 @@ fn site_constants(contract: &TypeContract, scope: Scope) -> TokenStream {
     let members = declared_fields(contract).map(|field| {
         let constant = site_const(&field.rust_name);
         let member = field.wire_name.as_str();
-        let docs = format!(" The member `{member}`.");
+        let docs = one_line(&format!(" The member `{member}`."));
         quote! {
             #[doc = #docs]
             pub const #constant: #support::MemberSite =

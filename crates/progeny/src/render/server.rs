@@ -794,7 +794,7 @@ fn header_docs(header: &ResponseHeader, config: &Config) -> TokenStream {
     let name = format!(" The `{}` header.", header.wire_name);
     let prose = super::types::docs_prose(&header.docs, config.docs);
     let described = if prose.is_empty() {
-        let origin = format!(" Generated from `{}`.", header.origin);
+        let origin = super::types::one_line(&format!(" Generated from `{}`.", header.origin));
         quote! { #[doc = #origin] }
     } else {
         prose

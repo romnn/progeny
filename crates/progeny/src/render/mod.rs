@@ -15,6 +15,7 @@
 // growing a second copy that could drift from what is actually rendered.
 mod baseline;
 pub(crate) mod client;
+mod doc_code;
 mod json_schema;
 mod lenient;
 mod manifest;
