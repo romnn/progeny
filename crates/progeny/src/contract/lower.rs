@@ -749,19 +749,17 @@ impl Lower<'_> {
             // crosses the *other* direction is the API model's knowledge, so the fact is recorded
             // here and priced there — the same split the presence collapse below uses. Dropping
             // the markers with no record made a `readOnly` member a silent fidelity gap.
-            if field.read_only {
-                self.collapses.push(Collapse {
-                    owner: index,
-                    at: position.clone(),
-                    kind: CollapseKind::ReadOnly,
-                });
-            }
-            if field.write_only {
-                self.collapses.push(Collapse {
-                    owner: index,
-                    at: position.clone(),
-                    kind: CollapseKind::WriteOnly,
-                });
+            for (marked, kind) in [
+                (field.read_only, CollapseKind::ReadOnly),
+                (field.write_only, CollapseKind::WriteOnly),
+            ] {
+                if marked {
+                    self.collapses.push(Collapse {
+                        owner: index,
+                        at: position.clone(),
+                        kind,
+                    });
+                }
             }
             let required = field.required != Required::Never;
             let (presence, ty, skip) =
