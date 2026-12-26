@@ -18,20 +18,25 @@
 //! name it meets again on the same path is a cycle, which reads as [`Reading::Spelled`].
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 
 use crate::api::{FormSpec, PartKind, PartSpec, Style};
 use crate::contract::{
     Capture, ContractKind, Contracts, FieldContract, TypeContract, TypeIndex, TypeRef,
 };
+use crate::support::style::BRACKET_LEVELS;
 
 /// Which compounds the wire spells out, so that they arrive rebuilt rather than as JSON text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Levels {
     /// So many within each other, lists and objects alike.
     Counted(u8),
-    /// Every object, however deep, and no list: the brackets of a `deepObject`.
-    Brackets,
+    /// So many objects within each other, and no list: the brackets of a `deepObject`.
+    Brackets(usize),
 }
+
+/// The levels the brackets of a `deepObject` rebuild, as many as the reader of a request does.
+const BRACKETS: Levels = Levels::Brackets(BRACKET_LEVELS);
 
 /// The compound levels a parameter rebuilds from the wire: its own.
 const PARAMETER_LEVELS: Levels = Levels::Counted(1);
@@ -48,7 +53,7 @@ impl Levels {
     fn in_list(self) -> Option<Self> {
         match self {
             Self::Counted(levels) => levels.checked_sub(1).map(Self::Counted),
-            Self::Brackets => None,
+            Self::Brackets(_) => None,
         }
     }
 
@@ -56,17 +61,18 @@ impl Levels {
     fn in_object(self) -> Option<Self> {
         match self {
             Self::Counted(levels) => levels.checked_sub(1).map(Self::Counted),
-            Self::Brackets => Some(Self::Brackets),
+            Self::Brackets(levels) => levels.checked_sub(1).map(Self::Brackets),
         }
     }
 
-    /// The names that can still lead back to themselves once a level was consumed.
+    /// The names that are not looked into again once a level was consumed.
     ///
-    /// Counted levels run out, and brackets do not.
+    /// Counted levels run out at once.
+    /// Within brackets, a type that contains itself would be written out again for every level.
     fn kept(self, path: &[TypeIndex]) -> &[TypeIndex] {
         match self {
             Self::Counted(_) => &[],
-            Self::Brackets => path,
+            Self::Brackets(_) => path,
         }
     }
 }
@@ -112,7 +118,7 @@ pub(crate) struct MemberReading {
 /// before the plan runs, so it reads [`Reading::Keep`].
 pub(crate) fn parameter(ty: &TypeRef, style: Style, contracts: &Contracts) -> Reading {
     let levels = if style == Style::DeepObject {
-        Levels::Brackets
+        BRACKETS
     } else {
         PARAMETER_LEVELS
     };
@@ -126,26 +132,7 @@ pub(crate) fn parameter(ty: &TypeRef, style: Style, contracts: &Contracts) -> Re
 /// its value type at a member's level, exactly as a declared member does.
 /// A declared member whose row in `specs` is a `deepObject` reads like such a parameter.
 pub(crate) fn form(ty: &TypeRef, specs: &[FormSpec], contracts: &Contracts) -> Reading {
-    let plan = Plan::new(contracts);
-    let mut reading = plan.body(ty, Arrival::Rebuilt(MEMBER_LEVELS));
-    if let Reading::Object { members, .. } = &mut reading
-        && let TypeRef::Named(index) = ty
-        && let Some(ContractKind::Struct { fields }) = plan.kind(*index)
-    {
-        for field in fields {
-            let is_deep = specs
-                .iter()
-                .any(|spec| spec.wire_name == field.wire_name && spec.style == Style::DeepObject);
-            if is_deep
-                && let Some(member) = members
-                    .iter_mut()
-                    .find(|member| member.wire_name == field.wire_name)
-            {
-                member.reading = plan.of(&field.ty, Levels::Brackets, &[]);
-            }
-        }
-    }
-    reading
+    Plan::new(contracts).body(ty, specs, Arrival::Rebuilt(MEMBER_LEVELS))
 }
 
 /// The plan for a `multipart/form-data` body of type `ty`, whose declared members' parts are
@@ -157,7 +144,7 @@ pub(crate) fn form(ty: &TypeRef, specs: &[FormSpec], contracts: &Contracts) -> R
 /// A captured member has no row in the part table, so it reads as one JSON part of the whole value
 /// or as repeated parts of a sequence, whichever arrived.
 pub(crate) fn multipart(ty: &TypeRef, parts: &[PartSpec], contracts: &Contracts) -> Reading {
-    let mut reading = Plan::new(contracts).body(ty, Arrival::Whole);
+    let mut reading = Plan::new(contracts).body(ty, &[], Arrival::Whole);
     if let Reading::Object { members, .. } = &mut reading {
         for member in members {
             let Some(part) = parts.iter().find(|part| part.wire_name == member.wire_name) else {
@@ -201,7 +188,7 @@ struct Rows {
 }
 
 impl Rows {
-    /// The rows of a branch the plan reached again on its own path, which can read anything.
+    /// The rows of a branch the plan does not look into, which can read anything.
     fn cyclic() -> Self {
         Self {
             members: Vec::new(),
@@ -224,25 +211,37 @@ impl Rows {
     }
 }
 
-/// How many named types one plan looks into.
+/// How many rows one plan can have.
 ///
 /// A plan writes a type out once for every way that leads to it, and a few types that share their
 /// members have more ways within the brackets of a `deepObject` than any server can hold.
 /// The real descriptions need some hundred.
-const MAX_LOOKUPS: usize = 10_000;
+const MAX_ROWS: usize = 10_000;
 
 struct Plan<'a> {
     contracts: &'a Contracts,
-    /// How many of [`MAX_LOOKUPS`] are left.
-    lookups: Cell<usize>,
+    /// How many of [`MAX_ROWS`] are left.
+    rows: Cell<usize>,
 }
 
 impl<'a> Plan<'a> {
     fn new(contracts: &'a Contracts) -> Self {
         Self {
             contracts,
-            lookups: Cell::new(MAX_LOOKUPS),
+            rows: Cell::new(MAX_ROWS),
         }
+    }
+
+    /// Takes a row for each member of the type at `index`, and one for the type, where so many are
+    /// left.
+    fn take_rows(&self, index: TypeIndex) -> bool {
+        let members = match self.kind(index) {
+            Some(ContractKind::Struct { fields }) => fields.len(),
+            _ => 0,
+        };
+        let left = self.rows.get().checked_sub(members + 1);
+        self.rows.set(left.unwrap_or(0));
+        left.is_some()
     }
 
     fn kind(&self, index: TypeIndex) -> Option<&ContractKind> {
@@ -250,7 +249,13 @@ impl<'a> Plan<'a> {
     }
 
     /// A body's plan: its own object's rows, with captured members read by `captured`.
-    fn body(&self, ty: &TypeRef, captured: Arrival) -> Reading {
+    fn body(&self, ty: &TypeRef, specs: &[FormSpec], captured: Arrival) -> Reading {
+        let declared = |field: &FieldContract| {
+            let in_brackets = specs
+                .iter()
+                .any(|spec| spec.style == Style::DeepObject && spec.wire_name == field.wire_name);
+            Arrival::Rebuilt(if in_brackets { BRACKETS } else { MEMBER_LEVELS })
+        };
         let mut ty = ty;
         let mut path: Vec<TypeIndex> = Vec::new();
         loop {
@@ -259,7 +264,7 @@ impl<'a> Plan<'a> {
                     Some(ContractKind::Struct { fields }) => {
                         path.push(*index);
                         return self
-                            .struct_rows(fields, Arrival::Rebuilt(MEMBER_LEVELS), captured, &path)
+                            .struct_rows(fields, declared, captured, &path)
                             .into_reading();
                     }
                     Some(
@@ -290,7 +295,8 @@ impl<'a> Plan<'a> {
                 compound @ (Reading::Items(_) | Reading::Tuple(_) | Reading::Object { .. }) => {
                     Reading::Whole(Box::new(compound))
                 }
-                leaf => leaf,
+                // A leaf at any level, except that a list a union holds is part of the one text.
+                _ => self.of(ty, Levels::Counted(0), &[]),
             },
         }
     }
@@ -329,10 +335,9 @@ impl<'a> Plan<'a> {
         if path.contains(&index) {
             return Reading::Spelled;
         }
-        let (Some(left), Some(kind)) = (self.lookups.get().checked_sub(1), self.kind(index)) else {
+        let Some(kind) = self.kind(index).filter(|_| self.take_rows(index)) else {
             return Reading::Spelled;
         };
-        self.lookups.set(left);
         match kind {
             ContractKind::StringEnum { .. } => Reading::Keep,
             ContractKind::Alias { target: inner } | ContractKind::Newtype { inner } => {
@@ -342,34 +347,48 @@ impl<'a> Plan<'a> {
             ContractKind::Struct { fields } => compound(levels.in_object(), |inner| {
                 self.struct_rows(
                     fields,
-                    Arrival::Rebuilt(inner),
+                    |_| Arrival::Rebuilt(inner),
                     Arrival::Rebuilt(inner),
                     &extended(inner.kept(path), index),
                 )
                 .into_reading()
             }),
-            // Where every branch keeps its text, one value or each of a list, so does the union.
-            ContractKind::Enum { variants, .. } => {
-                let path = extended(path, index);
-                let keeps_text =
-                    variants
-                        .iter()
-                        .all(|variant| match self.of(&variant.ty, levels, &path) {
-                            Reading::Items(row) => *row == Reading::Keep,
-                            reading => reading == Reading::Keep,
-                        });
-                if keeps_text {
-                    Reading::Keep
-                } else {
-                    Reading::Spelled
-                }
-            }
-            // The text of the others could be any of their branches, so they are the ambiguous
-            // leaf.
-            ContractKind::TaggedEnum { .. }
+            ContractKind::Enum { .. } if self.keeps_text(index, levels) => Reading::Keep,
+            // The text could be that of any branch, so a union is the ambiguous leaf.
+            ContractKind::Enum { .. }
+            | ContractKind::TaggedEnum { .. }
             | ContractKind::CarriedTagEnum { .. }
             | ContractKind::KeyedEnum { .. } => Reading::Spelled,
         }
+    }
+
+    /// Whether every branch of the union at `index` is text, on its own or in a list that arrives
+    /// rebuilt, so that the text is the value whichever branch it is.
+    fn keeps_text(&self, index: TypeIndex, levels: Levels) -> bool {
+        let union = TypeRef::Named(index);
+        let mut seen = BTreeSet::new();
+        let mut rest = vec![(&union, levels.in_list().is_some())];
+        while let Some((ty, rebuilds_lists)) = rest.pop() {
+            match ty {
+                TypeRef::Option(inner) | TypeRef::Presence(inner) | TypeRef::Boxed(inner) => {
+                    rest.push((inner, rebuilds_lists));
+                }
+                TypeRef::String | TypeRef::Format(_) => {}
+                TypeRef::Vec(element) if rebuilds_lists => rest.push((element, false)),
+                TypeRef::Named(index) if !seen.insert((*index, rebuilds_lists)) => {}
+                TypeRef::Named(index) => match self.kind(*index) {
+                    Some(ContractKind::StringEnum { .. }) => {}
+                    Some(
+                        kind @ (ContractKind::Alias { .. }
+                        | ContractKind::Newtype { .. }
+                        | ContractKind::Enum { .. }),
+                    ) => rest.extend(kind.references().into_iter().map(|ty| (ty, rebuilds_lists))),
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        true
     }
 
     fn tuple(&self, items: &[TypeRef], levels: Levels) -> Reading {
@@ -386,7 +405,7 @@ impl<'a> Plan<'a> {
     fn struct_rows(
         &self,
         fields: &[FieldContract],
-        declared: Arrival,
+        declared: impl Fn(&FieldContract) -> Arrival,
         captured: Arrival,
         path: &[TypeIndex],
     ) -> Rows {
@@ -396,7 +415,7 @@ impl<'a> Plan<'a> {
                 .filter(|field| !field.is_capture())
                 .map(|field| MemberReading {
                     wire_name: field.wire_name.clone(),
-                    reading: self.arrived(&field.ty, declared, path),
+                    reading: self.arrived(&field.ty, declared(field), path),
                 })
                 .collect(),
             others: None,
@@ -528,13 +547,16 @@ impl<'a> Plan<'a> {
                 others: Some(Reading::Spelled),
             }),
             TypeRef::Named(index) => {
-                if path.contains(index) {
+                if path.contains(index) || !self.take_rows(*index) {
                     return Some(Rows::cyclic());
                 }
                 match self.kind(*index)? {
-                    ContractKind::Struct { fields } => {
-                        Some(self.struct_rows(fields, arrival, arrival, &extended(path, *index)))
-                    }
+                    ContractKind::Struct { fields } => Some(self.struct_rows(
+                        fields,
+                        |_| arrival,
+                        arrival,
+                        &extended(path, *index),
+                    )),
                     ContractKind::Alias { target: inner } | ContractKind::Newtype { inner } => {
                         self.branch_rows(inner, arrival, &extended(path, *index))
                     }
@@ -923,14 +945,11 @@ mod tests {
     /// the last.
     #[test_util::test]
     fn types_that_share_their_members_do_not_multiply() {
-        for (style, combine) in [
-            (
-                "deepObject",
-                (|a, b| json!({"type": "object", "properties": {"a": a, "b": b}})) as fn(_, _) -> _,
-            ),
-            ("form", |a, b| json!({"oneOf": [a, b]})),
-        ] {
-            let mut schemas = json!({"A30": {"type": "string"}, "B30": {"type": "integer"}});
+        let object = |a, b| json!({"type": "object", "properties": {"a": a, "b": b}});
+        let union = |a, b| json!({"oneOf": [a, b, {"type": "array", "items": {"type": "string"}}]});
+        let combine: [fn(Value, Value) -> Value; 2] = [object, union];
+        for (style, combine) in ["deepObject", "form"].into_iter().zip(combine) {
+            let mut schemas = json!({"A30": {"type": "string"}, "B30": {"type": "string"}});
             for level in 0..30 {
                 let next = |name: &str| json!({"$ref": format!("#/components/schemas/{name}{}", level + 1)});
                 schemas[format!("A{level}")] = combine(next("A"), next("B"));
@@ -941,8 +960,87 @@ mod tests {
                 "schema": {"$ref": "#/components/schemas/A0"},
             });
             let reading = parameter_reading_in(&parameter, &schemas)?;
-            assert_ne!(reading, Reading::Keep, "{style}");
+            let rows = format!("{reading:?}").matches("wire_name").count();
+            assert!(rows <= super::MAX_ROWS, "{style}: {rows}");
         }
+    }
+
+    /// Each struct holds the next one, more of them than a request can address.
+    #[test_util::test]
+    fn a_long_chain_of_structs_ends_with_the_levels_a_request_has() {
+        let schemas: serde_json::Map<String, Value> = (0..200)
+            .map(|level| {
+                let next = json!({"$ref": format!("#/components/schemas/S{}", level + 1)});
+                (
+                    format!("S{level}"),
+                    json!({"type": "object", "properties": {"next": next}}),
+                )
+            })
+            .chain([("S200".to_owned(), json!({"type": "string"}))])
+            .collect();
+        let parameter = json!({
+            "name": "p", "in": "query", "style": "deepObject",
+            "schema": {"$ref": "#/components/schemas/S0"},
+        });
+        let mut reading = &parameter_reading_in(&parameter, &Value::Object(schemas))?;
+        let mut levels = 0;
+        while let Reading::Object { members, .. } = reading {
+            levels += 1;
+            reading = &members[0].reading;
+        }
+        assert_eq!(levels, super::BRACKET_LEVELS);
+        assert_eq!(reading, &Reading::Spelled);
+    }
+
+    /// A `deepObject` member of a form body reads its own members through the brackets, also where
+    /// the body is a wrapper of the struct that has it.
+    #[test_util::test]
+    fn a_form_member_in_brackets_reads_its_own_members() {
+        let mut document = with_paths(json!({"/submit": {"post": {
+            "operationId": "submit",
+            "requestBody": {"content": {"application/x-www-form-urlencoded": {
+                "schema": {"anyOf": [{"$ref": "#/components/schemas/Body"}, {"type": "null"}]},
+                "encoding": {"meta": {"style": "deepObject"}},
+            }}},
+            "responses": {"201": {"description": "made"}},
+        }}}));
+        let born = json!({"type": "object", "properties": {"label": {"type": "string"}}});
+        let meta = json!({"type": "object", "properties": {"born": born}});
+        document["components"] = json!({"schemas": {
+            "Body": {"type": "object", "properties": {"meta": meta, "plain": meta}},
+        }});
+        let (model, _) = model_of(document)?;
+        let Some(BodyContract::Form { reading, .. }) = &model.operations()[0].body else {
+            eyre::bail!("the body is a form");
+        };
+        let of = |born| object(vec![row("born", born)], Reading::Spelled);
+        assert_eq!(
+            reading,
+            &object(
+                vec![
+                    row(
+                        "meta",
+                        of(object(vec![row("label", Reading::Keep)], Reading::Spelled))
+                    ),
+                    row("plain", of(Reading::Spelled)),
+                ],
+                Reading::Spelled
+            )
+        );
+    }
+
+    /// A member that no part describes arrives as one text, so the list a union holds is spelled
+    /// in it.
+    #[test_util::test]
+    fn a_captured_part_that_can_be_a_list_is_re_read() {
+        let schema = json!({"type": "object", "additionalProperties": {"oneOf": [
+            {"type": "string"},
+            {"type": "array", "items": {"type": "string"}},
+        ]}});
+        let form = body_reading("application/x-www-form-urlencoded", &schema)?;
+        assert_eq!(form, object(vec![], Reading::Keep));
+        let multipart = body_reading("multipart/form-data", &schema)?;
+        assert_eq!(multipart, object(vec![], Reading::Spelled));
     }
 
     /// `5` is a string where every branch is one, on its own or in a list.

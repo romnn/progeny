@@ -725,6 +725,27 @@ impl Contracts {
         current
     }
 
+    /// The members of the struct a reference names, through whatever only wraps it.
+    pub(crate) fn members_of(&self, ty: &TypeRef) -> Option<&[FieldContract]> {
+        let mut current = ty;
+        let mut followed = std::collections::BTreeSet::new();
+        loop {
+            current = match current {
+                TypeRef::Option(inner) | TypeRef::Presence(inner) | TypeRef::Boxed(inner) => inner,
+                TypeRef::Named(index) if followed.insert(*index) => {
+                    match self.get(*index)?.kind() {
+                        ContractKind::Struct { fields } => return Some(fields),
+                        ContractKind::Alias { target: inner } | ContractKind::Newtype { inner } => {
+                            inner
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+        }
+    }
+
     /// The type the document declared that a generated type is a form of: the strict half of a
     /// read twin, the ordinary type of a multipart form, or the index itself for every other type.
     ///

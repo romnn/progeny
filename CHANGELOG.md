@@ -42,11 +42,10 @@
 =======
 >>>>>>> 25083e0 (docs(changelog): drop two entries a rebase brought back)
 - **Breaking: an object within a `deepObject` is sent in brackets,** `filter[born][after]=7`, where
-  it was one JSON text under `filter[born]`. The generated server reads it back, and only that. A
-  list in such an object is still sent as its JSON text, which is reported as
-  `query-serialization-style`.
+  it was one JSON text under `filter[born]`. The generated server reads both. A list in such an
+  object is still sent as its JSON text, which is reported as `query-serialization-style`.
 - **A query parameter or form member that is a value or a list of them reads both.** The generated
-  server read one of several values, or refused a request with one.
+  server read only the first of several values.
 - **A `deepObject` member of a form body reaches the handler,** where the generated server dropped
   it.
 - **An empty body is no longer missing where it is a value,** such as a required file without bytes

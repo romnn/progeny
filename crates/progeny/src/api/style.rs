@@ -326,9 +326,7 @@ fn defined(location: Location, style: Style, shape: ParamShape) -> bool {
             Style::Form => true,
             // Both are defined only for arrays: there is no rule for joining an object's members
             // with a space.
-            Style::SpaceDelimited | Style::PipeDelimited => {
-                matches!(shape, ParamShape::Array | ParamShape::PrimitiveOrArray)
-            }
+            Style::SpaceDelimited | Style::PipeDelimited => shape == ParamShape::Array,
             // Defined for objects alone, and the one style whose array form the specification
             // explicitly declines to define.
             Style::DeepObject => shape == ParamShape::Object,

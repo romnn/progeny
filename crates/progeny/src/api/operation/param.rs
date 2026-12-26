@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::Build;
 use crate::api::style::{self, ParamShape};
 use crate::api::{Location, ParamContract, Reading, Style, reading};
-use crate::contract::{ContractKind, Contracts, Namer, RustIdent, TypeIndex, TypeRef};
+use crate::contract::{ContractKind, Contracts, Namer, RustIdent, TypeRef};
 use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer};
 use crate::doc::{Operation, Parameter, PathItem};
 use crate::shape::Docs;
@@ -190,35 +190,29 @@ pub(super) fn list_in_brackets(location: JsonPointer) -> Diagnostic {
 
 /// Whether a value of this type can hold a list below its own level, however deep.
 pub(super) fn holds_list(ty: &TypeRef, contracts: &Contracts) -> bool {
-    fn visit(ty: &TypeRef, contracts: &Contracts, seen: &mut BTreeSet<TypeIndex>) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut rest = vec![ty];
+    while let Some(ty) = rest.pop() {
         match ty {
             TypeRef::Option(inner)
             | TypeRef::Presence(inner)
             | TypeRef::Boxed(inner)
-            | TypeRef::Map(inner) => visit(inner, contracts, seen),
-            TypeRef::Vec(_) | TypeRef::Array(..) | TypeRef::Tuple(_) => true,
+            | TypeRef::Map(inner) => rest.push(inner),
+            TypeRef::Vec(_) | TypeRef::Array(..) | TypeRef::Tuple(_) => return true,
             TypeRef::Named(index) if seen.insert(*index) => {
                 match contracts
                     .get(*index)
                     .map(crate::contract::TypeContract::kind)
                 {
-                    Some(ContractKind::Struct { fields }) => {
-                        fields.iter().any(|field| visit(&field.ty, contracts, seen))
-                    }
-                    Some(ContractKind::Tuple { .. }) => true,
-                    Some(
-                        ContractKind::Newtype { inner } | ContractKind::Alias { target: inner },
-                    ) => visit(inner, contracts, seen),
-                    Some(ContractKind::Enum { variants, .. }) => variants
-                        .iter()
-                        .any(|variant| visit(&variant.ty, contracts, seen)),
-                    _ => false,
+                    Some(ContractKind::Tuple { .. }) => return true,
+                    Some(kind) => rest.extend(kind.references()),
+                    None => {}
                 }
             }
-            _ => false,
+            _ => {}
         }
     }
-    visit(ty, contracts, &mut BTreeSet::new())
+    false
 }
 
 /// Which of the serialization shapes a parameter's *type* has.
@@ -229,51 +223,47 @@ pub(super) fn holds_list(ty: &TypeRef, contracts: &Contracts) -> bool {
 /// rendered field was `Option<Vec<String>>` — and the server rejected the very requests its own
 /// client builds. Wrappers that do not change what the wire carries are looked through; named
 /// types are looked *into*, because an alias of an array is an array on the wire.
+/// Each is looked into once: `A(Option<Box<A>>)` is a legitimate recursive type, and one that two
+/// branches of a union share has said what it adds to the union.
 pub(super) fn param_shape(ty: &TypeRef, contracts: &Contracts) -> ParamShape {
-    shape_beyond(ty, contracts, &mut BTreeSet::new()).unwrap_or(ParamShape::Primitive)
-}
-
-/// [`param_shape`] with the named types looked into so far, or `None` for one of them: a type that
-/// reaches itself through wrappers, such as `A(Option<Box<A>>)`, wraps nothing but itself on that
-/// way, and one that two branches of a union share has said what it adds to the union.
-fn shape_beyond(
-    ty: &TypeRef,
-    contracts: &Contracts,
-    followed: &mut BTreeSet<TypeIndex>,
-) -> Option<ParamShape> {
-    let mut ty = ty;
-    loop {
+    let mut seen = BTreeSet::new();
+    let mut rest = vec![ty];
+    let mut shapes = BTreeSet::new();
+    let mut is_union = false;
+    while let Some(ty) = rest.pop() {
         match ty {
-            TypeRef::Option(inner) | TypeRef::Presence(inner) | TypeRef::Boxed(inner) => ty = inner,
+            TypeRef::Option(inner) | TypeRef::Presence(inner) | TypeRef::Boxed(inner) => {
+                rest.push(inner);
+            }
             TypeRef::Vec(_) | TypeRef::Array(..) | TypeRef::Tuple(_) => {
-                return Some(ParamShape::Array);
+                shapes.insert(ParamShape::Array);
             }
             // Serialized as an object; it only ever sits in a multipart body, never a parameter.
-            TypeRef::Map(_) | TypeRef::Upload => return Some(ParamShape::Object),
-            TypeRef::Named(index) if !followed.insert(*index) => return None,
+            TypeRef::Map(_) | TypeRef::Upload => {
+                shapes.insert(ParamShape::Object);
+            }
+            TypeRef::Named(index) if !seen.insert(*index) => {}
             TypeRef::Named(index) => match contracts
                 .get(*index)
                 .map(crate::contract::TypeContract::kind)
             {
-                Some(ContractKind::Struct { .. }) => return Some(ParamShape::Object),
-                Some(ContractKind::Tuple { .. }) => return Some(ParamShape::Array),
+                Some(ContractKind::Struct { .. }) => {
+                    shapes.insert(ParamShape::Object);
+                }
+                Some(ContractKind::Tuple { .. }) => {
+                    shapes.insert(ParamShape::Array);
+                }
                 Some(ContractKind::Newtype { inner } | ContractKind::Alias { target: inner }) => {
-                    ty = inner;
+                    rest.push(inner);
                 }
                 Some(ContractKind::Enum { variants, .. }) => {
-                    let shapes: BTreeSet<ParamShape> = variants
-                        .iter()
-                        .filter_map(|variant| shape_beyond(&variant.ty, contracts, followed))
-                        .collect();
-                    let can_be_list = shapes.iter().any(|shape| shape.array() != Some(false));
-                    let is_list = shapes.iter().all(|shape| shape.array() == Some(true));
-                    return match (can_be_list, is_list) {
-                        // No branch, or none that was not looked into already
-                        (false, true) => None,
-                        (false, false) => Some(ParamShape::Primitive),
-                        (true, true) => Some(ParamShape::Array),
-                        (true, false) => Some(ParamShape::PrimitiveOrArray),
-                    };
+                    is_union = true;
+                    rest.extend(variants.iter().map(|variant| &variant.ty));
+                }
+                Some(ContractKind::CarriedTagEnum { kinds, .. }) => {
+                    is_union = true;
+                    shapes.insert(ParamShape::Object);
+                    rest.extend(kinds.iter().map(|kind| &kind.ty));
                 }
                 // String enums and the other unions serialize as whatever scalar their value is;
                 // `None` is an unresolvable index, which the type path renderer also treats as
@@ -283,10 +273,11 @@ fn shape_beyond(
                 Some(
                     ContractKind::StringEnum { .. }
                     | ContractKind::TaggedEnum { .. }
-                    | ContractKind::CarriedTagEnum { .. }
                     | ContractKind::KeyedEnum { .. },
                 )
-                | None => return Some(ParamShape::Primitive),
+                | None => {
+                    shapes.insert(ParamShape::Primitive);
+                }
             },
             TypeRef::Unit
             | TypeRef::Bool
@@ -294,8 +285,16 @@ fn shape_beyond(
             | TypeRef::F64
             | TypeRef::String
             | TypeRef::Format(_)
-            | TypeRef::Value => return Some(ParamShape::Primitive),
+            | TypeRef::Value => {
+                shapes.insert(ParamShape::Primitive);
+            }
         }
+    }
+    let is_array = shapes.contains(&ParamShape::Array);
+    match (is_union, is_array, shapes.len()) {
+        (true, true, 2..) => ParamShape::PrimitiveOrArray,
+        (true, false, _) => ParamShape::Primitive,
+        _ => shapes.first().copied().unwrap_or(ParamShape::Primitive),
     }
 }
 
@@ -575,6 +574,7 @@ mod tests {
     #[test_util::test]
     fn a_union_with_a_list_is_a_scalar_or_a_list() {
         let list = |of: &str| json!({"type": "array", "items": {"type": of}});
+        let tagged = |tag: &str| json!({"type": "object", "required": ["kind"], "properties": {"kind": {"const": tag}}});
         let parameter = |name: &str, style: &str, schema: serde_json::Value| json!({"name": name, "in": "query", "style": style, "schema": schema});
         let mut document = with_paths(json!({
             "/pets": {"get": {
@@ -582,8 +582,8 @@ mod tests {
                 "parameters": [
                     parameter("nested", "form", json!({"$ref": "#/components/schemas/Nested"})),
                     parameter("either", "form", json!({"oneOf": [{"type": "string"}, list("string")]})),
+                    parameter("tagged", "form", json!({"$ref": "#/components/schemas/Tagged"})),
                     parameter("lists", "form", json!({"oneOf": [list("integer"), list("boolean")]})),
-                    parameter("pipes", "pipeDelimited", json!({"oneOf": [{"type": "string"}, list("string")]})),
                     parameter("deep", "deepObject", json!({"type": "object", "properties": {
                         "in": {"type": "object", "properties": {"ids": list("string")}},
                     }})),
@@ -604,6 +604,13 @@ mod tests {
                 {"$ref": "#/components/schemas/Ids"},
                 {"type": "integer"},
             ]},
+            "Cat": tagged("cat"),
+            "Dog": tagged("dog"),
+            "Tagged": {"oneOf": [
+                {"$ref": "#/components/schemas/Cat"},
+                {"$ref": "#/components/schemas/Dog"},
+                list("string"),
+            ]},
         }});
         let (model, diagnostics) = model_of(document)?;
         let shapes: Vec<(&str, ParamShape)> = model.operations()[0]
@@ -618,9 +625,9 @@ mod tests {
                 ("either", ParamShape::PrimitiveOrArray),
                 ("lists", ParamShape::Array),
                 ("nested", ParamShape::PrimitiveOrArray),
-                ("pipes", ParamShape::PrimitiveOrArray),
                 ("plain", ParamShape::Object),
                 ("scalars", ParamShape::Primitive),
+                ("tagged", ParamShape::PrimitiveOrArray),
             ]
         );
         let reported: Vec<String> = diagnostics

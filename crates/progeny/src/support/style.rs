@@ -120,17 +120,22 @@ pub fn query_pairs(
 
 /// The members of an object as `name[key]`, and those of an object among them as `name[key][inner]`.
 ///
-/// A list has no such spelling that every server reads, so it goes as its JSON text.
+/// A list has no such spelling that every server reads, so it goes as its JSON text, and so does an
+/// object with nothing in it, which has no key to write.
 fn bracketed(name: &str, members: &serde_json::Map<String, Value>) -> Vec<(String, String)> {
     members
         .iter()
         .filter(|(_, value)| !value.is_null())
         .flat_map(|(key, value)| {
             let name = format!("{name}[{key}]");
-            match value {
+            let inner = match value {
                 Value::Object(inner) => bracketed(&name, inner),
-                other => vec![(name, scalar(other))],
+                other => return vec![(name, scalar(other))],
+            };
+            if inner.is_empty() {
+                return vec![(name, "{}".to_owned())];
             }
+            inner
         })
         .collect()
 }
@@ -279,9 +284,10 @@ fn split_query(query: &str, plus: bool) -> Vec<(String, String)> {
 /// `a[x]=1`: the members are addressable, so the object is rebuilt from the keys.
 fn deep_object(pairs: &[(String, String)], name: &str) -> Option<Value> {
     let mut members = serde_json::Map::new();
+    let mut room = BRACKET_OBJECTS;
     for (key, value) in pairs {
         if let Some(path) = bracket_path(key, name) {
-            insert_at(&mut members, path, value);
+            insert_at(&mut members, path, value, &mut room);
         }
     }
     (!members.is_empty()).then_some(Value::Object(members))
@@ -297,12 +303,25 @@ fn bracket_path<'a>(key: &'a str, name: &str) -> Option<&'a str> {
 /// The sender writes the key, and dropping a value nested as deeply as a request is long would
 /// overflow the stack.
 /// The rest of a longer key is the name of its last member.
-const BRACKET_LEVELS: usize = 32;
+pub(crate) const BRACKET_LEVELS: usize = 32;
 
-/// Puts `value` where `path` leads, over whatever an earlier pair put there.
-fn insert_at(members: &mut serde_json::Map<String, Value>, path: &str, value: &str) {
+/// How many objects the bracketed keys of one request can ask for beside the first.
+///
+/// An object takes some hundred times the memory of the two brackets that ask for it.
+/// The keys that come after these name members of the first one.
+const BRACKET_OBJECTS: usize = 10_000;
+
+/// Puts `value` where `path` leads, over whatever an earlier pair put there, with `room` for that
+/// many more objects.
+fn insert_at(
+    members: &mut serde_json::Map<String, Value>,
+    path: &str,
+    value: &str,
+    room: &mut usize,
+) {
     let mut members = members;
-    let mut keys = path.splitn(BRACKET_LEVELS, "][").peekable();
+    let levels = BRACKET_LEVELS.min(room.saturating_add(1));
+    let mut keys = path.splitn(levels, "][").peekable();
     while let Some(key) = keys.next() {
         if keys.peek().is_none() {
             members.insert(key.to_owned(), Value::String(value.to_owned()));
@@ -311,6 +330,7 @@ fn insert_at(members: &mut serde_json::Map<String, Value>, path: &str, value: &s
         let member = members.entry(key).or_insert(Value::Null);
         if !member.is_object() {
             *member = Value::Object(serde_json::Map::new());
+            *room = room.saturating_sub(1);
         }
         let Value::Object(inner) = member else { return };
         members = inner;
@@ -320,30 +340,29 @@ fn insert_at(members: &mut serde_json::Map<String, Value>, path: &str, value: &s
 /// One name's occurrences as the value its row spells.
 fn read_values(values: &[&str], style: Style, explode: bool, array: Option<bool>) -> Option<Value> {
     let first = values.first()?;
-    let separator = match style {
-        Style::SpaceDelimited => ' ',
-        Style::PipeDelimited => '|',
-        // `simple`, `label` and `matrix` do not reach a query string, but the row is data a caller
-        // supplies; comma-joined is what each of them does to an array elsewhere.
-        Style::Form | Style::DeepObject | Style::Simple | Style::Label | Style::Matrix => ',',
-    };
     // The schema decides *whether* this is an array and the row decides *how* one is spelled —
     // neither alone is enough, which the wire probe proved on `jellyfin`: `ids=a,b` under
     // `style: form, explode: false` is byte-identical to a scalar that contains a comma, so a
     // reader working from the row alone either splits scalars it must not or returns arrays as
     // one joined string, and this returned the string. The same shape-blindness made a
     // single-element exploded array — `ids=a`, one occurrence — indistinguishable from a scalar.
-    // A URL carries no types; the schema supplies them, here as everywhere. Where it allows both,
-    // the spelling of more than one element is an array.
-    let array =
-        array.unwrap_or_else(|| values.len() > 1 || (!explode && first.contains(separator)));
-    Some(match (array, explode) {
+    // A URL carries no types; the schema supplies them, here as everywhere.
+    let is_scalar = match array {
+        Some(array) => !array,
+        // The schema allows both, and one occurrence is the scalar.
+        None => values.len() == 1,
+    };
+    Some(match (is_scalar, array, style) {
         // A scalar is the first occurrence's text, commas and all.
-        (false, _) => Value::String((*first).to_owned()),
-        (true, false) => split_one(first, separator),
+        (true, ..) => Value::String((*first).to_owned()),
+        (false, Some(_), Style::SpaceDelimited) if !explode => split_one(first, ' '),
+        (false, Some(_), Style::PipeDelimited) if !explode => split_one(first, '|'),
+        // `simple`, `label` and `matrix` do not reach a query string, but the row is data a caller
+        // supplies; comma-joined is what each of them does to an array elsewhere.
+        (false, Some(_), _) if !explode => split_one(first, ','),
         // Exploded: one occurrence per element, however many arrived — a one-element array
         // reaches the handler as a one-element array, not as its element.
-        (true, true) => Value::Array(
+        (false, ..) => Value::Array(
             values
                 .iter()
                 .map(|value| Value::String((*value).to_owned()))
@@ -408,12 +427,14 @@ pub fn query_object(query: &str, specs: &[FormSpec]) -> Value {
     let mut grouped: std::collections::BTreeMap<&str, Vec<&str>> =
         std::collections::BTreeMap::new();
     let mut members = serde_json::Map::new();
+    let mut room = BRACKET_OBJECTS;
     for (key, value) in &pairs {
         // `meta[k]` is a key of the member `meta`, which only its row can say.
-        let deep = specs
-            .iter()
-            .filter(|spec| spec.style == Style::DeepObject)
-            .find_map(|spec| Some((spec.name, bracket_path(key, spec.name)?)));
+        let mut rows = specs.iter().filter(|spec| spec.style == Style::DeepObject);
+        let deep = match key.ends_with(']') {
+            true => rows.find_map(|spec| Some((spec.name, bracket_path(key, spec.name)?))),
+            false => None,
+        };
         let Some((name, path)) = deep else {
             grouped.entry(key).or_default().push(value);
             continue;
@@ -422,7 +443,7 @@ pub fn query_object(query: &str, specs: &[FormSpec]) -> Value {
             .entry(name)
             .or_insert_with(|| Value::Object(serde_json::Map::new()));
         if let Value::Object(member) = member {
-            insert_at(member, path, value);
+            insert_at(member, path, value, &mut room);
         }
     }
     for (name, values) in grouped {
@@ -1175,7 +1196,9 @@ mod tests {
     /// Objects within a `deepObject` go on in brackets, and a list in one is its JSON text.
     #[test]
     fn a_nested_deep_object_round_trips_in_brackets() {
-        let filter = json!({"ids": [1, 2], "made": {"by": {"id": 7}, "gone": null}, "s": "q"});
+        let filter = json!({
+            "ids": [1, 2], "made": {"by": {"id": 7}, "gone": null}, "none": {"a": null}, "s": "q",
+        });
         let pairs = query_pairs("filter", &filter, Style::DeepObject, true);
         let spelled: Vec<String> = pairs
             .iter()
@@ -1183,11 +1206,16 @@ mod tests {
             .collect();
         assert_eq!(
             spelled,
-            ["filter[ids]=[1,2]", "filter[made][by][id]=7", "filter[s]=q"]
+            [
+                "filter[ids]=[1,2]",
+                "filter[made][by][id]=7",
+                "filter[none]={}",
+                "filter[s]=q"
+            ]
         );
         assert_eq!(
             from_query(&spelled.join("&"), "filter", DEEP),
-            Some(json!({"ids": "[1,2]", "made": {"by": {"id": "7"}}, "s": "q"}))
+            Some(json!({"ids": "[1,2]", "made": {"by": {"id": "7"}}, "none": "{}", "s": "q"}))
         );
     }
 
@@ -1212,16 +1240,38 @@ mod tests {
         assert_eq!(depth, super::BRACKET_LEVELS - 1);
     }
 
-    /// A value or a list of them: more than one is the list, however the row spells it.
+    /// Two bytes ask for an object, so a request that asks for a million gets some thousand.
+    #[test]
+    fn brackets_ask_for_a_limited_number_of_objects() {
+        let body: String = (0..5_000)
+            .map(|index| format!("m[{index}]{}=v&", "[a]".repeat(30)))
+            .collect::<Vec<_>>()
+            .concat();
+        let specs = [FormSpec {
+            name: "m",
+            style: Style::DeepObject,
+            explode: true,
+            array: Some(false),
+            object: Some(true),
+        }];
+        let value = query_object(&body, &specs);
+        let objects = value.to_string().matches('{').count();
+        assert!(objects <= super::BRACKET_OBJECTS + 2, "{objects}");
+        // What follows is still there, under its own name.
+        assert_eq!(
+            value["m"].as_object().map(serde_json::Map::len),
+            Some(5_000)
+        );
+    }
+
+    /// A value or a list of them: more than one occurrence is the list.
     #[test]
     fn what_arrives_decides_between_a_scalar_and_an_array() {
         for (query, style, explode, expected) in [
             ("u=x", Style::Form, true, json!("x")),
             ("u=x&u=y", Style::Form, true, json!(["x", "y"])),
-            ("u=x,y", Style::Form, true, json!("x,y")),
-            ("u=x", Style::Form, false, json!("x")),
-            ("u=x,y", Style::Form, false, json!(["x", "y"])),
-            ("u=x|y", Style::PipeDelimited, false, json!(["x", "y"])),
+            ("u=x,y", Style::Form, false, json!("x,y")),
+            ("u=x&u=y", Style::Form, false, json!(["x", "y"])),
         ] {
             let row = QueryRow {
                 style,

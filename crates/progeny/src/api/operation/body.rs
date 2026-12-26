@@ -233,10 +233,7 @@ impl Build<'_> {
         }
 
         let mut specs = Vec::new();
-        if let TypeRef::Named(index) = ty
-            && let Some(contract) = self.contracts.get(*index)
-            && let ContractKind::Struct { fields } = contract.kind()
-        {
+        if let Some(fields) = self.contracts.members_of(ty) {
             // A captured `additionalProperties` field is not a member, as in `part_specs`: its
             // entries arrive under their own names and fall back to the repetition heuristic.
             for field in fields.iter().filter(|field| field.capture.is_none()) {
@@ -289,19 +286,7 @@ impl Build<'_> {
             .flatten()
             .filter_map(|(name, encoding)| Some((name.as_str(), encoding.content_type.as_deref()?)))
             .collect();
-        // A nullable body is an `Option` of the struct and a cycle-broken one a `Box` of it;
-        // the parts belong to the struct either way.
-        let mut ty = ty;
-        while let TypeRef::Option(inner) | TypeRef::Boxed(inner) = ty {
-            ty = inner;
-        }
-        let TypeRef::Named(index) = ty else {
-            return Vec::new();
-        };
-        let Some(contract) = self.contracts.get(*index) else {
-            return Vec::new();
-        };
-        let ContractKind::Struct { fields } = contract.kind() else {
+        let Some(fields) = self.contracts.members_of(ty) else {
             return Vec::new();
         };
         // A captured `additionalProperties` field is not a member: its entries arrive under their

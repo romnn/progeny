@@ -200,8 +200,7 @@ pub enum Reading {
     /// The JSON value a string spells, when it spells a number, a boolean, an object or an array;
     /// any other string is unchanged.
     ///
-    /// An array has each element read this way, and an object that arrived as an object has its
-    /// string members read this way, one level deep.
+    /// An array has each element read this way, and an object that arrived as an object each member.
     /// This is the reading of every position whose type cannot say whether its text is a string:
     /// arbitrary JSON, and unions.
     /// It is also the reading of a compound the client wrote as one JSON text, which is parsed once
@@ -329,15 +328,12 @@ fn spelled(value: Value) -> Value {
         },
         Value::Array(items) => Value::Array(items.into_iter().map(spelled).collect()),
         // An object that arrived as an object was rebuilt from text member by member — a
-        // `deepObject` or a flat `form` spelling — so its members are text to re-read, one level
-        // deep as the writer spelled them.
+        // `deepObject` or a flat `form` spelling — so its members are text to re-read, and so are
+        // those of an object that the brackets of a `deepObject` put in it.
         Value::Object(members) => Value::Object(
             members
                 .into_iter()
-                .map(|(name, member)| match member {
-                    Value::String(_) => (name, spelled(member)),
-                    other => (name, other),
-                })
+                .map(|(name, member)| (name, spelled(member)))
                 .collect(),
         ),
         other => other,
@@ -626,6 +622,17 @@ mod tests {
 
     /// A tuple is read position by position, so a string position keeps its text beside an
     /// integer position that needs re-reading.
+    /// Every object in a value that arrived rebuilt was rebuilt too, so its text is re-read as
+    /// deep as it goes, while a compound that was one text is as its JSON says.
+    #[test_util::test]
+    fn an_object_within_a_rebuilt_one_is_read_as_it_is() {
+        let arrived = json!({"range": {"bounds": {"gte": "7"}}, "text": "{\"a\": \"7\"}"});
+        assert_eq!(
+            typed::<serde_json::Value>(arrived, &Reading::Spelled)?,
+            json!({"range": {"bounds": {"gte": 7}}, "text": {"a": "7"}})
+        );
+    }
+
     #[test_util::test]
     fn a_tuple_is_read_position_by_position() {
         let pair: (String, i64) = typed(
