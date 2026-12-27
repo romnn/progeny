@@ -498,6 +498,9 @@ pub(crate) struct FieldContract {
     pub(crate) rust_name: RustIdent,
     /// The exact bytes the member has on the wire.
     pub(crate) wire_name: String,
+    /// The object that declares the member, where it is another schema than the type's own, which
+    /// the type merges.
+    pub(crate) declared_in: Option<JsonPointer>,
     pub(crate) ty: TypeRef,
     pub(crate) presence: Presence,
     /// The one direction in which `presence` demands the member, where `readOnly` or `writeOnly`
@@ -960,7 +963,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{ContractKind, Contracts, TypeContract, TypeRef, build};
-    use crate::config::Config;
+    use crate::config::{Config, Derive, SchemaType};
     use crate::diag::{Ctx, Diagnostic};
     use crate::doc::parse as doc_parse;
     use crate::{normalize, resolve, shape};
@@ -1147,6 +1150,165 @@ mod tests {
         )?;
         // Structurally identical, and named apart on purpose.
         assert_eq!(type_names(&contracts), ["Holder", "Left", "Right"]);
+    }
+
+    /// A component that extends an earlier one is known by its own name and address, and so are the
+    /// members it adds and the types inside it.
+    #[test_util::test]
+    fn a_component_that_extends_another_is_known_by_its_own_address() {
+        let config = Config {
+            names: [("Base", "Root"), ("Child", "Kid")]
+                .map(|(component, name)| (component.to_owned(), name.to_owned()))
+                .into(),
+            // `note` keeps its three states.
+            nullability_overrides: [(
+                "/components/schemas/Child/allOf/1/properties/note".to_owned(),
+                SchemaType::String,
+            )]
+            .into(),
+            ..Config::default()
+        };
+        let maybe = json!({"type": ["string", "null"]});
+        let (contracts, _) = contracts_of(
+            with_schemas(json!({
+                "Base": {"type": "object", "properties": {"id": maybe}},
+                "Child": {"allOf": [
+                    {"$ref": "#/components/schemas/Base"},
+                    {"properties": {"note": maybe, "detail": same_shape()}},
+                ]},
+            })),
+            &config,
+        )?;
+        assert_eq!(type_names(&contracts), ["Root", "Kid", "ChildDetail"]);
+        let kid = named(&contracts, "Kid")?;
+        assert_eq!(kid.origin().to_string(), "/components/schemas/Child");
+        let ContractKind::Struct { fields } = kid.kind() else {
+            eyre::bail!("`Kid` is a struct");
+        };
+        let declared_in = fields.iter().map(|field| field.declared_in.as_ref());
+        let declared_in: Vec<_> = declared_in.map(|at| at.map(ToString::to_string)).collect();
+        let part = Some("/components/schemas/Child/allOf/1".to_owned());
+        let base = Some("/components/schemas/Base".to_owned());
+        assert_eq!(declared_in, [part.clone(), base, part]);
+        for collapse in contracts.collapses() {
+            assert_eq!(
+                collapse.at.to_string(),
+                "/components/schemas/Base/properties/id"
+            );
+        }
+    }
+
+    /// A union flattened beside members has the address of its struct, also where a reference to the
+    /// schema names it, so no key reaches the union alone.
+    #[test_util::test]
+    fn a_flattened_union_is_known_by_the_address_of_its_struct() {
+        let requiring = |member: &str| {
+            json!({
+                "type": "object",
+                "required": [member],
+                "properties": {member: {"type": "string"}},
+            })
+        };
+        let document = with_schemas(json!({
+            // Both components are one type, which this one names.
+            "Alias": {"$ref": "#/components/schemas/Target"},
+            "Target": {
+                "properties": {"id": {"type": "string"}},
+                "oneOf": [requiring("url"), requiring("file")],
+            },
+        }));
+        let named = |component: &str| Config {
+            names: [(
+                format!("/components/schemas/{component}"),
+                "Source".to_owned(),
+            )]
+            .into(),
+            ..Config::default()
+        };
+        let (contracts, _) = contracts_of(document.clone(), &named("Alias"))?;
+        assert!(type_names(&contracts).contains(&"Source"));
+        assert!(contracts_of(document.clone(), &named("Target")).is_err());
+
+        // An entry for one struct leaves the union it shares with another one alone.
+        let patch = json!({
+            "properties": {"reason": {"type": "string"}},
+            "oneOf": [requiring("url"), requiring("file")],
+        });
+        let mut document = document;
+        document["components"]["schemas"]["Patch"] = patch;
+        let unions = |config: &Config| -> eyre::Result<Vec<String>> {
+            let (contracts, _) = contracts_of(document.clone(), config)?;
+            let types = type_names(&contracts).into_iter();
+            let unions = types.filter(|name| name.contains("Variant"));
+            Ok(unions.map(str::to_owned).collect())
+        };
+        assert_eq!(unions(&named("Patch"))?, unions(&Config::default())?);
+    }
+
+    /// An inline schema that merges components is named after its place, and each of them keeps its
+    /// name.
+    #[test_util::test]
+    fn an_inline_schema_that_merges_a_component_leaves_it_its_name() {
+        let format = json!({"type": "string", "enum": ["none", "atmos"]});
+        let (contracts, _) = contracts_of(
+            with_schemas(json!({
+                "Format": format,
+                "Again": {"type": "object", "properties": {"format": {
+                    "enum": ["none", "atmos"],
+                    "allOf": [{"$ref": "#/components/schemas/Format"}],
+                }}},
+                "Batch": {"type": "object", "properties": {"item": {
+                    "allOf": [
+                        {"$ref": "#/components/schemas/Child"},
+                        {"$ref": "#/components/schemas/Metadata"},
+                    ],
+                }}},
+                "Child": {"allOf": [
+                    {"$ref": "#/components/schemas/Row"},
+                    {"properties": {"label": {"type": "string"}}},
+                ]},
+                "Metadata": {"properties": {"revision": {"type": "integer"}}},
+                "Row": same_shape(),
+            })),
+            &Config::default(),
+        )?;
+        let mut names = type_names(&contracts);
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "Again",
+                "Batch",
+                "BatchItem",
+                "Child",
+                "Format",
+                "Metadata",
+                "Row"
+            ]
+        );
+    }
+
+    /// An anonymous type that an entry asks something of keeps to itself, because the entry would be
+    /// lost with it.
+    #[test_util::test]
+    fn an_anonymous_type_an_entry_configures_does_not_merge() {
+        let document = with_schemas(json!({
+            "Full": same_shape(),
+            "Holder": {"type": "object", "properties": {"left": same_shape(), "right": same_shape()}},
+        }));
+        let left = "/components/schemas/Holder/properties/left".to_owned();
+        let config = Config {
+            type_derives: [(left, [Derive::Eq].into())].into(),
+            ..Config::default()
+        };
+        let (contracts, _) = contracts_of(document, &config)?;
+        assert_eq!(type_names(&contracts), ["Full", "Holder", "HolderLeft"]);
+        assert!(
+            named(&contracts, "HolderLeft")?
+                .derives()
+                .contains(&Derive::Eq)
+        );
+        assert!(!named(&contracts, "Full")?.derives().contains(&Derive::Eq));
     }
 
     #[test_util::test]
@@ -1877,8 +2039,6 @@ mod tests {
     /// Every type derives `Clone` and `Debug`, so asking for them is never unsatisfiable.
     #[test_util::test]
     fn asking_for_a_base_derive_is_always_satisfied() {
-        use crate::config::Derive;
-
         let document = with_schemas(json!({
             "Path": {"type": "string"},
             "Pet": {"type": "object", "required": ["name"], "properties": {
@@ -1926,8 +2086,6 @@ mod tests {
     /// also lands on what the type holds, and on nothing that the type derives without.
     #[test_util::test]
     fn a_configured_derive_comes_with_everything_it_does_not_compile_without() {
-        use crate::config::Derive;
-
         let document = with_schemas(json!({
             "Order": {"type": "object", "properties": {"pet": {"$ref": "#/components/schemas/Pet"}}},
             "Pet": {"type": "object", "properties": {"kind": {"$ref": "#/components/schemas/Kind"}}},
@@ -2235,7 +2393,6 @@ mod tests {
     /// excuse the response type from a derive the configuration names.
     #[test_util::test]
     fn a_named_derive_an_unsent_multipart_form_takes_still_stops_generation() {
-        use crate::config::Derive;
         let config = Config {
             type_derives: [(
                 "Attachment".to_owned(),
@@ -2288,7 +2445,6 @@ mod tests {
     /// left off there and reported, and the form still takes it.
     #[test_util::test]
     fn a_named_derive_the_read_form_cannot_take_stays_on_the_multipart_form() {
-        use crate::config::Derive;
         let config = Config {
             type_derives: [(
                 "Attachment".to_owned(),

@@ -282,6 +282,17 @@ impl SchemaObject {
     /// `EVERY_KEYWORD` fixture in the serializer's tests pins the coverage, by asserting that
     /// walking from the root reaches every schema the store holds.
     pub(crate) fn children(&self, mut visit: impl FnMut(SchemaId)) {
+        self.applied(&mut visit);
+        for group in [&self.defs, &self.definitions] {
+            for (_, &id) in group.iter().flatten() {
+                visit(id);
+            }
+        }
+    }
+
+    /// Every subschema that says something about a value or a part of it: all but the definitions,
+    /// which say nothing until something refers to them.
+    pub(crate) fn applied(&self, mut visit: impl FnMut(SchemaId)) {
         for id in [
             self.not,
             self.if_schema,
@@ -306,8 +317,6 @@ impl SchemaObject {
             }
         }
         for group in [
-            &self.defs,
-            &self.definitions,
             &self.dependent_schemas,
             &self.properties,
             &self.pattern_properties,

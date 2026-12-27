@@ -1193,6 +1193,11 @@ mod tests {
         // A report prints and points at a member the same way whichever constant named it.
         assert_eq!(member.to_string(), site.to_string());
         assert_eq!(member.pointer(), site.pointer());
+
+        // One that a schema the type extends declares is written there.
+        let inherited = MemberSite::new("T", "/components/schemas/T", "id").declared_in("/Base");
+        assert_eq!(inherited.pointer(), "/Base/properties/id");
+        assert_eq!(inherited.origin(), "/components/schemas/T");
     }
 
     /// Fixed arities are all or nothing, and a nullable element is a `None` element.

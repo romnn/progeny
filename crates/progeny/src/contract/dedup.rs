@@ -8,7 +8,7 @@
 //! | --- | --- |
 //! | an inline shape with another inline shape | two types the document named, by component or by the title a type is named after — names are API, and they evolve independently |
 //! | an inline shape with a named type, the inline use becoming a reference | types differing in any contract field, doc-invisible ones included |
-//! | — | types the caller named explicitly, which is a declaration of identity |
+//! | — | types an entry of the configuration names, which is a declaration of identity |
 //!
 //! *Enforcement:* merging compares a canonical encoding, so "identical" is `==` on a value rather
 //! than a judgement scattered through the code.

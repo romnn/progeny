@@ -75,10 +75,14 @@ fn site_constants(contract: &TypeContract, scope: Scope) -> TokenStream {
         let constant = site_const(&field.rust_name);
         let member = field.wire_name.as_str();
         let docs = one_line(&format!(" The member `{member}`."));
+        let declared_in = field.declared_in.as_ref().map(|object| {
+            let object = object.to_string();
+            quote! { .declared_in(#object) }
+        });
         quote! {
             #[doc = #docs]
             pub const #constant: #support::MemberSite =
-                #support::MemberSite::new(#type_name, #origin, #member);
+                #support::MemberSite::new(#type_name, #origin, #member) #declared_in;
         }
     });
     quote! {

@@ -171,6 +171,14 @@ impl ShapeKey {
         self.parts.first().map(|part| part.id)
     }
 
+    /// The key of everything these schemas declare, where this one stands for their union alone.
+    pub(crate) fn whole(&self) -> Self {
+        Self {
+            branches: false,
+            ..self.clone()
+        }
+    }
+
     /// The key of the `oneOf`/`anyOf` these schemas declare, apart from their own members.
     pub(crate) fn branches(&self) -> Self {
         Self {
@@ -410,12 +418,11 @@ pub(crate) enum Extra {
 pub(crate) struct Field {
     /// The property name, exactly as it appears on the wire.
     pub(crate) wire: String,
+    /// The schemas that declare the property, one for each merged schema that lists it.
+    pub(crate) declared: Vec<SchemaId>,
     pub(crate) shape: ShapeRef,
     pub(crate) required: Required,
     pub(crate) docs: Docs,
-    /// The declared default, still unvalidated: the contract layer checks it against the type and
-    /// drops it with a diagnostic if it does not fit.
-    pub(crate) default: Option<Value>,
     pub(crate) read_only: bool,
     pub(crate) write_only: bool,
 }
@@ -635,6 +642,8 @@ pub(crate) struct Shapes {
     roots: Vec<Root>,
     /// Where each key's shape was written, for naming and diagnostics.
     addresses: BTreeMap<ShapeKey, JsonPointer>,
+    /// [`merge::composed`]
+    composed: BTreeMap<ShapeKey, SchemaId>,
 }
 
 impl Shapes {
@@ -662,9 +671,10 @@ impl Shapes {
 
     /// Add what a key classified as, with where its schema is written.
     fn insert(&mut self, resolved: &ResolvedDocument, key: ShapeKey, shape: Shape) {
-        if let Some(anchor) = key.anchor() {
+        let declared = self.composed.get(&key).copied();
+        if let Some(id) = declared.or_else(|| key.anchor()) {
             self.addresses
-                .insert(key.clone(), resolved.schemas().address(anchor).clone());
+                .insert(key.clone(), resolved.schemas().address(id).clone());
         }
         self.by_key.insert(key, shape);
     }
@@ -767,6 +777,7 @@ fn discover(resolved: &ResolvedDocument, integers: crate::config::IntegerWidth) 
         })
         .collect();
     let mut queue: Vec<ShapeKey> = selected.iter().map(|root| root.key.clone()).collect();
+    let mut starts: Vec<SchemaId> = resolved.bundle_roots().iter().map(|root| root.id).collect();
     let mut named = Vec::new();
     // The name `components.schemas` gave each shape, which is the discriminator's implicit
     // mapping. Collected from the roots because their keys are computed here anyway, and because
@@ -783,6 +794,7 @@ fn discover(resolved: &ResolvedDocument, integers: crate::config::IntegerWidth) 
         }
         if selected.is_empty() {
             queue.push(key.clone());
+            starts.push(site.id);
         }
         named.push(Root {
             key,
@@ -793,7 +805,10 @@ fn discover(resolved: &ResolvedDocument, integers: crate::config::IntegerWidth) 
     }
     named.extend(selected);
 
-    let mut shapes = Shapes::default();
+    let mut shapes = Shapes {
+        composed: merge::composed(resolved, starts),
+        ..Shapes::default()
+    };
     let mut reports = Vec::new();
     let mut known = classify::Known {
         component_names: &component_names,
@@ -7717,6 +7732,54 @@ mod tests {
             "{:?}",
             shapes.get(&off)
         );
+    }
+
+    /// The address of a composed schema is where it is written, whatever the definitions compose that
+    /// nothing selected reaches.
+    #[test_util::test]
+    fn a_composed_schema_of_a_bundle_has_the_address_of_the_one_on_its_wire() {
+        let both = json!({"allOf": [
+            {"$ref": "#/definitions/Record"},
+            {"$ref": "#/definitions/Metadata"},
+        ]});
+        let defined = "/definitions/Live/$defs/Entry";
+        for (entry, at) in [
+            (both.clone(), "/definitions/Live/properties/entry"),
+            (json!({"$ref": format!("#{defined}")}), defined),
+        ] {
+            let bundle = json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "definitions": {
+                    "Archive": {"type": "object", "properties": {"entry": both}},
+                    "Live": {
+                        "type": "object",
+                        "properties": {"entry": entry},
+                        "$defs": {"Entry": both},
+                    },
+                    "Metadata": {"type": "object", "properties": {"revision": {"type": "integer"}}},
+                    "Record": {"type": "object", "properties": {"id": {"type": "string"}}},
+                },
+            });
+            let input = crate::SchemaInput {
+                namespaces: vec!["/definitions".to_owned()],
+                roots: vec![crate::SchemaRoot {
+                    name: "Live".to_owned(),
+                    direction: crate::doc::Direction::Sent,
+                }],
+            };
+            let mut ctx = Ctx::new();
+            let parsed = crate::bundle::read(bundle, &input, &mut ctx)?;
+            let resolved = resolve::resolve(parsed, &mut ctx);
+            let shapes = classify(&resolved, IntegerWidth::Wide, &mut ctx);
+            let Shape::Struct(live) = shape_of(&shapes, "Live")? else {
+                eyre::bail!("`Live` is a struct");
+            };
+            let super::ShapeRef::Key(entry) = &live.fields[0].shape else {
+                eyre::bail!("`entry` has a shape of its own");
+            };
+            let address = shapes.address(entry).map(ToString::to_string);
+            assert_eq!(address.as_deref(), Some(at));
+        }
     }
 
     /// Scalar data two typed unions share is classified and reported once, and scalar data only a

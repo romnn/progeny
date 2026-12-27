@@ -27,6 +27,7 @@ use super::{
 use crate::config::{Config, Decoding, UnknownFields};
 use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer};
 use crate::resolve::ResolvedDocument;
+use crate::schema::Schema;
 use crate::schema::cycles::Sccs;
 use crate::shape::{
     Docs, Extra, Fit, Format, Required, Scalar, Shape, ShapeKey, ShapeRef, Shapes, TagStyle, Union,
@@ -69,20 +70,16 @@ pub(super) struct Provisional {
     /// Whether it is an object whose undeclared members the document leaves to the caller's
     /// policy.
     pub(super) open: bool,
-    /// The shape's address, which configuration keys and member provenance are written against.
+    /// Where the document declares the type ([`Lower::address`]), which configuration keys are
+    /// written against.
     pub(super) origin: JsonPointer,
-    /// Where the document wrote the schema the type is named after, which a diagnostic naming the
-    /// type points at.
-    ///
-    /// The root's own schema for a type named after a root, and [`Provisional::origin`] for every
-    /// other.
-    pub(super) declaration: JsonPointer,
     /// The document gave this shape a name of its own, as a component or by the title it is named
     /// after, so it must not merge with another type that also has one.
     /// Two named types evolve independently, whatever they look like today, and a merge would put
     /// one's name on the other.
     pub(super) declared: bool,
-    /// The caller named it, which is a declaration of identity and blocks merging outright.
+    /// The configuration talks about it, which is a declaration of identity and blocks merging
+    /// outright: what an entry asks for would go with the type.
     pub(super) explicit: bool,
     /// The `components.schemas` name, when the document gave one — the key a caller uses to talk
     /// about this type in the configuration.
@@ -132,19 +129,17 @@ pub(super) fn run(
             .sites
             .entry(root.key.clone())
             .or_insert_with(|| root.site.clone());
-        if let Some(address) = shapes.address(&root.key) {
+        lower
+            .by_address
+            .entry(root.site.to_string())
+            .or_insert_with(|| root.hint.clone());
+        if root.kind == crate::shape::RootKind::Component
+            && let Some(name) = root.hint.first()
+        {
             lower
-                .by_address
-                .entry(address.to_string())
-                .or_insert_with(|| root.hint.clone());
-            if root.kind == crate::shape::RootKind::Component
-                && let Some(name) = root.hint.first()
-            {
-                lower
-                    .components
-                    .entry(address.to_string())
-                    .or_insert_with(|| name.clone());
-            }
+                .components
+                .entry(root.key.clone())
+                .or_insert_with(|| name.clone());
         }
     }
 
@@ -153,14 +148,8 @@ pub(super) fn run(
     // after the operation, unless its own title names it — but a query parameter whose schema is
     // a plain integer does not need `pub type ListPetsLimit = i64;` in the output, and emitting
     // one is noise in every generated crate.
-    let declared: BTreeSet<ShapeKey> = shapes
-        .roots()
-        .iter()
-        .filter(|root| root.kind == crate::shape::RootKind::Component)
-        .map(|root| root.key.clone())
-        .collect();
-    lower.needs_name = names_needed(shapes, &declared);
-    lower.shared_titles = shared_titles(resolved, shapes, &lower.needs_name, &declared);
+    lower.needs_name = names_needed(shapes, &lower.components);
+    lower.shared_titles = shared_titles(resolved, shapes, &lower.needs_name, &lower.components);
     for root in shapes.roots() {
         lower.key(&root.key, ctx);
     }
@@ -217,12 +206,12 @@ fn shared_titles(
     resolved: &ResolvedDocument,
     shapes: &Shapes,
     needs_name: &BTreeSet<ShapeKey>,
-    declared: &BTreeSet<ShapeKey>,
+    components: &BTreeMap<ShapeKey, String>,
 ) -> BTreeSet<RustIdent> {
     let mut seen: BTreeSet<RustIdent> = BTreeSet::new();
     let mut shared = BTreeSet::new();
-    for key in needs_name.difference(declared) {
-        if shapes.get(key).is_none() {
+    for key in needs_name {
+        if components.contains_key(key) || shapes.get(key).is_none() {
             continue;
         }
         let Some(title) = usable_title(resolved, key) else {
@@ -261,7 +250,7 @@ fn usable_title(resolved: &ResolvedDocument, key: &ShapeKey) -> Option<String> {
 /// a recursive group is *reachable* from a cycle, but only the ones on a cycle that no named type
 /// interrupts actually need a name of their own — otherwise a list inside a recursive struct would
 /// acquire a type nobody asked for.
-fn names_needed(shapes: &Shapes, declared: &BTreeSet<ShapeKey>) -> BTreeSet<ShapeKey> {
+fn names_needed(shapes: &Shapes, components: &BTreeMap<ShapeKey, String>) -> BTreeSet<ShapeKey> {
     let mut needed: BTreeSet<ShapeKey> = shapes
         .keys()
         .filter(|key| {
@@ -269,7 +258,8 @@ fn names_needed(shapes: &Shapes, declared: &BTreeSet<ShapeKey>) -> BTreeSet<Shap
             // *of a struct*, and it is the struct that has no anonymous form. Testing the
             // unpeeled shape sent every inline nullable struct, string enum, and union to
             // `inline()`, which can only answer `serde_json::Value` for them — silently.
-            declared.contains(*key) || shapes.get(key).is_some_and(|shape| nameable(peel(shape).1))
+            components.contains_key(*key)
+                || shapes.get(key).is_some_and(|shape| nameable(peel(shape).1))
         })
         .cloned()
         .collect();
@@ -318,8 +308,8 @@ struct Lower<'a> {
     sites: BTreeMap<ShapeKey, JsonPointer>,
     /// The same, by the address of the root, for naming the shapes inside it.
     by_address: BTreeMap<String, Vec<String>>,
-    /// Which addresses are `components.schemas` entries, and under what name.
-    components: BTreeMap<String, String>,
+    /// The name `components.schemas` gives a key.
+    components: BTreeMap<ShapeKey, String>,
     /// Every key that has to become a named type.
     needs_name: BTreeSet<ShapeKey>,
     /// See [`Lowered::tag_branches`].
@@ -366,29 +356,34 @@ impl Lower<'_> {
         lowered
     }
 
+    /// Where the document declares a key: at the position that names it, or else where the schema
+    /// is written.
+    ///
+    /// A union flattened beside a struct's members has the struct's address.
+    fn address(&self, key: &ShapeKey) -> JsonPointer {
+        let key = &key.whole();
+        let site = self.sites.get(key).or_else(|| self.shapes.address(key));
+        site.cloned().unwrap_or_else(JsonPointer::root)
+    }
+
     /// Claim a name and an index for this key before its children are lowered.
     ///
     /// The order matters: a recursive shape reaches itself while its own children are being
     /// lowered, and it has to find the type it is going to be rather than start again.
     fn reserve(&mut self, key: &ShapeKey, wraps: &[Wrap], ctx: &mut Ctx) -> TypeIndex {
-        let address = self
-            .shapes
-            .address(key)
-            .cloned()
-            .unwrap_or_else(JsonPointer::root);
+        let address = self.address(key);
         let rendered = address.to_string();
-        // A union flattened beside a struct's members shares the struct's address, but neither
-        // its component name nor a name the configuration gives it.
-        let component = (!key.is_branches())
-            .then(|| self.components.get(&rendered).cloned())
-            .flatten();
-        let segments = self.segments(key, &rendered);
-        let configured = (!key.is_branches())
+        let component = self.components.get(key).cloned();
+        let segments = self.segments(key, &address);
+        // A union flattened beside a struct's members shares the struct's address, but an entry of
+        // the configuration means the struct.
+        let own_address = !key.is_branches();
+        let configured = own_address
             .then(|| self.config.name_for(component.as_deref(), &rendered))
             .flatten();
 
         // Whether the document named the shape, by its component name or by its own title.
-        let (ident, explicit, titled) = if let Some(chosen) = configured {
+        let (ident, titled) = if let Some(chosen) = configured {
             let wanted = RustIdent::type_name(std::slice::from_ref(chosen));
             // A configured name joins the namer like any auto-derived one, so later claims step
             // around it instead of colliding into an `E0428` in source the caller never wrote.
@@ -398,11 +393,11 @@ impl Lower<'_> {
                     at: address.clone(),
                 });
             }
-            (wanted, true, false)
+            (wanted, false)
         } else if let Some(titled) =
             self.title_name(key, component.as_deref(), &segments, &address, ctx)
         {
-            (titled, false, true)
+            (titled, true)
         } else {
             {
                 let named = self.namer.claim(&segments);
@@ -419,7 +414,7 @@ impl Lower<'_> {
                          one",
                     ));
                 }
-                (named.ident, false, false)
+                (named.ident, false)
             }
         };
 
@@ -434,14 +429,9 @@ impl Lower<'_> {
                 .config
                 .unknown_fields_for(component.as_deref(), &rendered),
             open: false,
-            declaration: self
-                .sites
-                .get(key)
-                .cloned()
-                .unwrap_or_else(|| address.clone()),
             origin: address,
             declared: component.is_some() || titled,
-            explicit,
+            explicit: own_address && self.config.configures_type(component.as_deref(), &rendered),
             component,
             form: Form::Strict { twin: None },
         });
@@ -515,14 +505,11 @@ impl Lower<'_> {
     }
 
     /// The name segments for a shape: the root's own hint, or the nearest root's plus the way down.
-    fn segments(&self, key: &ShapeKey, address: &str) -> Vec<String> {
+    fn segments(&self, key: &ShapeKey, address: &JsonPointer) -> Vec<String> {
         if let Some(hint) = self.hints.get(key) {
             return hint.clone();
         }
-        let Some(pointer) = JsonPointer::parse(address) else {
-            return vec!["Type".to_owned()];
-        };
-        let tokens = pointer.tokens();
+        let tokens = address.tokens();
         // The longest root address that this one sits inside names the ancestor; the tokens past it
         // say where inside. Walking down from the full address means the *nearest* root wins.
         for split in (0..=tokens.len()).rev() {
@@ -561,23 +548,16 @@ impl Lower<'_> {
     ) -> ContractKind {
         // An anonymous payload is called after the enum and the key that names it, rather
         // than after the branch index its address holds; a named one keeps its own name.
-        let address = self
-            .shapes
-            .address(key)
-            .map(ToString::to_string)
-            .unwrap_or_default();
-        let base = self.segments(key, &address);
+        let base = self.segments(key, &self.address(key));
         for variant in &keyed.variants {
             let Some(ShapeRef::Key(payload)) = &variant.payload else {
                 continue;
             };
             let mut hint = base.clone();
             hint.push(variant.name.clone());
-            if let Some(at) = self.shapes.address(payload) {
-                self.by_address
-                    .entry(at.to_string())
-                    .or_insert_with(|| hint.clone());
-            }
+            self.by_address
+                .entry(self.address(payload).to_string())
+                .or_insert_with(|| hint.clone());
             self.hints.entry(payload.clone()).or_insert(hint);
         }
         // The wire name becomes the Rust name.
@@ -725,11 +705,7 @@ impl Lower<'_> {
     ) -> (Vec<FieldContract>, UnknownFields) {
         let mut used = Namer::default();
         let mut fields = Vec::new();
-        let origin = self
-            .types
-            .get(index.index())
-            .map_or_else(JsonPointer::root, |contract| contract.origin.clone());
-
+        let origin = self.address(key);
         let multipart_body = self.uploads.in_place.contains(key);
         for field in &structure.fields {
             // A member whose type reads `null` as a value of its own is nullable too, because an
@@ -737,14 +713,7 @@ impl Lower<'_> {
             // A required one holds the `null` in its own type and needs no `Option`.
             let nullable = self.optional_behind_aliases(&field.shape)
                 || (field.required == Required::Never && self.holds_null(&field.shape));
-            // What collapsing the member onto one `Option` costs: an `Option` of a type that holds
-            // `null` itself can still write one out.
             let carries_null = self.carries_null(&field.shape);
-            let collapse = if carries_null {
-                CollapseKind::NullReadsAbsent
-            } else {
-                CollapseKind::Presence
-            };
             let inner = self.reference(&field.shape, key, ctx);
             // A binary member of a multipart body is a file part, and a file part is bytes plus
             // metadata no `String` carries.
@@ -753,7 +722,14 @@ impl Lower<'_> {
             } else {
                 inner
             };
-            let position = origin.child("properties").child(field.wire.clone());
+            let position = field.declared.first();
+            let position = position.map_or_else(JsonPointer::root, |&id| {
+                self.resolved.schemas().address(id).clone()
+            });
+            // Its object's `properties` hold it under its name.
+            let mut declared_in = position.clone();
+            declared_in.pop();
+            declared_in.pop();
             // An access marker names the direction the member travels; whether this type also
             // crosses the *other* direction is the API model's knowledge, so the fact is recorded
             // here and priced there — the same split the presence collapse below uses. Dropping
@@ -770,13 +746,13 @@ impl Lower<'_> {
                     });
                 }
             }
-            let required = field.required != Required::Never;
             let (presence, ty, skip) =
-                self.field_presence(required, nullable, collapse, inner, index, position);
-            let default = self.default(field, &origin, ctx);
+                self.field_presence(field, nullable, carries_null, inner, index, position);
+            let default = self.default(field, ctx);
             fields.push(FieldContract {
                 rust_name: unique_field(&mut used, &field.wire),
                 wire_name: field.wire.clone(),
+                declared_in: Some(declared_in).filter(|object| *object != origin),
                 ty,
                 presence,
                 one_way: match field.required {
@@ -828,6 +804,7 @@ impl Lower<'_> {
                 rust_name: unique_field(&mut used, "extra"),
                 // A flattened member has no wire name of its own: it *is* the leftovers.
                 wire_name: String::new(),
+                declared_in: None,
                 ty: TypeRef::Map(Box::new(element)),
                 presence: Presence::Required,
                 one_way: None,
@@ -872,6 +849,7 @@ impl Lower<'_> {
             rust_name: unique_field(used, "variant"),
             // A flattened member has no wire name of its own: it *is* the leftovers.
             wire_name: String::new(),
+            declared_in: None,
             ty: self.reference(flattened, key, ctx),
             presence: Presence::Required,
             one_way: None,
@@ -893,19 +871,21 @@ impl Lower<'_> {
     /// The generated representation of one property's declared presence states.
     fn field_presence(
         &mut self,
-        required: bool,
+        field: &crate::shape::Field,
         nullable: bool,
-        collapse: CollapseKind,
+        carries_null: bool,
         inner: TypeRef,
         owner: TypeIndex,
         position: JsonPointer,
     ) -> (Presence, TypeRef, SkipRule) {
-        let (presence, skip) = match (required, nullable) {
+        let schemas = self.resolved.schemas();
+        let mut declared = field.declared.iter().map(|&id| schemas.address(id));
+        let (presence, skip) = match (field.required != Required::Never, nullable) {
             (true, false) => (Presence::Required, SkipRule::Never),
             // Already an `Option` from the shape: the key is there and may be null.
             (true, true) => (Presence::Nullable, SkipRule::Never),
             (false, false) => (Presence::Optional, SkipRule::WhenNone),
-            (false, true) if self.config.preserves_optional_nullable_at(&position) => {
+            (false, true) if declared.any(|at| self.config.preserves_optional_nullable_at(at)) => {
                 (Presence::OptionalNullable, SkipRule::WhenOmitted)
             }
             (false, true) => {
@@ -916,7 +896,12 @@ impl Lower<'_> {
                 self.collapses.push(Collapse {
                     owner,
                     at: position,
-                    kind: collapse,
+                    // An `Option` of a type that holds `null` itself can still write one out.
+                    kind: if carries_null {
+                        CollapseKind::NullReadsAbsent
+                    } else {
+                        CollapseKind::Presence
+                    },
                 });
                 (Presence::OptionalNullable, SkipRule::WhenNone)
             }
@@ -1072,13 +1057,13 @@ impl Lower<'_> {
     /// dropped only when it certainly cannot deserialize into the generated type, because a
     /// default that does not typecheck is worse than none, and one dropped on a guess is worse
     /// than either.
-    fn default(
-        &self,
-        field: &crate::shape::Field,
-        origin: &JsonPointer,
-        ctx: &mut Ctx,
-    ) -> Option<Value> {
-        let default = field.default.as_ref()?;
+    fn default(&self, field: &crate::shape::Field, ctx: &mut Ctx) -> Option<Value> {
+        let schemas = self.resolved.schemas();
+        let mut declared = field.declared.iter();
+        let (at, default) = declared.find_map(|&id| match schemas.get(id) {
+            Schema::Object(object) => Some((schemas.address(id), object.default.as_ref()?)),
+            Schema::Bool(_) => None,
+        })?;
         // A `null` default on an optional member says the server assumes nothing when the member
         // is absent. The generated field is an `Option` precisely because the member may be
         // absent, so `null` deserializes into it whatever the property's own schema says.
@@ -1092,10 +1077,7 @@ impl Lower<'_> {
         ctx.report(Diagnostic::new(
             BreakageClass::InvalidDefault,
             Action::Repair,
-            origin
-                .child("properties")
-                .child(field.wire.clone())
-                .child("default"),
+            at.child("default"),
             format!(
                 "the declared default contradicts the property's own schema: {reason}; dropped \
                  it, because a default that does not typecheck is worse than none"

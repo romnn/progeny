@@ -296,6 +296,10 @@ impl Namer {
 /// `properties/a/items` and `properties/a/additionalProperties` ask for the same name, and a
 /// collision repaired by a counter is worse than a name that says `Item` or `Value`.
 pub(crate) fn segment(token: &str, previous: Option<&str>) -> Option<String> {
+    // What a schema merges is the schema itself.
+    if previous == Some("allOf") && token.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
     // The token after one of these is a name or an index that says everything worth saying.
     if matches!(
         previous,
@@ -482,7 +486,11 @@ mod tests {
             segment("additionalProperties", None),
             Some("value".to_owned())
         );
-        // An index under a subschema array is the only thing distinguishing its branches.
+        // An index under a subschema array is the only thing distinguishing its branches, but the
+        // members of an `allOf` are one schema.
         assert_eq!(segment("0", Some("anyOf")), Some("0".to_owned()));
+        assert_eq!(segment("0", Some("allOf")), None);
+        // A property may have the name.
+        assert_eq!(segment("items", Some("allOf")), Some("items".to_owned()));
     }
 }

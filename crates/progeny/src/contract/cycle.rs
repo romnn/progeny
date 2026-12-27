@@ -72,9 +72,7 @@ pub(super) fn normalize(types: &mut [Provisional], ctx: &mut Ctx) {
         {
             continue;
         }
-        // At each type's declaration rather than its address, because the record names the
-        // types and a reader looks for each where it was written.
-        on_cycle.sort_by(|left, right| left.declaration.cmp(&right.declaration));
+        on_cycle.sort_by(|left, right| left.origin.cmp(&right.origin));
         let names: Vec<String> = on_cycle
             .iter()
             .map(|contract| format!("`{}`", contract.rust_name))
@@ -86,13 +84,8 @@ pub(super) fn normalize(types: &mut [Provisional], ctx: &mut Ctx) {
             continue;
         };
         ctx.report(
-            Diagnostic::new(
-                kind.class(),
-                kind.action(),
-                first.declaration.clone(),
-                detail,
-            )
-            .with_related(rest.iter().map(|contract| contract.declaration.clone())),
+            Diagnostic::new(kind.class(), kind.action(), first.origin.clone(), detail)
+                .with_related(rest.iter().map(|contract| contract.origin.clone())),
         );
     }
 }
@@ -288,8 +281,8 @@ mod tests {
 
     /// A closed base refuses every member its subtype adds, so the inheritance rule leaves the
     /// family to the merge, whose subtype is an alias of itself.
-    /// The cycle is reported where the subtype it names is declared, although its type is
-    /// addressed at the base, the first schema its key merges.
+    /// The cycle is reported at the subtype it names, not at the base, the first schema its key
+    /// merges.
     #[test_util::test]
     fn a_closed_family_keeps_its_cycle_reported_where_the_subtype_is_declared() {
         let (contracts, diagnostics) = contracts_of(
@@ -314,7 +307,6 @@ mod tests {
                 target: TypeRef::Value
             }
         );
-        assert_eq!(child.origin().to_string(), "/components/schemas/Base");
         assert!(
             !diagnostics
                 .iter()
@@ -598,8 +590,7 @@ mod tests {
             kind,
             unknown_fields: UnknownFields::Ignore,
             open: true,
-            origin: address.clone(),
-            declaration: address,
+            origin: address,
             declared: true,
             explicit: false,
             component: Some(name.to_owned()),
@@ -642,6 +633,7 @@ mod tests {
         FieldContract {
             rust_name: RustIdent::field(name),
             wire_name: name.to_owned(),
+            declared_in: None,
             ty,
             presence: Presence::Optional,
             one_way: None,
