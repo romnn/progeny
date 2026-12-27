@@ -1780,6 +1780,61 @@ mod tests {
         assert!(support.contains("pub struct Upload"), "{support}");
     }
 
+    /// One file or a list of files is a list of files in a multipart body, one part for each, and
+    /// a union of a file and something else is reported.
+    #[test_util::test]
+    fn a_multipart_member_of_one_file_or_several_is_a_list_of_files() {
+        let file = json!({"type": "string", "format": "binary"});
+        let body = |member: Value| {
+            json!({
+                "openapi": "3.1.0",
+                "paths": {"/images": {"post": {
+                    "operationId": "editImage",
+                    "requestBody": {"content": {"multipart/form-data": {"schema": {
+                        "type": "object",
+                        "required": ["image"],
+                        "properties": {"image": member},
+                    }}}},
+                    "responses": {"200": {"description": "edited"}},
+                }}},
+            })
+        };
+        let files = json!({"type": "array", "items": file});
+        let document = body(json!({"anyOf": [file, files, {"type": "null"}]}));
+        let rendered = types(document.clone(), &Config::default())?;
+        assert!(
+            rendered.contains("pub image: Option<Vec<super::support::Upload>>"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("pub enum"), "{rendered}");
+        let unsupported = |found: &&crate::diag::Diagnostic| {
+            found.class() == crate::BreakageClass::UnsupportedConstruct
+        };
+        let (contracts, api, diagnostics) = pipeline(document, &Config::default())?;
+        let (_, parts) = sent(&contracts, &api, "edit_image")?;
+        assert_eq!(parts, [("image", crate::api::PartKind::File)]);
+        assert!(diagnostics.iter().find(unsupported).is_none());
+
+        // A file or something else has no part of one kind, nor has a list of such members, and a
+        // list of files does not say how many there have to be.
+        let link = json!({"type": "object", "required": ["url"], "properties": {
+            "url": {"type": "string"},
+        }});
+        let pair = json!({"type": "array", "items": file, "minItems": 2, "maxItems": 2});
+        for mixed in [
+            json!({"anyOf": [file, link]}),
+            json!({"anyOf": [link, files]}),
+            json!({"anyOf": [file, pair]}),
+            json!({"type": "array", "items": {"anyOf": [file, files]}}),
+        ] {
+            let (_, _, diagnostics) = pipeline(body(mixed.clone()), &Config::default())?;
+            let reported = diagnostics.iter().find(unsupported);
+            let reported = reported.ok_or_else(|| eyre::eyre!("{mixed} is reported"))?;
+            let at = reported.location().to_string();
+            assert!(at.ends_with("/properties/image"), "{at}");
+        }
+    }
+
     /// Every stage up to rendering, for the tests that read the API model beside the source.
     fn pipeline(
         document: Value,
