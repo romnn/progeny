@@ -30,9 +30,7 @@ use crate::diag::JsonPointer;
 use crate::doc::{MaybeRef, MediaType};
 use crate::resolve::ResolvedDocument;
 use crate::schema::SchemaId;
-use crate::shape::{
-    Extra, Format, Keyed, Shape, ShapeKey, ShapeRef, Shapes, Tag, TagStyle, Trail, Union,
-};
+use crate::shape::{Extra, Format, Keyed, Shape, ShapeKey, Shapes, Tag, TagStyle, Trail, Union};
 
 /// One example payload, and what a faithful round trip through the generated type must produce.
 #[derive(Debug, Clone)]
@@ -253,9 +251,7 @@ impl Collect<'_> {
             };
             for (location, original) in examples {
                 let mut leaves = Leaves::default();
-                let Some(expected) =
-                    self.through(&original, &ShapeRef::Key(key.clone()), lenient, &mut leaves)
-                else {
+                let Some(expected) = self.through(&original, &key, lenient, &mut leaves) else {
                     skipped.push(Skipped::Captures);
                     continue;
                 };
@@ -321,14 +317,18 @@ impl Collect<'_> {
     fn prune(
         &self,
         value: &Value,
+        key: &ShapeKey,
         shape: &Shape,
         lenient: bool,
         trail: &mut Trail,
         leaves: &mut Leaves,
     ) -> Option<Value> {
         match shape {
+            // A struct is pruned against its contract, which the shape alone does not settle.
             Shape::Struct(structure) => {
-                self.prune_struct(value, structure, None, lenient, trail, leaves)
+                let ty = self.type_of(key, lenient);
+                let fields = ty.as_ref().and_then(|ty| self.fields_of(ty));
+                self.prune_struct(value, structure, fields, lenient, trail, leaves)
             }
             Shape::Map { value: element } => {
                 let members = value.as_object()?;
@@ -386,7 +386,7 @@ impl Collect<'_> {
                 if value.is_null() {
                     return Some(Value::Null);
                 }
-                self.follow(value, inner, None, lenient, trail, leaves)
+                self.follow(value, inner, lenient, trail, leaves)
             }
             // Serde tries an untagged enum's variants in declaration order and takes the first
             // that deserializes, so the expectation is the payload pruned under that same first
@@ -429,7 +429,7 @@ impl Collect<'_> {
     ) -> Option<Value> {
         for variant in &union.variants {
             if self.accepts(value, &variant.shape) {
-                return self.follow(value, &variant.shape, None, lenient, trail, leaves);
+                return self.follow(value, &variant.shape, lenient, trail, leaves);
             }
         }
         // No branch accepts it, so the open arm keeps it whole.
@@ -438,14 +438,10 @@ impl Collect<'_> {
     }
 
     /// Whether the schema of a variant accepts the payload.
-    fn accepts(&self, value: &Value, shape: &ShapeRef) -> bool {
-        match shape {
-            ShapeRef::Key(key) => self
-                .shapes
-                .get(key)
-                .is_some_and(|shape| super::examples::accepts(self.shapes, value, shape)),
-            ShapeRef::Inline(shape) => super::examples::accepts(self.shapes, value, shape),
-        }
+    fn accepts(&self, value: &Value, key: &ShapeKey) -> bool {
+        self.shapes
+            .get(key)
+            .is_some_and(|shape| super::examples::accepts(self.shapes, value, shape))
     }
 
     /// The expectation for a keyed union.
@@ -474,18 +470,11 @@ impl Collect<'_> {
         else {
             return Some(value.clone());
         };
-        let accepted = match shape {
-            ShapeRef::Key(inner) => self
-                .shapes
-                .get(inner)
-                .is_some_and(|inner| super::examples::accepts(self.shapes, payload, inner)),
-            ShapeRef::Inline(inner) => super::examples::accepts(self.shapes, payload, inner),
-        };
         // A payload its type cannot read leaves the envelope to the open arm.
         // The schema's verdict stands in for the decoder's, as it does for an untagged union's
         // branches: a value the schema accepts and its type still refuses, such as a malformed
         // `uuid`, is predicted wrong here and in [`Self::untagged`] alike.
-        if !accepted {
+        if !self.accepts(payload, shape) {
             return Some(value.clone());
         }
         // Otherwise the envelope is the key around the payload as its type writes it.
@@ -527,7 +516,7 @@ impl Collect<'_> {
         if member.is_none()
             && let Some(kind) = tag.kinds.iter().find(|kind| self.accepts(value, kind))
         {
-            return self.follow(value, kind, None, lenient, trail, leaves);
+            return self.follow(value, kind, lenient, trail, leaves);
         }
         // One of another kind no branch accepts is kept whole in the open arm, so it comes back as
         // it went in.
@@ -551,7 +540,7 @@ impl Collect<'_> {
             },
         };
         let variant = union.variants.get(position)?;
-        let mut pruned = self.follow(value, &variant.shape, None, lenient, trail, leaves)?;
+        let mut pruned = self.follow(value, &variant.shape, lenient, trail, leaves)?;
         let object = pruned.as_object_mut()?;
         match tag.style {
             // A consumed tag is always one of the listed strings, because a union that reads any
@@ -617,9 +606,8 @@ impl Collect<'_> {
             if present.is_null() && !self.keeps_null(field, contract, lenient) {
                 continue;
             }
-            let ty = contract.map(|contract| contract.ty.clone());
             let pruned = leaves.inside(field.wire.clone(), |leaves| {
-                self.through_typed(present, &field.shape, ty, lenient, leaves)
+                self.through(present, &field.shape, lenient, leaves)
             })?;
             out.insert(field.wire.clone(), pruned);
         }
@@ -632,15 +620,8 @@ impl Collect<'_> {
                 .map(|(key, member)| (key.clone(), member.clone()))
                 .collect();
             // The rest is this same object less its declared members, so it stays on this trail.
-            let Value::Object(kept) = self.follow(
-                &Value::Object(rest),
-                flattened,
-                None,
-                lenient,
-                trail,
-                leaves,
-            )?
-            else {
+            let rest = Value::Object(rest);
+            let Value::Object(kept) = self.follow(&rest, flattened, lenient, trail, leaves)? else {
                 return None;
             };
             out.extend(kept);
@@ -668,82 +649,31 @@ impl Collect<'_> {
     fn through(
         &self,
         value: &Value,
-        reference: &ShapeRef,
+        key: &ShapeKey,
         lenient: bool,
         leaves: &mut Leaves,
     ) -> Option<Value> {
-        self.through_typed(value, reference, None, lenient, leaves)
+        self.follow(value, key, lenient, &mut Trail::default(), leaves)
     }
 
-    /// [`Collect::through`], knowing the type the position became where the caller does.
-    ///
-    /// A keyed shape says which type it became itself.
-    /// An inline one does not, so the type comes from the member that holds it, which is how a
-    /// nullable nested object still reaches its struct's contract through the `Option` around it.
-    fn through_typed(
-        &self,
-        value: &Value,
-        reference: &ShapeRef,
-        ty: Option<TypeRef>,
-        lenient: bool,
-        leaves: &mut Leaves,
-    ) -> Option<Value> {
-        self.follow(value, reference, ty, lenient, &mut Trail::default(), leaves)
-    }
-
-    /// [`Collect::through_typed`], for the same value a shape that holds this reference is pruning.
+    /// [`Collect::through`], for the same value a shape that holds this reference is pruning.
     ///
     /// A key the trail already holds names a shape that reaches itself without consuming any of
     /// the value, so it declares nothing that would prune the value and keeps it whole.
     fn follow(
         &self,
         value: &Value,
-        reference: &ShapeRef,
-        ty: Option<TypeRef>,
+        key: &ShapeKey,
         lenient: bool,
         trail: &mut Trail,
         leaves: &mut Leaves,
     ) -> Option<Value> {
-        match reference {
-            ShapeRef::Key(key) => {
-                let shape = self.shapes.get(key)?;
-                let ty = self.type_of(key, lenient).or(ty);
-                trail
-                    .enter(key, |trail| {
-                        self.shaped(value, shape, ty, lenient, trail, leaves)
-                    })
-                    .unwrap_or_else(|| Some(value.clone()))
-            }
-            ShapeRef::Inline(shape) => self.shaped(value, shape, ty, lenient, trail, leaves),
-        }
-    }
-
-    /// The payload pruned under one resolved shape, whose type is `ty` where it is known.
-    fn shaped(
-        &self,
-        value: &Value,
-        shape: &Shape,
-        ty: Option<TypeRef>,
-        lenient: bool,
-        trail: &mut Trail,
-        leaves: &mut Leaves,
-    ) -> Option<Value> {
-        match shape {
-            // A struct is pruned against its contract, which the shape alone does not settle.
-            Shape::Struct(structure) => {
-                let fields = ty.as_ref().and_then(|ty| self.fields_of(ty));
-                self.prune_struct(value, structure, fields, lenient, trail, leaves)
-            }
-            // The wrapper's type holds the inner one.
-            Shape::Optional(inner) | Shape::Alias(inner) => {
-                if value.is_null() {
-                    return Some(Value::Null);
-                }
-                let inner_ty = ty.and_then(|ty| self.unwrapped(ty));
-                self.follow(value, inner, inner_ty, lenient, trail, leaves)
-            }
-            _ => self.prune(value, shape, lenient, trail, leaves),
-        }
+        let shape = self.shapes.get(key)?;
+        trail
+            .enter(key, |trail| {
+                self.prune(value, key, shape, lenient, trail, leaves)
+            })
+            .unwrap_or_else(|| Some(value.clone()))
     }
 
     /// The type a classified shape became, in the form the payload decodes into.
@@ -754,20 +684,6 @@ impl Collect<'_> {
         } else {
             ty.clone()
         })
-    }
-
-    /// The type an `Option`, a box, a presence wrapper or an alias holds.
-    fn unwrapped(&self, ty: TypeRef) -> Option<TypeRef> {
-        match ty {
-            TypeRef::Option(inner) | TypeRef::Presence(inner) | TypeRef::Boxed(inner) => {
-                Some(*inner)
-            }
-            TypeRef::Named(index) => match self.contracts.get(index)?.kind() {
-                ContractKind::Alias { target } => Some(target.clone()),
-                _ => Some(ty),
-            },
-            other => Some(other),
-        }
     }
 
     /// The frozen fields of the struct a type names, through any wrapper around it.
@@ -833,13 +749,7 @@ impl Collect<'_> {
         if !lenient {
             return true;
         }
-        match &field.shape {
-            ShapeRef::Key(key) => self
-                .shapes
-                .get(key)
-                .is_some_and(|shape| matches!(shape, Shape::Optional(_))),
-            ShapeRef::Inline(shape) => matches!(**shape, Shape::Optional(_)),
-        }
+        matches!(self.shapes.get(&field.shape), Some(Shape::Optional(_)))
     }
 
     /// Whether a frozen type reads a `null` as a value of its own.

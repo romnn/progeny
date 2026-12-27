@@ -62,14 +62,18 @@ pub(super) fn part(resolved: &ResolvedDocument, child: SchemaId, member: SchemaI
     }
 }
 
+/// Whether the union that the schema at `id` writes itself lists its subtypes.
+pub(super) fn lists_subtypes(resolved: &ResolvedDocument, id: SchemaId) -> bool {
+    Family::of(resolved, id).is_some_and(|family| family.union == id)
+}
+
 /// Whether a key is the base of a family this rule reads, read in full.
 pub(super) fn heads_family(resolved: &ResolvedDocument, key: &ShapeKey) -> bool {
-    match key.parts() {
-        [part] if !key.is_branches() && part.reading == Reading::Full => {
+    !key.is_branches()
+        && key.parts().iter().any(|part| {
             Family::of(resolved, part.id).is_some()
-        }
-        _ => false,
-    }
+                && merge::key_of(resolved, part.id).apart().as_ref() == Some(key)
+        })
 }
 
 /// Report every family a classified key reads, once, at its base's union.
@@ -101,7 +105,7 @@ pub(super) fn report<'a>(
             Diagnostic::new(
                 BreakageClass::InheritanceCycle,
                 Action::Repair,
-                addresses.address(base).child(keyword),
+                addresses.address(family.union).child(keyword),
                 format!(
                     "{listed} this schema through `allOf`, so a subtype merged with it whole would \
                      hold this `{keyword}` and be one of its own variants; each subtype is read as \
@@ -121,6 +125,9 @@ pub(super) fn report<'a>(
 
 /// A base and the subtypes its union lists, each extending it through `allOf`.
 struct Family {
+    /// The schema that writes the union: the base, or the branch of a nullable base that is not
+    /// `null`, as 3.0's `nullable: true` beside a `oneOf` becomes.
+    union: SchemaId,
     /// The keyword the base lists its subtypes under, `oneOf` or `anyOf`.
     keyword: &'static str,
     /// In the order the union lists them.
@@ -140,31 +147,54 @@ impl Family {
         let Schema::Object(object) = resolved.schema(base) else {
             return None;
         };
+        // An `additionalProperties` other than `true` refuses or types every member a subtype
+        // adds, which the merge applies only to extras no field names, so the projection would
+        // not hold the base faithfully.
+        if merge::limits_undeclared(resolved, object)
+            || object.all_of.is_some()
+            || resolved.follow(base).is_some()
+        {
+            return None;
+        }
+        // The union of a nullable base may be written in its branch that is not `null`.
+        Self::listed(resolved, base, base).or_else(|| {
+            let nullable = merge::Nullable::of(resolved, base)?;
+            Self::listed(resolved, base, nullable.other)
+        })
+    }
+
+    /// The family of `base` whose subtypes the union at `union` lists.
+    fn listed(resolved: &ResolvedDocument, base: SchemaId, union: SchemaId) -> Option<Self> {
+        let Schema::Object(object) = resolved.schema(union) else {
+            return None;
+        };
+        // What the branch of a nullable base says beside its union would be lost to its subtypes.
+        if union != base && !merge::says_only_a_union(object) {
+            return None;
+        }
         // A base that writes both keywords is two unions, which no family reading settles.
         let (keyword, branches) = match (&object.one_of, &object.any_of) {
             (Some(branches), None) => ("oneOf", branches),
             (None, Some(branches)) => ("anyOf", branches),
             _ => return None,
         };
-        // An `additionalProperties` other than `true` refuses or types every member a subtype
-        // adds, which the merge applies only to extras no field names, so the projection would
-        // not hold the base faithfully.
-        let undeclared = object
-            .additional_properties
-            .is_some_and(|rest| !matches!(resolved.schema(rest), Schema::Bool(true)));
-        if undeclared || object.all_of.is_some() || resolved.follow(base).is_some() {
-            return None;
-        }
         // A branch that is not a subtype makes the family mixed, and the merge reads it.
         let subtypes = branches
             .iter()
+            .filter(|&&branch| !merge::is_null(resolved, branch))
             .map(|&branch| {
                 let id = reference(resolved, branch)?;
+                // A nullable subtype writes its `allOf` in the branch that is not `null`.
+                let id = merge::Nullable::of(resolved, id).map_or(id, |nullable| nullable.other);
                 let site = extends(resolved, id, base)?;
                 Some(Subtype { id, site })
             })
             .collect::<Option<Vec<_>>>()?;
-        (!subtypes.is_empty()).then_some(Self { keyword, subtypes })
+        (!subtypes.is_empty()).then_some(Self {
+            union,
+            keyword,
+            subtypes,
+        })
     }
 }
 
@@ -214,8 +244,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::diag::{Action, BreakageClass, Diagnostic};
-    use crate::shape::tests::{shape_of, shapes_of, with_schemas};
-    use crate::shape::{Shape, ShapeRef, Shapes, TagStyle, Union};
+    use crate::shape::tests::{payload_of, shape_of, shapes_of, with_schemas};
+    use crate::shape::{Shape, Shapes, TagStyle, Union};
 
     /// A subtype of `Base` adding the member `own`.
     fn subtype(own: &str) -> Value {
@@ -268,9 +298,10 @@ mod tests {
         union
             .variants
             .iter()
-            .map(|variant| match &variant.shape {
-                ShapeRef::Key(key) => shapes.get(key).ok_or_eyre("every variant is classified"),
-                ShapeRef::Inline(_) => eyre::bail!("a subtype is a schema of its own"),
+            .map(|variant| {
+                shapes
+                    .get(&variant.shape)
+                    .ok_or_eyre("every variant is classified")
             })
             .collect()
     }
@@ -371,9 +402,7 @@ mod tests {
         let Shape::Struct(sighting) = shape_of(&shapes, "Sighting")? else {
             eyre::bail!("`Sighting` is a struct");
         };
-        let ShapeRef::Key(seen) = &sighting.fields[0].shape else {
-            eyre::bail!("the member is a named union");
-        };
+        let seen = &sighting.fields[0].shape;
         let seen = tagged(shapes.get(seen).ok_or_eyre("the union is classified")?)?;
         assert_eq!(
             seen.tag.as_ref().map(|tag| tag.property.as_str()),
@@ -393,6 +422,84 @@ mod tests {
         );
     }
 
+    /// A nullable base is an `Option` of the union of its subtypes, which are structs of their own.
+    #[test_util::test]
+    fn a_nullable_base_heads_its_family() {
+        let mut document = with_schemas(json!({
+            "Base": {
+                "nullable": true,
+                "required": ["kind"],
+                "properties": {"kind": {"type": "string"}, "name": {"type": "string"}},
+                "discriminator": {"propertyName": "kind"},
+                "oneOf": [
+                    {"$ref": "#/components/schemas/Cat"},
+                    {"$ref": "#/components/schemas/Dog"},
+                ],
+            },
+            "Cat": subtype("lives"),
+            "Dog": subtype("pack"),
+        }));
+        document["openapi"] = json!("3.0.3");
+        let (shapes, diagnostics) = shapes_of(document)?;
+        let union = tagged(payload_of(&shapes, "Base")?)?;
+        let tags: Vec<Option<&str>> = union.variants.iter().map(|v| v.tag.as_deref()).collect();
+        assert_eq!(tags, [Some("Cat"), Some("Dog")]);
+        assert_eq!(fields(shape_of(&shapes, "Cat")?)?, ["lives", "name"]);
+        assert_eq!(fields(shape_of(&shapes, "Dog")?)?, ["name", "pack"]);
+        assert_eq!(families(&diagnostics).len(), 1, "{diagnostics:#?}");
+    }
+
+    /// A `null` beside the subtypes, or a nullable subtype, makes the base nullable and leaves the
+    /// family as it is.
+    #[test_util::test]
+    fn a_family_with_a_null_among_its_subtypes_is_nullable() {
+        let cat = subtype("lives");
+        let mut listed = cat.clone();
+        listed["type"] = json!(["object", "null"]);
+        let wrapped = json!({"anyOf": [cat, {"type": "null"}]});
+        for (cat, null) in [
+            (cat, Some(json!({"type": "null"}))),
+            (listed, None),
+            (wrapped, None),
+        ] {
+            let mut branches = vec![
+                json!({"$ref": "#/components/schemas/Cat"}),
+                json!({"$ref": "#/components/schemas/Dog"}),
+            ];
+            branches.extend(null);
+            let (shapes, _) = shapes_of(with_schemas(json!({
+                "Base": {
+                    "required": ["kind"],
+                    "properties": {"kind": {"type": "string"}, "name": {"type": "string"}},
+                    "discriminator": {"propertyName": "kind"},
+                    "oneOf": branches,
+                },
+                "Cat": cat,
+                "Dog": subtype("pack"),
+            })))?;
+            let union = tagged(payload_of(&shapes, "Base")?)?;
+            let tags: Vec<_> = union.variants.iter().map(|v| v.tag.as_deref()).collect();
+            assert_eq!(tags, [Some("Cat"), Some("Dog")], "{cat}");
+            let cat = shapes.payload(&union.variants[0].shape);
+            let cat = shapes.get(cat).ok_or_eyre("`Cat` is classified")?;
+            assert_eq!(fields(cat)?, ["lives", "name"]);
+        }
+    }
+
+    /// A `null` beside the only subtype is no reason to read the base as that subtype.
+    #[test_util::test]
+    fn a_family_of_one_and_a_null_is_nullable() {
+        let mut base = base("oneOf", true);
+        base["oneOf"] = json!([{"$ref": "#/components/schemas/Child"}, {"type": "null"}]);
+        let (shapes, _) = shapes_of(with_schemas(json!({
+            "Base": base,
+            "Child": subtype("endpoint"),
+        })))?;
+        let union = tagged(payload_of(&shapes, "Base")?)?;
+        let tags: Vec<_> = union.variants.iter().map(|v| v.tag.as_deref()).collect();
+        assert_eq!(tags, [Some("child")]);
+    }
+
     /// A base listing its one subtype without a tag is an alias of that subtype, which is a struct.
     #[test_util::test]
     fn an_undiscriminated_family_of_one_is_an_alias_of_its_subtype() {
@@ -402,7 +509,7 @@ mod tests {
         })))?;
         let child = shape_of(&shapes, "Child")?;
         assert_eq!(fields(child)?, ["endpoint", "kind", "name"]);
-        let Shape::Alias(ShapeRef::Key(target)) = shape_of(&shapes, "Base")? else {
+        let Shape::Alias(target) = shape_of(&shapes, "Base")? else {
             eyre::bail!("the base is an alias");
         };
         assert_eq!(shapes.get(target), Some(child));

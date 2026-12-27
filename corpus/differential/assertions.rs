@@ -631,8 +631,8 @@ fn a_null_in_a_required_member_typed_through_an_alias_round_trips() {
     }
     // The holder is twinned, so its read form is a type of its own rather than a re-export.
     let _: derived::types::read::MaybeHolder = derived::types::MaybeHolder {
-        a: None,
-        b: None,
+        a: (),
+        b: (),
         c: None,
         label: "x".to_owned(),
     }

@@ -27,7 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::classify::FLATTEN_DEPTH;
-use super::{RootKind, Shape, ShapeKey, ShapeRef, Shapes, Struct, TagStyle, Union};
+use super::{RootKind, Shape, ShapeKey, Shapes, Struct, TagStyle, Union};
 use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, JsonPointer};
 use crate::resolve::ResolvedDocument;
 
@@ -181,8 +181,7 @@ pub(super) fn apply(
         if let Some(tag) = settled.tag.as_mut() {
             tag.style = TagStyle::Carried;
         }
-        let settled = with_union(shape, settled);
-        shapes.replace(&union_key, settled);
+        shapes.replace(&union_key, Shape::Union(settled));
     }
     for (variant, property) in outcome.strip {
         shapes.strip_property(&variant, &property);
@@ -256,20 +255,8 @@ fn evaluate(
         let named: Vec<(ShapeKey, Option<String>)> = union
             .variants
             .iter()
-            .filter_map(|variant| match &variant.shape {
-                ShapeRef::Key(key) => Some((key.clone(), variant.tag.clone())),
-                ShapeRef::Inline(_) => None,
-            })
+            .map(|variant| (variant.shape.clone(), variant.tag.clone()))
             .collect();
-        if named.len() != union.variants.len() {
-            round.modes.insert(union_key.clone(), Mode::Demoted);
-            round.demoted.push((
-                union_key.clone(),
-                "one of its variants is written inline rather than as a schema of its own"
-                    .to_owned(),
-            ));
-            continue;
-        }
 
         // A struct this union is flattened into reads its own fields first.
         if above
@@ -346,27 +333,11 @@ fn proposals(shapes: &Shapes) -> Vec<(ShapeKey, String)> {
         .collect()
 }
 
-/// The union with a tag that a shape is, or that the `Option` it is holds.
-///
-/// A `null` among a union's branches makes it an `Option` of the union, and a `type` that admits
-/// `null` beside them may wrap that again, so every `Option` written inline is looked through.
-/// The union is settled like one that is a shape of its own.
+/// The union with a tag that a shape is.
 fn tagged_union(shape: &Shape) -> Option<&Union> {
     match shape {
         Shape::Union(union) => union.tag.is_some().then_some(union),
-        Shape::Optional(ShapeRef::Inline(inner)) => tagged_union(inner),
         _ => None,
-    }
-}
-
-/// `shape` with what its `Option`s hold replaced by `union`: the union [`tagged_union`] found in
-/// it, or the arbitrary JSON a union [`super::admit`] types was classified as.
-pub(super) fn with_union(shape: &Shape, union: Union) -> Shape {
-    match shape {
-        Shape::Optional(ShapeRef::Inline(inner)) => {
-            Shape::Optional(ShapeRef::Inline(Box::new(with_union(inner, union))))
-        }
-        _ => Shape::Union(union),
     }
 }
 
@@ -528,20 +499,11 @@ fn carried_shortfall(
 fn read_above(shapes: &Shapes) -> BTreeMap<ShapeKey, BTreeSet<String>> {
     let mut above = BTreeMap::new();
     for key in shapes.keys() {
-        if let Some(structure) = shapes.get(key).and_then(struct_of) {
+        if let Some(Shape::Struct(structure)) = shapes.get(key) {
             read_below(shapes, structure, &BTreeSet::new(), &mut above, 0);
         }
     }
     above
-}
-
-/// The struct a shape is, nullable or not.
-fn struct_of(shape: &Shape) -> Option<&Struct> {
-    match shape {
-        Shape::Struct(structure) => Some(structure),
-        Shape::Optional(ShapeRef::Inline(inner)) => struct_of(inner),
-        _ => None,
-    }
 }
 
 /// [`read_above`] for the union flattened into `structure`, beneath structs that read `outer`, and
@@ -553,7 +515,7 @@ fn read_below(
     above: &mut BTreeMap<ShapeKey, BTreeSet<String>>,
     depth: usize,
 ) {
-    let Some(ShapeRef::Key(flattened)) = &structure.flattened else {
+    let Some(flattened) = &structure.flattened else {
         return;
     };
     if depth > FLATTEN_DEPTH {
@@ -568,9 +530,7 @@ fn read_below(
     known.extend(names.iter().cloned());
     if let Some(Shape::Union(union)) = shapes.get(flattened) {
         for variant in &union.variants {
-            if let ShapeRef::Key(key) = &variant.shape
-                && let Some(Shape::Struct(inner)) = shapes.get(key)
-            {
+            if let Some(Shape::Struct(inner)) = shapes.get(&variant.shape) {
                 read_below(shapes, inner, &names, above, depth + 1);
             }
         }
@@ -590,7 +550,7 @@ fn flattened_reads(
     let Some(Shape::Struct(structure)) = shapes.get(variant) else {
         return false;
     };
-    let Some(ShapeRef::Key(flattened)) = &structure.flattened else {
+    let Some(flattened) = &structure.flattened else {
         return false;
     };
     if !seen.insert(flattened.clone()) {
@@ -602,12 +562,9 @@ fn flattened_reads(
                 .tag
                 .as_ref()
                 .is_some_and(|tag| tag.property == property)
-                || union.variants.iter().any(|branch| match &branch.shape {
-                    ShapeRef::Key(branch) => {
-                        declares(shapes, branch, property)
-                            || flattened_reads(shapes, branch, property, seen)
-                    }
-                    ShapeRef::Inline(_) => false,
+                || union.variants.iter().any(|branch| {
+                    declares(shapes, &branch.shape, property)
+                        || flattened_reads(shapes, &branch.shape, property, seen)
                 })
         }
         Some(Shape::Keyed(keyed)) => keyed.variants.iter().any(|branch| branch.name == property),
@@ -631,25 +588,24 @@ fn declares(shapes: &Shapes, variant: &ShapeKey, property: &str) -> bool {
 /// of value constrains the tag no further, so it passes as [`Shape::Any`] does.
 ///
 /// Each key followed is added to `reads`, because the answer turns on what each of them is.
-fn tag_shaped(shapes: &Shapes, reference: &ShapeRef, reads: &mut BTreeSet<ShapeKey>) -> bool {
-    let mut reference = reference;
+fn tag_shaped<'a>(
+    shapes: &'a Shapes,
+    mut key: &'a ShapeKey,
+    reads: &mut BTreeSet<ShapeKey>,
+) -> bool {
     let mut followed = BTreeSet::new();
     loop {
-        let shape = match reference {
-            ShapeRef::Key(key) if !followed.insert(key) => return true,
-            ShapeRef::Key(key) => {
-                reads.insert(key.clone());
-                shapes.get(key)
-            }
-            ShapeRef::Inline(shape) => Some(&**shape),
-        };
-        match shape {
+        if !followed.insert(key) {
+            return true;
+        }
+        reads.insert(key.clone());
+        match shapes.get(key) {
             Some(Shape::Scalar(super::Scalar::String) | Shape::StringEnum(_) | Shape::Any) => {
                 return true;
             }
             // A nullable tag is still a string tag; the null is the document being loose, not a
             // different kind of value.
-            Some(Shape::Optional(inner) | Shape::Alias(inner)) => reference = inner,
+            Some(Shape::Optional(inner) | Shape::Alias(inner)) => key = inner,
             _ => return false,
         }
     }
@@ -676,21 +632,25 @@ fn tag_shaped(shapes: &Shapes, reference: &ShapeRef, reads: &mut BTreeSet<ShapeK
 /// union whose variants the document bothered to declare under `components`. Anything an operation
 /// really does reference is reached through that operation and carries a `Position` root there, so
 /// nothing on the wire is lost by ignoring the declaration.
+///
+/// What a nullable schema is apart from `null` is on the wire where the schema is, so the two are
+/// used together, and the `Option` between them is no use of its own.
 fn borrowed_outside_tagged_unions(shapes: &Shapes) -> BTreeSet<ShapeKey> {
     let mut borrowed = BTreeSet::new();
+    let mut borrow = |key: &ShapeKey| {
+        borrowed.insert(shapes.payload(key).clone());
+    };
     for (_, shape) in shapes.entries() {
         // A tagged union has no children but its variant edges, so exempting the shape exempts
         // exactly those.
-        if tagged_union(shape).is_some() {
+        if tagged_union(shape).is_some() || matches!(shape, Shape::Optional(_)) {
             continue;
         }
-        for key in super::child_keys(shape) {
-            borrowed.insert(key);
-        }
+        super::child_keys(shape).iter().for_each(&mut borrow);
     }
     for root in shapes.roots() {
         if root.kind == RootKind::Position {
-            borrowed.insert(root.key.clone());
+            borrow(&root.key);
         }
     }
     borrowed

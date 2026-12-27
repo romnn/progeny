@@ -401,9 +401,8 @@ mod tests {
         }
     }
 
-    /// A recursive alias of a nullable list becomes a newtype, which spells no `Option`, so both
-    /// forms name one around it: the read form for the `null`, the other for an absent member too.
-    /// Any other alias of an `Option` is one in both, so the forms convert member by member.
+    /// A required nullable member of one direction is one `Option` in both forms, for the `null` in
+    /// the read form and for an absent member too in the other, so they convert member by member.
     #[test_util::test]
     fn a_nullable_member_of_one_direction_is_an_option_in_both_forms() {
         let schemas = json!({
@@ -428,8 +427,8 @@ mod tests {
             };
             let types: Vec<&TypeRef> = fields.iter().map(|field| &field.ty).collect();
             assert!(
-                matches!(types.as_slice(), [TypeRef::Option(inner), TypeRef::Named(_), ..]
-                    if matches!(inner.as_ref(), TypeRef::Named(_))),
+                matches!(types.as_slice(), [TypeRef::Option(chain), TypeRef::Option(name), ..]
+                    if matches!((chain.as_ref(), name.as_ref()), (TypeRef::Named(_), TypeRef::Named(_)))),
                 "{types:?}"
             );
         }

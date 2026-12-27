@@ -26,8 +26,7 @@ use crate::schema::cycles::Sccs;
 
 /// Retype every type on a cycle of non-consuming steps, and report each cycle once.
 ///
-/// Each member keeps its name and origin and becomes an alias of what its cycle's [`CycleKind`]
-/// says.
+/// Each member keeps its name and origin and becomes an alias of arbitrary JSON.
 /// It runs after twinning, which is sound because both halves of a twin hold the same kind of
 /// contract, and every member of a cycle reaches every other, so twinning takes all of a cycle or
 /// none of it: a cycle's read twins form a cycle of their own, retyped the same way and reported
@@ -39,7 +38,7 @@ pub(super) fn normalize(types: &mut [Provisional], ctx: &mut Ctx) {
             continue;
         };
         for ty in replayed(&contract.kind) {
-            if let Some(Forwarded { to, .. }) = forwarded(ty) {
+            if let Some(to) = forwarded(ty) {
                 edges.push((from, to.raw()));
             }
         }
@@ -59,7 +58,7 @@ pub(super) fn normalize(types: &mut [Provisional], ctx: &mut Ctx) {
         for &index in &cycle {
             if let Some(contract) = types.get_mut(index) {
                 contract.kind = ContractKind::Alias {
-                    target: kind.target(),
+                    target: TypeRef::Value,
                 };
             }
         }
@@ -84,7 +83,7 @@ pub(super) fn normalize(types: &mut [Provisional], ctx: &mut Ctx) {
             continue;
         };
         ctx.report(
-            Diagnostic::new(kind.class(), kind.action(), first.origin.clone(), detail)
+            Diagnostic::new(kind.class(), Action::Degrade, first.origin.clone(), detail)
                 .with_related(rest.iter().map(|contract| contract.origin.clone())),
         );
     }
@@ -117,26 +116,12 @@ fn replayed(kind: &ContractKind) -> Vec<&TypeRef> {
     }
 }
 
-/// The type a position hands its whole value to, through wrappers alone.
-struct Forwarded {
-    to: TypeIndex,
-    /// Whether an `Option` or a `Presence` on the way reads `null` without forwarding it.
-    through_null: bool,
-}
-
-/// The type `ty` hands its whole value to, if it hands it to one.
-fn forwarded(ty: &TypeRef) -> Option<Forwarded> {
+/// The type `ty` hands its whole value to through wrappers alone, if it hands it to one.
+fn forwarded(ty: &TypeRef) -> Option<TypeIndex> {
     match ty {
-        TypeRef::Named(to) => Some(Forwarded {
-            to: *to,
-            through_null: false,
-        }),
-        TypeRef::Boxed(inner) => forwarded(inner),
-        TypeRef::Option(inner) | TypeRef::Presence(inner) => {
-            forwarded(inner).map(|found| Forwarded {
-                through_null: true,
-                ..found
-            })
+        TypeRef::Named(to) => Some(*to),
+        TypeRef::Boxed(inner) | TypeRef::Option(inner) | TypeRef::Presence(inner) => {
+            forwarded(inner)
         }
         _ => None,
     }
@@ -150,11 +135,6 @@ enum CycleKind {
     /// Nothing on the cycle is a member, an element or a `null`, so it describes no finite value;
     /// two single-branch `oneOf`s naming each other are the usual spelling.
     Nonproductive,
-    /// Wrappers alone, some of them optional, typed as `()`.
-    ///
-    /// `null` is the one finite value, as in `A(Option<Box<A>>)`, and `()` reads and writes
-    /// exactly that.
-    NullOnly,
     /// Through a union, typed as `serde_json::Value`.
     ///
     /// The cycle's other alternatives and the union's open arm are finite values, and arbitrary
@@ -168,42 +148,24 @@ enum CycleKind {
 
 impl CycleKind {
     fn of(types: &[Provisional], cycle: &[usize]) -> Self {
-        let mut through_null = false;
-        for contract in cycle.iter().filter_map(|&index| types.get(index)) {
-            // A wrapper on a cycle forwards to the next member, its only step.
-            let (ContractKind::Alias { target: inner } | ContractKind::Newtype { inner }) =
-                &contract.kind
-            else {
-                return Self::Replaying;
-            };
-            through_null |= forwarded(inner).is_some_and(|found| found.through_null);
-        }
-        if through_null {
-            Self::NullOnly
-        } else {
+        let mut contracts = cycle.iter().filter_map(|&index| types.get(index));
+        let wrappers = contracts.all(|contract| {
+            matches!(
+                contract.kind,
+                ContractKind::Alias { .. } | ContractKind::Newtype { .. }
+            )
+        });
+        if wrappers {
             Self::Nonproductive
-        }
-    }
-
-    fn target(self) -> TypeRef {
-        match self {
-            Self::Nonproductive | Self::Replaying => TypeRef::Value,
-            Self::NullOnly => TypeRef::Unit,
+        } else {
+            Self::Replaying
         }
     }
 
     fn class(self) -> BreakageClass {
         match self {
             Self::Nonproductive => BreakageClass::NonproductiveCycle,
-            Self::NullOnly | Self::Replaying => BreakageClass::NonConsumingCycle,
-        }
-    }
-
-    /// `()` holds exactly the values the cycle describes, so typing it so loses nothing.
-    fn action(self) -> Action {
-        match self {
-            Self::Nonproductive | Self::Replaying => Action::Degrade,
-            Self::NullOnly => Action::Repair,
+            Self::Replaying => BreakageClass::NonConsumingCycle,
         }
     }
 
@@ -219,17 +181,6 @@ impl CycleKind {
                 "{} and {last} lower to aliases and wrappers of one another that never reach a \
                  member, an element or a `null`, so no finite value is any of them; typed each \
                  as `serde_json::Value`",
-                init.join(", ")
-            ),
-            (Self::NullOnly, [only]) => format!(
-                "{only} lowers to wrappers of itself whose only way out is `null`, so a decoder \
-                 handed any other value would read it again forever; typed it as `()`, which \
-                 reads and writes `null`, its one finite value"
-            ),
-            (Self::NullOnly, [init @ .., last]) => format!(
-                "{} and {last} lower to wrappers of one another whose only way out is `null`, so \
-                 a decoder handed any other value would read it again forever; typed each as \
-                 `()`, which reads and writes `null`, their one finite value",
                 init.join(", ")
             ),
             (Self::Replaying, [only]) => format!(
@@ -444,101 +395,33 @@ mod tests {
         ));
     }
 
-    /// A wrapper around itself whose only way out is `null` has `null` as its one finite value,
-    /// so it becomes `()`, which refuses every other value instead of reading it again forever.
-    /// The struct holding it keeps its member.
+    /// A wrapper around itself or another one whose only way out is `null` admits `null` alone, so it
+    /// is `()`, which no decoder goes round in, and there is nothing to report.
     #[test_util::test]
-    fn a_wrapper_whose_only_way_out_is_null_is_typed_as_null() {
+    fn wrappers_whose_only_way_out_is_null_are_null() {
         let (contracts, cycles) = cycles_of(json!({
             "Maybe": {"oneOf": [{"$ref": "#/components/schemas/Maybe"}, {"type": "null"}]},
-            "Holder": {"type": "object", "required": ["a"], "properties": {
-                "a": {"$ref": "#/components/schemas/Maybe"},
-            }},
-        }))?;
-        assert_eq!(
-            named(&contracts, "Maybe")?.kind(),
-            &ContractKind::Alias {
-                target: TypeRef::Unit
-            }
-        );
-        assert!(matches!(
-            named(&contracts, "Holder")?.kind(),
-            ContractKind::Struct { fields } if fields.len() == 1
-        ));
-        // Reported as a repair: `()` holds exactly the values the schema describes
-        let [cycle] = cycles.as_slice() else {
-            eyre::bail!("one cycle is one record: {cycles:#?}");
-        };
-        assert_eq!(cycle.class(), BreakageClass::NonConsumingCycle);
-        assert_eq!(cycle.action(), Action::Repair);
-        assert_eq!(cycle.location().to_string(), "/components/schemas/Maybe");
-        assert!(cycle.related().is_empty(), "{cycle:#?}");
-        assert!(
-            cycle.detail().contains("typed it as `()`"),
-            "{}",
-            cycle.detail()
-        );
-    }
-
-    /// Two wrappers of one another with a `null` between them are one cycle, typed and reported
-    /// together.
-    #[test_util::test]
-    fn wrappers_of_one_another_whose_only_way_out_is_null_are_typed_as_null_together() {
-        let (contracts, cycles) = cycles_of(json!({
             "A": {"oneOf": [{"$ref": "#/components/schemas/B"}, {"type": "null"}]},
             "B": {"oneOf": [{"$ref": "#/components/schemas/A"}]},
-        }))?;
-        for name in ["A", "B"] {
-            assert_eq!(
-                named(&contracts, name)?.kind(),
-                &ContractKind::Alias {
-                    target: TypeRef::Unit
-                },
-                "{name}"
-            );
-        }
-        let [cycle] = cycles.as_slice() else {
-            eyre::bail!("one cycle is one record: {cycles:#?}");
-        };
-        assert_eq!(cycle.class(), BreakageClass::NonConsumingCycle);
-        assert_eq!(cycle.location().to_string(), "/components/schemas/A");
-        let related: Vec<String> = cycle.related().iter().map(ToString::to_string).collect();
-        assert_eq!(related, ["/components/schemas/B"]);
-        assert!(cycle.detail().contains("`A` and `B`"), "{}", cycle.detail());
-    }
-
-    /// A required member typed through an alias by a wrapper that holds `null` is nullable, as
-    /// one typed by the wrapper itself is, and keeps an `Option` to read it in when the cycle it
-    /// names becomes `()`.
-    #[test_util::test]
-    fn a_required_member_behind_an_alias_of_a_null_only_cycle_reads_null_in_an_option() {
-        let (contracts, _) = cycles_of(json!({
-            "Maybe": {"oneOf": [{"$ref": "#/components/schemas/Maybe"}, {"type": "null"}]},
-            "Via": {"oneOf": [{"$ref": "#/components/schemas/Maybe"}]},
-            "Loop": {"oneOf": [{"$ref": "#/components/schemas/LoopOpt"}]},
-            "LoopOpt": {"oneOf": [{"$ref": "#/components/schemas/Loop"}, {"type": "null"}]},
-            "Holder": {"type": "object", "required": ["via", "loop"], "properties": {
-                "via": {"$ref": "#/components/schemas/Via"},
-                "loop": {"$ref": "#/components/schemas/Loop"},
+            "Holder": {"type": "object", "required": ["a", "maybe"], "properties": {
+                "a": {"$ref": "#/components/schemas/A"},
+                "maybe": {"$ref": "#/components/schemas/Maybe"},
             }},
         }))?;
+        assert!(cycles.is_empty(), "{cycles:#?}");
+        // `A` and `B` are one type, because `A` only says "`B`, or `null`".
+        for name in ["Maybe", "B"] {
+            let null = ContractKind::Alias {
+                target: TypeRef::Unit,
+            };
+            assert_eq!(named(&contracts, name)?.kind(), &null, "{name}");
+        }
         let ContractKind::Struct { fields } = named(&contracts, "Holder")?.kind() else {
             eyre::bail!("`Holder` is a struct");
         };
-        // Both members say they may be `null`, so a read form keeps the `null` they hold
         for field in fields {
-            assert_eq!(field.presence, Presence::Nullable, "{}", field.wire_name);
+            assert_eq!(field.presence, Presence::Required, "{}", field.wire_name);
         }
-        // `Via` names `Option<Maybe>`; `Loop` became `()`, so its member wraps it again
-        let loop_member = fields
-            .iter()
-            .find(|field| field.wire_name == "loop")
-            .ok_or_else(|| eyre::eyre!("the `loop` member"))?;
-        assert!(
-            matches!(&loop_member.ty, TypeRef::Option(inner) if matches!(**inner, TypeRef::Named(_))),
-            "{:?}",
-            loop_member.ty
-        );
     }
 
     /// A `default` on a member typed by a null-only cycle is judged as the `()` it became: a
