@@ -10,8 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::dedup::references_mut;
 use super::lower::Provisional;
 use super::{
-    ContractKind, Contracts, DeserStrategy, Form, Format, Presence, SkipRule, TypeContract,
-    TypeIndex, TypeRef,
+    ContractKind, Contracts, DeserStrategy, Form, Format, TypeContract, TypeIndex, TypeRef,
 };
 use crate::config::{Config, Derive, MapKind, SerdeImpl, UnknownFields};
 use crate::diag::{Action, BreakageClass, Ctx, Diagnostic, RejectError, RejectKind};
@@ -64,7 +63,6 @@ pub(super) fn run(
     promote_recursive_aliases(&mut types);
     box_enum_payloads(&mut types);
     break_cycles(&mut types);
-    reopen_nullable_members(&mut types);
 
     let mut extensions = super::select::run(&types, config)?;
     let mut derives = asked_derives(&types, config, multipart, ctx)?;
@@ -313,62 +311,6 @@ fn decide(
             ContractKind::CarriedTagEnum { .. } => DeserStrategy::HandWrittenCarriedTag,
         },
     }
-}
-
-/// Give an `Option` to every nullable member whose type does not spell one.
-///
-/// A required member that may be `null` is read and written as an `Option`, `None` for the
-/// `null`, and is kept as it is in a read form rather than made optional.
-/// One that is required in the other direction only is an `Option` as well, `None` for both.
-/// Lowering spells its type as the nullable shape it names, which is an `Option` itself or an
-/// alias of one; two passes can take that `Option` away afterwards.
-/// A cycle of wrappers whose only way out is `null` becomes `()`, and a recursive alias becomes a
-/// newtype around its `Option`.
-/// Both still read `null`, but not as the `Option` a nullable member is read into, so the member
-/// names an `Option` of its type instead, which reads and writes the same `null`.
-/// It runs once every pass that retypes a contract has, so it judges the types as rendered, and
-/// on both halves of a twin alike, so the conversion between them stays a field-by-field one.
-fn reopen_nullable_members(types: &mut [Provisional]) {
-    let mut closed = Vec::new();
-    for (owner, contract) in types.iter().enumerate() {
-        let ContractKind::Struct { fields } = &contract.kind else {
-            continue;
-        };
-        for (position, field) in fields.iter().enumerate() {
-            let an_option = match field.presence {
-                Presence::Nullable => true,
-                Presence::OptionalNullable => field.skip_serializing_if == SkipRule::WhenNone,
-                Presence::Required | Presence::Optional => false,
-            };
-            if an_option && !matches!(unaliased(types, &field.ty), TypeRef::Option(_)) {
-                closed.push((owner, position));
-            }
-        }
-    }
-    for (owner, position) in closed {
-        if let Some(Provisional {
-            kind: ContractKind::Struct { fields },
-            ..
-        }) = types.get_mut(owner)
-            && let Some(field) = fields.get_mut(position)
-        {
-            field.ty = TypeRef::Option(Box::new(std::mem::replace(&mut field.ty, TypeRef::Unit)));
-        }
-    }
-}
-
-/// The type a reference spells once every alias it names is replaced by what it names.
-fn unaliased<'a>(types: &'a [Provisional], ty: &'a TypeRef) -> &'a TypeRef {
-    let mut current = ty;
-    let mut followed = BTreeSet::new();
-    while let TypeRef::Named(index) = current
-        && followed.insert(*index)
-        && let Some(ContractKind::Alias { target }) =
-            types.get(index.index()).map(|contract| &contract.kind)
-    {
-        current = target;
-    }
-    current
 }
 
 /// A type alias cannot be recursive at all in Rust — not even through a `Vec`, which would be fine
@@ -694,7 +636,7 @@ mod tests {
     };
 
     /// A required member typed by an alias of a nullable list of itself is nullable, and the
-    /// alias is recursive, so it becomes a newtype around its `Option`.
+    /// alias is recursive, so the list becomes a newtype.
     /// The member names an `Option` of the newtype, which is what a nullable member is read
     /// into, and its read twin keeps it so.
     #[test_util::test]

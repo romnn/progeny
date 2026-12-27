@@ -30,7 +30,7 @@ use crate::resolve::ResolvedDocument;
 use crate::schema::Schema;
 use crate::schema::cycles::Sccs;
 use crate::shape::{
-    Docs, Extra, Fit, Format, Required, Scalar, Shape, ShapeKey, ShapeRef, Shapes, TagStyle, Union,
+    Docs, Extra, Fit, Format, Required, Scalar, Shape, ShapeKey, Shapes, TagStyle, Union,
 };
 
 /// One property whose directional distinction was collapsed onto the single shared type.
@@ -111,6 +111,10 @@ pub(super) fn run(
         types: Vec::new(),
         hints: BTreeMap::new(),
         sites: BTreeMap::new(),
+        beside_null: shapes
+            .beside_null()
+            .map(|id| resolved.schemas().address(id).to_string())
+            .collect(),
         by_address: BTreeMap::new(),
         components: BTreeMap::new(),
         needs_name: BTreeSet::new(),
@@ -120,14 +124,27 @@ pub(super) fn run(
         shared_titles: BTreeSet::new(),
     };
 
-    for root in shapes.roots() {
+    // A position names what its schema is apart from `null`, which is the type that needs a name.
+    // The first position names it, except that the component it is written in comes before one that
+    // refers to it.
+    let mut naming: Vec<_> = shapes.roots().iter().collect();
+    naming.sort_by_key(|root| match root.kind {
+        crate::shape::RootKind::Component => {
+            let written = shapes.address(shapes.payload(&root.key));
+            let inside = written.is_some_and(|at| at.tokens().starts_with(root.site.tokens()));
+            u8::from(!inside)
+        }
+        _ => 2,
+    });
+    for root in naming {
+        let named = shapes.payload(&root.key);
         lower
             .hints
-            .entry(root.key.clone())
+            .entry(named.clone())
             .or_insert_with(|| root.hint.clone());
         lower
             .sites
-            .entry(root.key.clone())
+            .entry(named.clone())
             .or_insert_with(|| root.site.clone());
         lower
             .by_address
@@ -138,7 +155,7 @@ pub(super) fn run(
         {
             lower
                 .components
-                .entry(root.key.clone())
+                .entry(named.clone())
                 .or_insert_with(|| name.clone());
         }
     }
@@ -214,7 +231,7 @@ fn shared_titles(
         if components.contains_key(key) || shapes.get(key).is_none() {
             continue;
         }
-        let Some(title) = usable_title(resolved, key) else {
+        let Some(title) = usable_title(resolved, shapes, key) else {
             continue;
         };
         let name = RustIdent::type_name(&[title]);
@@ -229,8 +246,8 @@ fn shared_titles(
 ///
 /// A type name starts with a capital: `UrlUserInput` names a type, where `Cache Control` is prose
 /// and `int64` labels a branch.
-fn usable_title(resolved: &ResolvedDocument, key: &ShapeKey) -> Option<String> {
-    let title = crate::shape::docs_of(resolved, key).title?;
+fn usable_title(resolved: &ResolvedDocument, shapes: &Shapes, key: &ShapeKey) -> Option<String> {
+    let title = shapes.docs(resolved, key).title?;
     let title = title.trim();
     let identifier = title.starts_with(|character: char| character.is_ascii_uppercase())
         && title
@@ -253,18 +270,15 @@ fn usable_title(resolved: &ResolvedDocument, key: &ShapeKey) -> Option<String> {
 fn names_needed(shapes: &Shapes, components: &BTreeMap<ShapeKey, String>) -> BTreeSet<ShapeKey> {
     let mut needed: BTreeSet<ShapeKey> = shapes
         .keys()
-        .filter(|key| {
-            // The wrappers come off before the test: `Optional(Inline(Struct))` is an `Option`
-            // *of a struct*, and it is the struct that has no anonymous form. Testing the
-            // unpeeled shape sent every inline nullable struct, string enum, and union to
-            // `inline()`, which can only answer `serde_json::Value` for them — silently.
-            components.contains_key(*key)
-                || shapes.get(key).is_some_and(|shape| nameable(peel(shape).1))
-        })
+        .filter(|key| components.contains_key(*key) || shapes.get(key).is_some_and(nameable))
         .cloned()
         .collect();
 
-    let anonymous: Vec<&ShapeKey> = shapes.keys().filter(|key| !needed.contains(*key)).collect();
+    // A nullable key is an `Option` of its payload, so a cycle through it names the payload alone.
+    let anonymous: Vec<&ShapeKey> = shapes
+        .keys()
+        .filter(|key| !needed.contains(*key) && shapes.payload(key) == *key)
+        .collect();
     let numbered: BTreeMap<&ShapeKey, u32> = anonymous
         .iter()
         .enumerate()
@@ -277,7 +291,7 @@ fn names_needed(shapes: &Shapes, components: &BTreeMap<ShapeKey, String>) -> BTr
             continue;
         };
         for child in crate::shape::child_keys(shape) {
-            if let Some(&to) = numbered.get(&child) {
+            if let Some(&to) = numbered.get(shapes.payload(&child)) {
                 edges.push((from, to));
             }
         }
@@ -306,6 +320,8 @@ struct Lower<'a> {
     hints: BTreeMap<ShapeKey, Vec<String>>,
     /// Where the root that gave each name wrote its schema.
     sites: BTreeMap<ShapeKey, JsonPointer>,
+    /// Where the schemas are that `null` stands beside, a step that no name mentions.
+    beside_null: BTreeSet<String>,
     /// The same, by the address of the root, for naming the shapes inside it.
     by_address: BTreeMap<String, Vec<String>>,
     /// The name `components.schemas` gives a key.
@@ -322,12 +338,6 @@ struct Lower<'a> {
     shared_titles: BTreeSet<RustIdent>,
 }
 
-/// A wrapper peeled off a shape before its core is named.
-#[derive(Clone, Copy)]
-enum Wrap {
-    Option,
-}
-
 impl Lower<'_> {
     /// The type a key lowers to, creating one if this is the first time it is asked for.
     fn key(&mut self, key: &ShapeKey, ctx: &mut Ctx) -> TypeRef {
@@ -339,19 +349,17 @@ impl Lower<'_> {
             // held — and if it did, "anything" is the sound answer.
             return TypeRef::Value;
         };
-        let (wraps, core) = peel(shape);
 
         if self.needs_name.contains(key) {
-            let index = self.reserve(key, &wraps, ctx);
-            let core = core.clone();
-            let kind = self.kind(&core, key, index, ctx);
+            let index = self.reserve(key, ctx);
+            let kind = self.kind(shape, key, index, ctx);
             if let Some(slot) = self.types.get_mut(index.index()) {
                 slot.kind = kind;
             }
             return self.done.get(key).cloned().unwrap_or(TypeRef::Value);
         }
 
-        let lowered = wrap(&wraps, self.inline(core, key, ctx));
+        let lowered = self.inline(shape, ctx);
         self.done.insert(key.clone(), lowered.clone());
         lowered
     }
@@ -370,7 +378,7 @@ impl Lower<'_> {
     ///
     /// The order matters: a recursive shape reaches itself while its own children are being
     /// lowered, and it has to find the type it is going to be rather than start again.
-    fn reserve(&mut self, key: &ShapeKey, wraps: &[Wrap], ctx: &mut Ctx) -> TypeIndex {
+    fn reserve(&mut self, key: &ShapeKey, ctx: &mut Ctx) -> TypeIndex {
         let address = self.address(key);
         let rendered = address.to_string();
         let component = self.components.get(key).cloned();
@@ -421,7 +429,7 @@ impl Lower<'_> {
         let index = TypeIndex(u32::try_from(self.types.len()).unwrap_or(u32::MAX));
         self.types.push(Provisional {
             rust_name: ident,
-            docs: crate::shape::docs_of(self.resolved, key),
+            docs: self.shapes.docs(self.resolved, key),
             // Replaced as soon as the children are lowered; a struct with no fields is the least
             // surprising thing to see if that ever failed to happen.
             kind: ContractKind::Struct { fields: Vec::new() },
@@ -435,8 +443,7 @@ impl Lower<'_> {
             component,
             form: Form::Strict { twin: None },
         });
-        self.done
-            .insert(key.clone(), wrap(wraps, TypeRef::Named(index)));
+        self.done.insert(key.clone(), TypeRef::Named(index));
         index
     }
 
@@ -463,7 +470,7 @@ impl Lower<'_> {
         if component.is_some() {
             return None;
         }
-        let title = usable_title(self.resolved, key)?;
+        let title = usable_title(self.resolved, self.shapes, key)?;
         if self
             .shared_titles
             .contains(&RustIdent::type_name(std::slice::from_ref(&title)))
@@ -523,7 +530,12 @@ impl Lower<'_> {
             };
             let mut segments = hint.clone();
             let rest = tokens.get(split..).unwrap_or_default();
+            let mut at = rendered;
             for (offset, token) in rest.iter().enumerate() {
+                at = format!("{at}{}", JsonPointer::root().child(token.clone()));
+                if self.beside_null.contains(&at) {
+                    continue;
+                }
                 let previous = if offset == 0 {
                     prefix.last()
                 } else {
@@ -550,7 +562,7 @@ impl Lower<'_> {
         // than after the branch index its address holds; a named one keeps its own name.
         let base = self.segments(key, &self.address(key));
         for variant in &keyed.variants {
-            let Some(ShapeRef::Key(payload)) = &variant.payload else {
+            let Some(payload) = &variant.payload else {
                 continue;
             };
             let mut hint = base.clone();
@@ -558,7 +570,9 @@ impl Lower<'_> {
             self.by_address
                 .entry(self.address(payload).to_string())
                 .or_insert_with(|| hint.clone());
-            self.hints.entry(payload.clone()).or_insert(hint);
+            self.hints
+                .entry(self.shapes.payload(payload).clone())
+                .or_insert(hint);
         }
         // The wire name becomes the Rust name.
         let mut used = Namer::default();
@@ -571,7 +585,7 @@ impl Lower<'_> {
                 payload: variant
                     .payload
                     .as_ref()
-                    .map(|payload| self.reference(payload, key, ctx)),
+                    .map(|payload| self.key(payload, ctx)),
             })
             .collect();
         ContractKind::KeyedEnum {
@@ -607,17 +621,14 @@ impl Lower<'_> {
                 }
             }
             Shape::Keyed(keyed) => self.keyed(keyed, key, ctx),
-            Shape::Union(union) => self.union(union, key, index, ctx),
+            Shape::Union(union) => self.union(union, index, ctx),
             // A one-member tuple struct is serde's newtype, which writes its member bare, so a
             // named singleton wraps the anonymous `(T,)` to keep the array.
             Shape::Tuple { items } if items.len() == 1 => ContractKind::Newtype {
-                inner: self.inline(core, key, ctx),
+                inner: self.inline(core, ctx),
             },
             Shape::Tuple { items, .. } => ContractKind::Tuple {
-                items: items
-                    .iter()
-                    .map(|item| self.reference(item, key, ctx))
-                    .collect(),
+                items: items.iter().map(|item| self.key(item, ctx)).collect(),
             },
             // A root whose shape has an anonymous form is a name for that form. Spelled variant
             // by variant rather than wildcarded: `nameable` and `inline` each hold their own
@@ -634,13 +645,13 @@ impl Lower<'_> {
             | Shape::Optional(_)
             | Shape::Alias(_)
             | Shape::Any) => ContractKind::Alias {
-                target: self.inline(other, key, ctx),
+                target: self.inline(other, ctx),
             },
         }
     }
 
     /// The type a shape with an anonymous form spells out.
-    fn inline(&mut self, shape: &Shape, key: &ShapeKey, ctx: &mut Ctx) -> TypeRef {
+    fn inline(&mut self, shape: &Shape, ctx: &mut Ctx) -> TypeRef {
         match shape {
             Shape::Null => TypeRef::Unit,
             Shape::Scalar(Scalar::Bool) => TypeRef::Bool,
@@ -648,24 +659,19 @@ impl Lower<'_> {
             Shape::Scalar(Scalar::Number) => TypeRef::F64,
             Shape::Scalar(Scalar::String) => TypeRef::String,
             Shape::Format(format) => TypeRef::Format(*format),
-            Shape::Array { item } => TypeRef::Vec(Box::new(self.element(item.as_ref(), key, ctx))),
-            Shape::Map { value } => TypeRef::Map(Box::new(self.element(value.as_ref(), key, ctx))),
-            Shape::FixedArray { item, len } => {
-                TypeRef::Array(Box::new(self.reference(item, key, ctx)), *len)
+            Shape::Array { item } => TypeRef::Vec(Box::new(self.element(item.as_ref(), ctx))),
+            Shape::Map { value } => TypeRef::Map(Box::new(self.element(value.as_ref(), ctx))),
+            Shape::FixedArray { item, len } => TypeRef::Array(Box::new(self.key(item, ctx)), *len),
+            Shape::Tuple { items, .. } => {
+                TypeRef::Tuple(items.iter().map(|item| self.key(item, ctx)).collect())
             }
-            Shape::Tuple { items, .. } => TypeRef::Tuple(
-                items
-                    .iter()
-                    .map(|item| self.reference(item, key, ctx))
-                    .collect(),
-            ),
-            Shape::Optional(inner) | Shape::Alias(inner) => self.reference(inner, key, ctx),
+            Shape::Optional(payload) => TypeRef::Option(Box::new(self.key(payload, ctx))),
+            Shape::Alias(inner) => self.key(inner, ctx),
             // `Any` is arbitrary JSON by definition.
             Shape::Any => TypeRef::Value,
-            // The nameable shapes cannot be asked for inline: `names_needed` names every
-            // key whose peeled core is one of them, and classification only ever inlines a shape
-            // as the direct inner of an `Optional` at a keyed position. The assert keeps the
-            // invariant honest; arbitrary JSON is the sound answer if it ever broke in release.
+            // The nameable shapes cannot be asked for inline, because `names_needed` names every
+            // key that is one of them. The assert keeps the invariant honest; arbitrary JSON is
+            // the sound answer if it ever broke in release.
             Shape::Struct(_) | Shape::StringEnum(_) | Shape::Union(_) | Shape::Keyed(_) => {
                 debug_assert!(
                     false,
@@ -676,22 +682,11 @@ impl Lower<'_> {
         }
     }
 
-    fn element(&mut self, value: Option<&ShapeRef>, key: &ShapeKey, ctx: &mut Ctx) -> TypeRef {
+    fn element(&mut self, value: Option<&ShapeKey>, ctx: &mut Ctx) -> TypeRef {
         match value {
-            Some(value) => self.reference(value, key, ctx),
+            Some(value) => self.key(value, ctx),
             // A list or map the document did not give an element type: anything may be in it.
             None => TypeRef::Value,
-        }
-    }
-
-    /// The type a child position lowers to.
-    fn reference(&mut self, reference: &ShapeRef, parent: &ShapeKey, ctx: &mut Ctx) -> TypeRef {
-        match reference {
-            ShapeRef::Key(key) => self.key(key, ctx),
-            ShapeRef::Inline(shape) => {
-                let (wraps, core) = peel(shape);
-                wrap(&wraps, self.inline(core, parent, ctx))
-            }
         }
     }
 
@@ -711,10 +706,10 @@ impl Lower<'_> {
             // A member whose type reads `null` as a value of its own is nullable too, because an
             // `Option` around it reads a present `null` as absent.
             // A required one holds the `null` in its own type and needs no `Option`.
-            let nullable = self.optional_behind_aliases(&field.shape)
+            let nullable = matches!(self.shapes.get(&field.shape), Some(Shape::Optional(_)))
                 || (field.required == Required::Never && self.holds_null(&field.shape));
-            let carries_null = self.carries_null(&field.shape);
-            let inner = self.reference(&field.shape, key, ctx);
+            let carries_null = self.holds_null(self.shapes.payload(&field.shape));
+            let inner = self.key(&field.shape, ctx);
             // A binary member of a multipart body is a file part, and a file part is bytes plus
             // metadata no `String` carries.
             let inner = if multipart_body {
@@ -776,7 +771,7 @@ impl Lower<'_> {
         // The union beside the fields reads every member they leave, so the struct keeps them
         // all for it whatever the caller's policy, and each branch applies its own.
         if let Some(flattened) = &structure.flattened {
-            let member = self.flattened_member(flattened, key, index, &mut used, ctx);
+            let member = self.flattened_member(flattened, index, &mut used, ctx);
             fields.push(member);
             return (fields, UnknownFields::Capture);
         }
@@ -785,7 +780,7 @@ impl Lower<'_> {
             // caller's policy does not get to override: capturing them is the faithful reading,
             // and what arrives there arrives by contract.
             Extra::Typed(value) => {
-                let element = self.reference(value, key, ctx);
+                let element = self.key(value, ctx);
                 (Some((element, Capture::Declared)), UnknownFields::Capture)
             }
             Extra::Denied => (None, UnknownFields::Deny),
@@ -829,8 +824,7 @@ impl Lower<'_> {
     /// The union is named after the struct that holds it, whatever named that struct.
     fn flattened_member(
         &mut self,
-        flattened: &ShapeRef,
-        key: &ShapeKey,
+        flattened: &ShapeKey,
         index: TypeIndex,
         used: &mut Namer,
         ctx: &mut Ctx,
@@ -840,17 +834,15 @@ impl Lower<'_> {
             .get(index.index())
             .map(|contract| contract.rust_name.as_str().to_owned())
             .unwrap_or_default();
-        if let ShapeRef::Key(branches) = flattened {
-            self.hints
-                .entry(branches.clone())
-                .or_insert_with(|| vec![parent, "Variant".to_owned()]);
-        }
+        self.hints
+            .entry(flattened.clone())
+            .or_insert_with(|| vec![parent, "Variant".to_owned()]);
         FieldContract {
             rust_name: unique_field(used, "variant"),
             // A flattened member has no wire name of its own: it *is* the leftovers.
             wire_name: String::new(),
             declared_in: None,
-            ty: self.reference(flattened, key, ctx),
+            ty: self.key(flattened, ctx),
             presence: Presence::Required,
             one_way: None,
             default: None,
@@ -921,11 +913,7 @@ impl Lower<'_> {
     fn multipart_form(&mut self, key: &ShapeKey) -> Option<(TypeIndex, TypeIndex)> {
         let shapes = self.shapes;
         let structure = body_struct(shapes, key)?;
-        let mut lowered = self.done.get(key)?;
-        while let TypeRef::Option(inner) = lowered {
-            lowered = inner;
-        }
-        let TypeRef::Named(ordinary) = *lowered else {
+        let TypeRef::Named(ordinary) = *self.done.get(key)? else {
             return None;
         };
         let mut form = self.types.get(ordinary.index())?.clone();
@@ -949,79 +937,20 @@ impl Lower<'_> {
 
     /// Whether a member's type reads `null`: arbitrary JSON, `null` itself, an `Option`, or an
     /// untagged union with a branch that does, directly or through an alias.
-    fn holds_null(&self, reference: &ShapeRef) -> bool {
-        self.holds_null_within(reference, &mut BTreeSet::new())
-    }
-
-    /// Whether the value a member's `Option` holds can be `null` itself, so that the member can
-    /// still write a `null` out.
-    ///
-    /// It follows the type lowering builds: an inlined alias is its target, and a named type is
-    /// the value itself, unless an `Option` came off it so that its core could be named.
-    fn carries_null(&self, reference: &ShapeRef) -> bool {
-        let mut current = reference;
-        let mut seen: BTreeSet<&ShapeKey> = BTreeSet::new();
-        loop {
-            if let ShapeRef::Key(key) = current
-                && self.needs_name.contains(key)
-                && let Some(shape) = self.shapes.get(key)
-            {
-                let (wraps, core) = peel(shape);
-                // The field's `Option` is the outermost one, so a second keeps a `null` inside.
-                return match wraps.len() {
-                    0 => self.holds_null(current),
-                    1 => self.shape_holds_null(core, &mut BTreeSet::new()),
-                    _ => true,
-                };
-            }
-            match self.shape_of(current) {
-                Some(Shape::Optional(inner)) => return self.holds_null(inner),
-                Some(Shape::Alias(inner)) => {
-                    if let ShapeRef::Key(key) = inner
-                        && !seen.insert(key)
-                    {
-                        return false;
-                    }
-                    current = inner;
-                }
-                _ => return self.holds_null(current),
-            }
-        }
-    }
-
-    /// Whether a member's shape is an `Optional`, itself or at the end of a chain of aliases.
-    ///
-    /// An alias lowers to a name for what it names, so a required member typed by an alias of a
-    /// nullable shape holds `null` exactly as one typed by that shape does.
-    fn optional_behind_aliases(&self, reference: &ShapeRef) -> bool {
-        let mut current = reference;
-        let mut seen: BTreeSet<&ShapeKey> = BTreeSet::new();
-        loop {
-            if let ShapeRef::Key(key) = current
-                && !seen.insert(key)
-            {
-                return false;
-            }
-            match self.shape_of(current) {
-                Some(Shape::Optional(_)) => return true,
-                Some(Shape::Alias(inner)) => current = inner,
-                _ => return false,
-            }
-        }
+    fn holds_null(&self, key: &ShapeKey) -> bool {
+        self.holds_null_within(key, &mut BTreeSet::new())
     }
 
     fn holds_null_within<'a>(
         &'a self,
-        reference: &'a ShapeRef,
+        key: &'a ShapeKey,
         seen: &mut BTreeSet<&'a ShapeKey>,
     ) -> bool {
-        if let ShapeRef::Key(key) = reference
-            && !seen.insert(key)
-        {
-            return false;
-        }
-        self.shape_of(reference)
-            .is_some_and(|shape| self.shape_holds_null(shape, seen))
+        seen.insert(key)
+            && self
+                .shapes
+                .get(key)
+                .is_some_and(|shape| self.shape_holds_null(shape, seen))
     }
 
     fn shape_holds_null<'a>(&'a self, shape: &'a Shape, seen: &mut BTreeSet<&'a ShapeKey>) -> bool {
@@ -1040,13 +969,6 @@ impl Lower<'_> {
                     .any(|kind| self.holds_null_within(kind, seen)),
             },
             _ => false,
-        }
-    }
-
-    fn shape_of<'a>(&'a self, reference: &'a ShapeRef) -> Option<&'a Shape> {
-        match reference {
-            ShapeRef::Key(key) => self.shapes.get(key),
-            ShapeRef::Inline(shape) => Some(shape),
         }
     }
 
@@ -1103,13 +1025,7 @@ impl Lower<'_> {
     }
 
     /// The kind of item a union is: matched by shape, or by the tag its variants are named by.
-    fn union(
-        &mut self,
-        union: &Union,
-        key: &ShapeKey,
-        index: TypeIndex,
-        ctx: &mut Ctx,
-    ) -> ContractKind {
+    fn union(&mut self, union: &Union, index: TypeIndex, ctx: &mut Ctx) -> ContractKind {
         let consumed = union
             .tag
             .as_ref()
@@ -1120,11 +1036,11 @@ impl Lower<'_> {
             .map(|variant| {
                 // Whether a consumed-tag branch's payload is left with nothing to hold is
                 // decided once its direction is known; see [`super::unit`].
-                if let (true, ShapeRef::Key(branch)) = (consumed, &variant.shape) {
-                    self.tag_branches.insert(branch.clone());
+                if consumed {
+                    self.tag_branches.insert(variant.shape.clone());
                 }
                 (
-                    self.reference(&variant.shape, key, ctx),
+                    self.key(&variant.shape, ctx),
                     variant.tag.clone(),
                     variant.aliases.clone(),
                 )
@@ -1144,11 +1060,7 @@ impl Lower<'_> {
                     if tag.shared {
                         self.name_by_type(&mut variants);
                     }
-                    let kinds = tag
-                        .kinds
-                        .iter()
-                        .map(|kind| self.reference(kind, key, ctx))
-                        .collect();
+                    let kinds = tag.kinds.iter().map(|kind| self.key(kind, ctx)).collect();
                     let kinds = self.kind_variants(kinds, &variants);
                     match tag.style {
                         TagStyle::Consumed => ContractKind::TaggedEnum {
@@ -1287,32 +1199,6 @@ fn format_name(format: Format) -> &'static str {
         Format::Base64 => "Base64",
         Format::Binary => "Binary",
     }
-}
-
-/// Peel the wrappers a shape puts around the thing that needs a name.
-///
-/// `type: ["object", "null"]` with properties is an `Option` of a struct, and it is the *struct*
-/// that needs the name — so the wrapper comes off before naming and goes back on afterwards.
-fn peel(shape: &Shape) -> (Vec<Wrap>, &Shape) {
-    let mut wraps = Vec::new();
-    let mut current = shape;
-    loop {
-        match current {
-            Shape::Optional(ShapeRef::Inline(inner)) => {
-                wraps.push(Wrap::Option);
-                current = inner;
-            }
-            Shape::Alias(ShapeRef::Inline(inner)) => current = inner,
-            _ => return (wraps, current),
-        }
-    }
-}
-
-fn wrap(wraps: &[Wrap], mut ty: TypeRef) -> TypeRef {
-    for _ in wraps.iter().rev() {
-        ty = TypeRef::Option(Box::new(ty));
-    }
-    ty
 }
 
 /// The most positions an anonymous tuple has, because Rust implements `Debug` for tuples only up
@@ -1569,10 +1455,9 @@ fn has_file_member(shapes: &Shapes, key: &ShapeKey) -> bool {
     })
 }
 
-/// The struct a multipart body's core key lowers, looking through a nullable wrapper as
-/// [`Lower::key`] does.
+/// The struct a multipart body's core key is.
 fn body_struct<'a>(shapes: &'a Shapes, key: &ShapeKey) -> Option<&'a crate::shape::Struct> {
-    match peel(shapes.get(key)?).1 {
+    match shapes.get(key)? {
         Shape::Struct(structure) => Some(structure),
         _ => None,
     }
@@ -1609,15 +1494,11 @@ pub(super) fn spelled(presence: Presence, skip: SkipRule, inner: TypeRef) -> Typ
 /// component's bare name, and judging the lowered type alone would keep the JSON spelling where
 /// the wire wants a file part. Anything that is not binary-shaped — a nested object, a plain
 /// string — answers `None` and stays a JSON part with its own rules.
-fn upload_shape(shapes: &Shapes, reference: &ShapeRef, depth: usize) -> Option<TypeRef> {
+fn upload_shape(shapes: &Shapes, key: &ShapeKey, depth: usize) -> Option<TypeRef> {
     if depth > 16 {
         return None;
     }
-    let shape = match reference {
-        ShapeRef::Inline(shape) => shape,
-        ShapeRef::Key(key) => shapes.get(key)?,
-    };
-    match shape {
+    match shapes.get(key)? {
         Shape::Format(Format::Binary) => Some(TypeRef::Upload),
         Shape::Optional(inner) => Some(TypeRef::Option(Box::new(upload_shape(
             shapes,
@@ -1652,8 +1533,8 @@ fn core_key(shapes: &Shapes, key: &ShapeKey) -> ShapeKey {
         let Some(shape) = shapes.get(&current) else {
             break;
         };
-        match peel(shape).1 {
-            Shape::Alias(ShapeRef::Key(next)) | Shape::Optional(ShapeRef::Key(next)) => {
+        match shape {
+            Shape::Alias(next) | Shape::Optional(next) => {
                 current = next.clone();
             }
             _ => break,

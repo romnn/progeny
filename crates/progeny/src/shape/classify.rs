@@ -16,21 +16,20 @@ use serde_json::Value;
 
 use super::merge::{self, Discriminated, View};
 use super::{
-    Docs, Extra, Field, Format, IntType, Keyed, KeyedVariant, MAX_FIXED_ARRAY, MAX_TUPLE, Required,
-    Scalar, Shape, ShapeKey, ShapeRef, StringEnum, Struct, Tag, TagStyle, Union, Variant,
+    Extra, Field, Format, IntType, Keyed, KeyedVariant, MAX_FIXED_ARRAY, MAX_TUPLE, Null, Required,
+    Scalar, Shape, ShapeKey, StringEnum, Struct, Tag, TagStyle, Union, Variant,
 };
 use crate::config::IntegerWidth;
 use crate::diag::{Action, BreakageClass, Diagnostic, JsonPointer};
 use crate::resolve::ResolvedDocument;
 use crate::schema::{Schema, SchemaId, SchemaObject, TypeName};
 
-/// The name `components.schemas` gave each shape, which is what a discriminator falls back to
+/// The name `components.schemas` gives each schema, which is what a discriminator falls back to
 /// when its mapping does not name a branch.
-pub(super) type ComponentNames = BTreeMap<ShapeKey, String>;
+pub(super) type ComponentNames = BTreeMap<SchemaId, String>;
 
 /// What classifying one key reads of the document's other types, and what it found.
 pub(super) struct Known<'a> {
-    /// The name `components.schemas` gave each shape.
     pub(super) component_names: &'a ComponentNames,
     /// The unions classification could have read by the kind of each payload and then by tag and
     /// left arbitrary JSON ([`super::admit`]).
@@ -53,6 +52,11 @@ pub(crate) fn key(
     integers: IntegerWidth,
     reports: &mut Vec<Diagnostic>,
 ) -> Shape {
+    match key.null {
+        Null::Never => {}
+        Null::Too => return Shape::Optional(key.with(Null::Never)),
+        Null::Only => return Shape::Null,
+    }
     let mut view = merge::view(resolved, key);
     let at = key.anchor().map_or_else(JsonPointer::root, |id| {
         resolved.schemas().address(id).clone()
@@ -84,7 +88,11 @@ pub(crate) fn key(
     report_unknown_types(&mut view, reports, &at);
     inheritance_union(resolved, &mut view, key, reports, &at);
 
-    let shape = nullable(resolved, &view, key, known, reports, &at);
+    let shape = match &view.union {
+        _ if view.only_null => Shape::Null,
+        Some(branches) => united(resolved, &view, key, branches, known, reports, &at),
+        None => core(resolved, &view, reports, &at),
+    };
     let shape = sized(&view, shape, integers, reports, &at);
     report_uninterpreted(&view, &shape, reports, &at);
     shape
@@ -160,15 +168,6 @@ fn sized(
     };
     match shape {
         Shape::Scalar(scalar) => Shape::Scalar(size(scalar, reports)),
-        Shape::Optional(ShapeRef::Inline(inner)) => match *inner {
-            Shape::Scalar(scalar) => Shape::Optional(ShapeRef::Inline(Box::new(Shape::Scalar(
-                size(scalar, reports),
-            )))),
-            other => {
-                unsized_format(reports);
-                Shape::Optional(ShapeRef::Inline(Box::new(other)))
-            }
-        },
         other => {
             unsized_format(reports);
             other
@@ -288,88 +287,50 @@ fn inheritance_union(
     view.union = Some(branches);
 }
 
-/// Peel `null` off the front, since every other arm is about a value that is not null.
-fn nullable(
+/// A schema that declares a union, and perhaps members beside it.
+fn united(
     resolved: &ResolvedDocument,
     view: &View,
     key: &ShapeKey,
+    branches: &[ShapeKey],
     known: &mut Known<'_>,
     reports: &mut Vec<Diagnostic>,
     at: &JsonPointer,
 ) -> Shape {
-    let nulls = view
-        .types
-        .as_ref()
-        .is_some_and(|types| types.contains(&TypeName::Null));
-    let others: Option<BTreeSet<TypeName>> = view.types.as_ref().map(|types| {
-        types
-            .iter()
-            .filter(|name| **name != TypeName::Null)
-            .cloned()
-            .collect()
-    });
-    if nulls && others.as_ref().is_some_and(BTreeSet::is_empty) {
-        return Shape::Null;
+    // Members beside the union that no branch reads are a struct with the union flattened.
+    if let Some(structure) = flattened(resolved, view, key, branches) {
+        return structure;
     }
-
-    let core = core(resolved, view, key, others.as_ref(), known, reports, at);
-    if declares_null(view) {
-        return Shape::Optional(ShapeRef::Inline(Box::new(core)));
+    let shape = match &view.discriminator {
+        // A family's subtypes all hold the base's members, so their shapes say little, and the
+        // tag the base declares is what the document dispatches by, even with one subtype.
+        Some(declared) if super::inheritance::heads_family(resolved, key) => {
+            tagged_family(resolved, key, declared, branches, known.component_names)
+        }
+        _ => union(resolved, view, key, branches, known, reports, at),
+    };
+    // A union found readable by kind would be checked here as the union it would be, so one
+    // whose branches would drop the members beside it is not found at all.
+    if let Some(found) = known.found.get(key)
+        && !dropped_beside(resolved, view, &Shape::Union(found.union.clone())).is_empty()
+    {
+        known.found.remove(key);
     }
-    core
+    keep_own_members(resolved, view, shape, reports, at)
 }
 
-/// Whether a schema's own `type` or `enum` admits `null`, which makes its shape an `Option`.
-///
-/// An `enum` widened with `null` is nullable too, which is how 3.0's `nullable: true` beside an
-/// enum arrives here after normalization.
-fn declares_null(view: &View) -> bool {
-    view.types
-        .as_ref()
-        .is_some_and(|types| types.contains(&TypeName::Null))
-        || view
-            .enumeration
-            .as_ref()
-            .is_some_and(|values| values.iter().any(Value::is_null))
-}
-
-/// Everything but nullability.
+/// Everything but a union.
 fn core(
     resolved: &ResolvedDocument,
     view: &View,
-    key: &ShapeKey,
-    types: Option<&BTreeSet<TypeName>>,
-    known: &mut Known<'_>,
     reports: &mut Vec<Diagnostic>,
     at: &JsonPointer,
 ) -> Shape {
-    if let Some(branches) = &view.union {
-        // Members beside the union that no branch reads are a struct with the union flattened.
-        if let Some(structure) = flattened(resolved, view, key, branches) {
-            return structure;
-        }
-        let shape = match &view.discriminator {
-            // A family's subtypes all hold the base's members, so their shapes say little, and the
-            // tag the base declares is what the document dispatches by, even with one subtype.
-            Some(declared) if super::inheritance::heads_family(resolved, key) => {
-                tagged_family(resolved, declared, branches, known.component_names)
-            }
-            _ => union(resolved, view, key, branches, known, reports, at),
-        };
-        // A union found readable by kind would be checked here as the union it would be, so one
-        // whose branches would drop the members beside it is not found at all.
-        if let Some(found) = known.found.get(key)
-            && !dropped_beside(resolved, view, &Shape::Union(found.union.clone())).is_empty()
-        {
-            known.found.remove(key);
-        }
-        return keep_own_members(resolved, view, shape, reports, at);
-    }
     if let Some(values) = string_values(view, reports, at) {
         return Shape::StringEnum(StringEnum::listed(values));
     }
 
-    let mut named = types.into_iter().flatten();
+    let mut named = view.types.iter().flatten();
     let (first, second) = (named.next(), named.next());
     if second.is_some() {
         degrade(
@@ -463,9 +424,7 @@ fn object(view: &View) -> Shape {
             .clone()
             .or_else(|| view.uniform_pattern.clone())
         {
-            return Shape::Map {
-                value: Some(ShapeRef::Key(value)),
-            };
+            return Shape::Map { value: Some(value) };
         }
         return Shape::Map { value: None };
     }
@@ -476,7 +435,7 @@ fn object(view: &View) -> Shape {
         .map(|(name, key)| Field {
             wire: name.clone(),
             declared: view.declared.get(name).cloned().unwrap_or_default(),
-            shape: ShapeRef::Key(key.clone()),
+            shape: key.clone(),
             required: match view.required_in.get(name) {
                 Some(&direction) => Required::In(direction),
                 None if view.required.contains(name) => Required::Always,
@@ -494,7 +453,7 @@ fn object(view: &View) -> Shape {
         .clone()
         .or_else(|| view.uniform_pattern.clone())
     {
-        Extra::Typed(ShapeRef::Key(value))
+        Extra::Typed(value)
     } else {
         Extra::Open
     };
@@ -511,7 +470,7 @@ fn array(
     reports: &mut Vec<Diagnostic>,
     at: &JsonPointer,
 ) -> Shape {
-    let item = view.items.clone().map(ShapeRef::Key);
+    let item = view.items.clone();
     if let Some(prefix) = &view.prefix_items {
         // An empty `prefixItems` constrains no position, so it is an array and not a tuple of
         // nothing — which would be the unit type and would serialize as `null`.
@@ -546,7 +505,7 @@ fn array(
                 return Shape::Any;
             }
             return Shape::Tuple {
-                items: prefix.iter().cloned().map(ShapeRef::Key).collect(),
+                items: prefix.clone(),
             };
         }
     }
@@ -644,14 +603,11 @@ fn union(
     reports: &mut Vec<Diagnostic>,
     at: &JsonPointer,
 ) -> Shape {
-    let (reading, mut nullable) = Reading::of_union(resolved, key, branches);
-    let inner = match reading {
-        Reading::Empty => {
-            return if nullable { Shape::Null } else { Shape::Any };
-        }
+    match Reading::of_union(resolved, key, branches) {
+        Reading::Empty => Shape::Any,
         // `anyOf: [T, {type: null}]` — the nullable-emulation pattern, and the reason to look at
         // the branches at all before treating this as a union.
-        Reading::One(key) => Shape::Alias(ShapeRef::Key(key)),
+        Reading::One(key) => Shape::Alias(key),
         Reading::Strings(strings) => Shape::StringEnum(strings),
         Reading::String(restricted) => {
             let string = Shape::Scalar(Scalar::String);
@@ -665,20 +621,12 @@ fn union(
         Reading::Variants(rest) => match told_apart(resolved, view, rest) {
             Ok(shape) => shape,
             Err((rest, reason)) => match spread_union(resolved, view, &rest) {
-                Some((shape, null)) => {
-                    nullable |= null;
-                    shape
-                }
-                None => tagged(resolved, view, &rest, known.component_names)
+                Some(shape) => shape,
+                None => tagged(resolved, key, view, &rest, known.component_names)
                     .unwrap_or_else(|| wild(resolved, key, &rest, known, &reason, reports, at)),
             },
         },
-    };
-
-    if nullable {
-        return Shape::Optional(ShapeRef::Inline(Box::new(inner)));
     }
-    inner
 }
 
 /// Two or more branches as the union they are told apart in by what they hold, or why they cannot
@@ -708,7 +656,7 @@ fn told_apart(
             variants: rest
                 .into_iter()
                 .map(|key| Variant {
-                    shape: ShapeRef::Key(key),
+                    shape: key,
                     tag: None,
                     aliases: Vec::new(),
                 })
@@ -808,7 +756,7 @@ fn partitioned(resolved: &ResolvedDocument, view: &View, branches: &[ShapeKey]) 
                 // The first spelling is the one written, and the rest are read too.
                 let mut values = values.into_iter();
                 Variant {
-                    shape: ShapeRef::Key(branch.clone()),
+                    shape: branch.clone(),
                     tag: values.next(),
                     aliases: values.collect(),
                 }
@@ -947,7 +895,7 @@ fn refuses(resolved: &ResolvedDocument, earlier: &View, later: &View, depth: usi
             && earlier
                 .properties
                 .get(name)
-                .is_some_and(|key| !generates_option(resolved, key, 0))
+                .is_some_and(|key| !key.admits_null())
     });
     undeclared
         || missing
@@ -975,7 +923,7 @@ fn refuses(resolved: &ResolvedDocument, earlier: &View, later: &View, depth: usi
 /// A merge that stops short of a reference's schemas still leaves a key of one part, and
 /// resolution ignores a `$dynamicRef` written beside a `$ref`.
 fn plain_closed<'a>(resolved: &'a ResolvedDocument, key: &ShapeKey) -> Option<&'a SchemaObject> {
-    let [part] = key.parts() else {
+    let ([part], Null::Never) = (key.parts(), key.null) else {
         return None;
     };
     let Schema::Object(object) = resolved.schema(part.id()) else {
@@ -1040,7 +988,8 @@ fn reads_as_well(resolved: &ResolvedDocument, earlier: &View, later: &View, memb
 /// Whether two keys are the same schemas, written at the same or at different places.
 fn same_schema(resolved: &ResolvedDocument, left: &ShapeKey, right: &ShapeKey) -> bool {
     left == right
-        || (left.is_branches() == right.is_branches()
+        || (left.null == right.null
+            && left.is_branches() == right.is_branches()
             && left.parts().len() == right.parts().len()
             && left
                 .parts()
@@ -1088,7 +1037,7 @@ fn same_written(
 }
 
 /// A union whose branches are told apart once every nested union among them is read as its own
-/// branches, and whether one of those was `null`.
+/// branches.
 ///
 /// An `anyOf` that is a branch of another union and declares nothing beside its branches admits
 /// exactly what they do, so the outer union admits the same payloads with them in its place.
@@ -1097,11 +1046,7 @@ fn same_written(
 /// Wherever it is referenced on its own, it keeps that type.
 ///
 /// A declared or inherited discriminator decides the union as written, so nothing is spread there.
-fn spread_union(
-    resolved: &ResolvedDocument,
-    view: &View,
-    rest: &[ShapeKey],
-) -> Option<(Shape, bool)> {
+fn spread_union(resolved: &ResolvedDocument, view: &View, rest: &[ShapeKey]) -> Option<Shape> {
     if view.discriminator.is_some() || shared_base_discriminator(resolved, rest).is_some() {
         return None;
     }
@@ -1109,16 +1054,14 @@ fn spread_union(
     if !spread_into(resolved, rest, &mut BTreeSet::new(), &mut spread) {
         return None;
     }
-    let (reading, nullable) = Reading::of(resolved, &spread);
-    let shape = match reading {
+    Some(match Reading::of(resolved, &spread) {
         // Only a union written as one reads as a plain string, and spread branches are no union
         // the document wrote.
         Reading::Empty | Reading::String(_) => return None,
-        Reading::One(key) => Shape::Alias(ShapeRef::Key(key)),
+        Reading::One(key) => Shape::Alias(key),
         Reading::Strings(strings) => Shape::StringEnum(strings),
         Reading::Variants(spread) => told_apart(resolved, view, spread).ok()?,
-    };
-    Some((shape, nullable))
+    })
 }
 
 /// Push `branches` onto `spread`, each nested union that declares nothing beside its branches as
@@ -1208,10 +1151,12 @@ fn subtypes<'a>(resolved: &ResolvedDocument, view: &'a View, key: &ShapeKey) -> 
             unmapped.push(target);
             continue;
         };
-        let branch = merge::key_of(resolved, id);
+        let Some(branch) = merge::key_of(resolved, id).apart() else {
+            continue;
+        };
         // A mapping naming the base itself would make the union one of its own variants, which is
         // a type that contains itself by value.
-        if &branch != key && !branches.contains(&branch) {
+        if Some(&branch) != key.apart().as_ref() && !branches.contains(&branch) {
             branches.push(branch);
         }
     }
@@ -1252,8 +1197,9 @@ fn report_declined(
     // The closure is built last, for the few parts that declare a mapping at all.
     let mut owners = key.parts().iter().filter_map(|part| {
         let targets = mapping(part)?.len();
-        (part.dispatches() && merge::key_of(resolved, part.id()) == *key)
-            .then_some((*part, targets))
+        let applies = part.reading != super::Reading::InheritedBase;
+        let owner = merge::key_of(resolved, part.id()).apart();
+        (applies && owner.as_ref() == Some(key)).then_some((*part, targets))
     });
     let (Some((owner, targets)), None) = (owners.next(), owners.next()) else {
         return;
@@ -1305,8 +1251,7 @@ fn names_its_subtypes(resolved: &ResolvedDocument, view: &View, key: &ShapeKey) 
 ///
 /// - there is one distinct branch, which is an alias rather than a union and flattens differently
 ///   under the derive;
-/// - a branch is not an object of its own, or may be `null`, because only an object's members can
-///   sit beside `P`'s;
+/// - a branch is not an object of its own, because only an object's members can sit beside `P`'s;
 /// - a branch declares or requires a member `P` declares or requires, or names one as its
 ///   discriminator, because the fields would take it before the branch saw it;
 /// - `P` requires a member it does not declare, because no field would read it;
@@ -1325,7 +1270,7 @@ fn flattened(
     let Shape::Struct(mut structure) = object(view) else {
         return None;
     };
-    structure.flattened = Some(ShapeRef::Key(key.branches()));
+    structure.flattened = Some(key.branches());
     Some(Shape::Struct(structure))
 }
 
@@ -1409,7 +1354,7 @@ fn summarize(
     }
     summaries.insert(branch.clone(), None);
     let view = merge::view(resolved, branch);
-    let object = !names_its_subtypes(resolved, &view, branch) && !declares_null(&view);
+    let object = !names_its_subtypes(resolved, &view, branch);
     // A discriminator a branch inherits names a member as surely as a property does.
     let mut claims: BTreeSet<String> = view
         .properties
@@ -1474,12 +1419,8 @@ fn keep_own_members(
 /// The members declared beside a union that a branch of its shape would drop, each named for the
 /// diagnostic.
 fn dropped_beside(resolved: &ResolvedDocument, view: &View, shape: &Shape) -> BTreeSet<String> {
-    let inner = match shape {
-        Shape::Optional(ShapeRef::Inline(inner)) => inner.as_ref(),
-        other => other,
-    };
-    let (variants, tag): (Vec<&ShapeKey>, Option<&str>) = match inner {
-        Shape::Alias(ShapeRef::Key(key)) => (vec![key], None),
+    let (variants, tag): (Vec<&ShapeKey>, Option<&str>) = match shape {
+        Shape::Alias(key) => (vec![key], None),
         // Every variant, and every branch no tag names, which a payload without the tag is.
         Shape::Union(union) => (
             union
@@ -1487,10 +1428,6 @@ fn dropped_beside(resolved: &ResolvedDocument, view: &View, shape: &Shape) -> BT
                 .iter()
                 .map(|variant| &variant.shape)
                 .chain(union.tag.iter().flat_map(|tag| &tag.kinds))
-                .filter_map(|shape| match shape {
-                    ShapeRef::Key(key) => Some(key),
-                    ShapeRef::Inline(_) => None,
-                })
                 .collect(),
             union.tag.as_ref().map(|tag| tag.property.as_str()),
         ),
@@ -1672,30 +1609,24 @@ enum Reading {
 }
 
 impl Reading {
-    /// The reading of `branches`, and whether one of them was `null`.
-    fn of(resolved: &ResolvedDocument, branches: &[ShapeKey]) -> (Self, bool) {
-        let mut nullable = false;
+    /// The reading of `branches`, each taken as what it is apart from `null`.
+    fn of(resolved: &ResolvedDocument, branches: &[ShapeKey]) -> Self {
         let mut rest: Vec<ShapeKey> = Vec::new();
         for branch in branches {
-            if is_null(resolved, branch) {
-                nullable = true;
-            } else if !rest.contains(branch) {
-                rest.push(branch.clone());
+            if let Some(branch) = branch.apart()
+                && !rest.contains(&branch)
+            {
+                rest.push(branch);
             }
         }
-        let reading = match rest.len() {
+        match rest.len() {
             0 => Self::Empty,
             1 => rest.pop().map_or(Self::Empty, Self::One),
             _ => match folded_strings(resolved, &rest) {
-                // A catch-all `type: [string, null]` admits `null` as surely as a `null` branch.
-                Some((strings, null)) => {
-                    nullable |= null;
-                    Self::Strings(strings)
-                }
+                Some(strings) => Self::Strings(strings),
                 None => Self::Variants(rest),
             },
-        };
-        (reading, nullable)
+        }
     }
 
     /// The reading of the union written at `key`, whose branches are `branches`.
@@ -1703,14 +1634,10 @@ impl Reading {
     /// It is [`Reading::of`], unless that leaves branches no comparison tells apart and the
     /// union is written as strings alone, where it is the one string they make up
     /// ([`string_union`]).
-    fn of_union(
-        resolved: &ResolvedDocument,
-        key: &ShapeKey,
-        branches: &[ShapeKey],
-    ) -> (Self, bool) {
+    fn of_union(resolved: &ResolvedDocument, key: &ShapeKey, branches: &[ShapeKey]) -> Self {
         match Self::of(resolved, branches) {
-            (Self::Variants(rest), nullable) => {
-                string_union(resolved, key, &rest).unwrap_or((Self::Variants(rest), nullable))
+            Self::Variants(rest) => {
+                string_union(resolved, key, &rest).unwrap_or(Self::Variants(rest))
             }
             read => read,
         }
@@ -1726,6 +1653,7 @@ impl Reading {
 /// settles it once every shape exists, and demotes this back to a degradation when it cannot.
 fn tagged(
     resolved: &ResolvedDocument,
+    key: &ShapeKey,
     view: &View,
     branches: &[ShapeKey],
     component_names: &ComponentNames,
@@ -1736,7 +1664,13 @@ fn tagged(
         .then(|| shared_base_discriminator(resolved, branches))
         .flatten();
     let declared = view.discriminator.as_ref().or(inherited.as_ref())?;
-    Some(dispatched(resolved, declared, branches, component_names))
+    Some(dispatched(
+        resolved,
+        key,
+        declared,
+        branches,
+        component_names,
+    ))
 }
 
 /// A union nothing tells apart, which is arbitrary JSON.
@@ -1870,7 +1804,7 @@ fn partly_named(
         }
         let reading = constant_discriminator(resolved, &named, Some(name))?;
         let closed: Vec<&View> = tagless.iter().map(|(_, view)| *view).collect();
-        disjoint(resolved, &closed).then(|| {
+        disjoint(&closed).then(|| {
             let tagless = tagless.into_iter().map(|(key, _)| key.clone()).collect();
             (reading, tagless)
         })
@@ -1886,14 +1820,14 @@ fn partly_named(
 /// second lacks a member the first insists on.
 /// A required member that may be `null` is an `Option`, which reads a missing member as `None`, so
 /// it is no such member.
-fn disjoint(resolved: &ResolvedDocument, closed: &[&View]) -> bool {
+fn disjoint(closed: &[&View]) -> bool {
     let insists_on_one_missing_from = |own: &View, other: &View| {
         own.required.iter().any(|name| {
             !other.properties.contains_key(name)
                 && own
                     .properties
                     .get(name)
-                    .is_some_and(|key| !generates_option(resolved, key, 0))
+                    .is_some_and(|key| !key.admits_null())
         })
     };
     closed.iter().enumerate().all(|(index, earlier)| {
@@ -1925,43 +1859,65 @@ fn read_kind(resolved: &ResolvedDocument, key: &ShapeKey, depth: usize) -> Optio
 /// [`tagged`] names them, by the mapping and then by the component name.
 fn tagged_family(
     resolved: &ResolvedDocument,
+    key: &ShapeKey,
     declared: &Discriminated,
     branches: &[ShapeKey],
     component_names: &ComponentNames,
 ) -> Shape {
     let mut subtypes: Vec<ShapeKey> = Vec::new();
     for branch in branches {
-        if !subtypes.contains(branch) {
-            subtypes.push(branch.clone());
+        if let Some(branch) = branch.apart()
+            && !subtypes.contains(&branch)
+        {
+            subtypes.push(branch);
         }
     }
     match constant_discriminator(resolved, &subtypes, Some(&declared.property)) {
         Some(named) => Shape::Union(self_named(named, Vec::new())),
-        None => dispatched(resolved, declared, &subtypes, component_names),
+        None => dispatched(resolved, key, declared, &subtypes, component_names),
     }
 }
 
 /// A union read by a declared discriminator, each branch a variant named by the mapping or, where
 /// the mapping does not name it, by its component name.
 ///
-/// A mapping that names one branch under several values reads every one of them as that branch.
+/// A mapping that names one branch under several values reads every one of them as that branch, and
+/// so are two branches that are one schema apart from `null`.
 fn dispatched(
     resolved: &ResolvedDocument,
+    key: &ShapeKey,
     declared: &Discriminated,
     branches: &[ShapeKey],
     component_names: &ComponentNames,
 ) -> Shape {
-    let variants = branches
-        .iter()
-        .map(|key| {
-            let (tag, aliases) = tag_spellings(resolved, declared, component_names, key);
-            Variant {
-                shape: ShapeRef::Key(key.clone()),
-                tag,
-                aliases,
-            }
-        })
-        .collect();
+    let mut written = merge::branches(resolved, key);
+    if written.is_empty() {
+        // A base is the union of the subtypes its mapping names.
+        let targets = declared.mapping.values();
+        written.extend(targets.filter_map(|target| resolved.discriminator_target(target)));
+    }
+    let mut variants: Vec<Variant> = Vec::new();
+    for id in written {
+        let payload = merge::key_of(resolved, id).apart();
+        let Some(payload) = payload.filter(|payload| branches.contains(payload)) else {
+            continue;
+        };
+        let spellings = tag_spellings(resolved, declared, component_names, id, &payload);
+        if let Some(variant) = variants.iter_mut().find(|held| held.shape == payload) {
+            let new = |spelling: &String| {
+                variant.tag.as_ref() != Some(spelling) && !variant.aliases.contains(spelling)
+            };
+            let new: Vec<String> = spellings.into_iter().filter(new).collect();
+            variant.aliases.extend(new);
+            continue;
+        }
+        let mut spellings = spellings.into_iter();
+        variants.push(Variant {
+            shape: payload,
+            tag: spellings.next(),
+            aliases: spellings.collect(),
+        });
+    }
     Shape::Union(Union {
         variants,
         // Always proposed as consumed: [`super::discriminate`] may settle on carried instead,
@@ -2075,7 +2031,7 @@ fn self_named(named: SelfNamed, kinds: Vec<ShapeKey>) -> Union {
                 // The first spelling is the one written, and the rest are read too.
                 let mut values = values.into_iter();
                 Variant {
-                    shape: ShapeRef::Key(key),
+                    shape: key,
                     tag: values.next(),
                     aliases: values.collect(),
                 }
@@ -2087,7 +2043,7 @@ fn self_named(named: SelfNamed, kinds: Vec<ShapeKey>) -> Union {
             absent: named.absent,
             null: named.null,
             shared: false,
-            kinds: kinds.into_iter().map(ShapeRef::Key).collect(),
+            kinds,
         }),
     }
 }
@@ -2143,9 +2099,7 @@ fn keyed(resolved: &ResolvedDocument, view: &View, branches: &[ShapeKey]) -> Opt
             || view.impossible
             || view.unions_collide
             || view.union.is_some();
-        // A branch that also admits `null` would lose it: a keyed variant is a string or an
-        // object, never `null`.
-        if reported || declares_null(&view) {
+        if reported {
             return None;
         }
         let last = index + 1 == branches.len();
@@ -2169,7 +2123,7 @@ fn keyed(resolved: &ResolvedDocument, view: &View, branches: &[ShapeKey]) -> Opt
                 }
                 variants.push(KeyedVariant {
                     name: key,
-                    payload: Some(ShapeRef::Key(payload)),
+                    payload: Some(payload),
                 });
             }
             // The open arm already holds whatever the catch-all accepts.
@@ -2290,84 +2244,52 @@ struct TagConstants {
 ///
 /// Read through the nullable-emulation `anyOf: [{const: custom}, {type: null}]` too, which is how
 /// a 3.1 document widens a constant with `null`.
-/// `null` is a value only where every constraint on the property admits it — its own `type`, its
-/// own list and the union beside them — because a payload has to satisfy all of them.
 fn tag_constants(resolved: &ResolvedDocument, key: &ShapeKey) -> Option<TagConstants> {
     let view = merge::view(resolved, key);
-    let own = listed_constants(&view);
-    let united = view
-        .union
-        .as_ref()
-        .map(|branches| union_constants(resolved, branches));
-    match (own, united) {
+    let values = match (listed_constants(&view), &view.union) {
         // A list of its own is every value the property can hold, and a union beside it can only
         // narrow the list further.
-        (Some(own), None) => Some(own),
-        (Some(own), Some(united)) => Some(TagConstants {
-            null: own.null && united.is_some_and(|united| united.null),
-            values: own.values,
-        }),
-        // Only the union lists the values, so the property's own `type` still has a say.
-        (None, Some(Some(united))) => Some(TagConstants {
-            null: united.null && admits_null_type(&view),
-            values: united.values,
-        }),
-        (None, Some(None) | None) => None,
-    }
+        (Some(own), _) => own,
+        (None, Some(branches)) => union_constants(resolved, branches)?,
+        (None, None) => return None,
+    };
+    Some(TagConstants {
+        values,
+        null: key.admits_null(),
+    })
 }
 
-/// The constants a union of `null` with constants lists, and whether its `null` branch is there.
+/// The constants a union of `null` with constants lists.
 ///
 /// Any other branch admits values no list names, so the union then lists nothing.
-fn union_constants(resolved: &ResolvedDocument, branches: &[ShapeKey]) -> Option<TagConstants> {
-    let (reading, nullable) = Reading::of(resolved, branches);
-    let mut constants = match reading {
+fn union_constants(resolved: &ResolvedDocument, branches: &[ShapeKey]) -> Option<Vec<String>> {
+    match Reading::of(resolved, branches) {
         Reading::One(inner) => {
             let inner = merge::view(resolved, &inner);
             if inner.union.is_some() {
                 return None;
             }
-            listed_constants(&inner)?
+            listed_constants(&inner)
         }
         // A tag reads one of the values it lists, so a union that admits any other string is not
         // one.
-        Reading::Strings(strings) if !strings.any_other => TagConstants {
-            values: strings.values,
-            null: false,
-        },
-        Reading::Empty | Reading::Strings(_) | Reading::String(_) | Reading::Variants(_) => {
-            return None;
-        }
-    };
-    constants.null |= nullable;
-    Some(constants)
+        Reading::Strings(strings) if !strings.any_other => Some(strings.values),
+        Reading::Empty | Reading::Strings(_) | Reading::String(_) | Reading::Variants(_) => None,
+    }
 }
 
-/// The strings a view's own `const` or `enum` lists, and whether `null` is one of its values.
-fn listed_constants(view: &View) -> Option<TagConstants> {
+/// The strings a view's own `const` or `enum` lists.
+fn listed_constants(view: &View) -> Option<Vec<String>> {
     let declared = match (&view.enumeration, &view.constant) {
         (Some(listed), _) => listed.clone(),
         (None, Some(value)) => vec![value.clone()],
         (None, None) => return None,
     };
     let mut values = Vec::new();
-    for value in declared.iter().filter(|value| !value.is_null()) {
+    for value in &declared {
         values.push(value.as_str()?.to_owned());
     }
-    if values.is_empty() {
-        return None;
-    }
-    Some(TagConstants {
-        values: unique(values),
-        null: admits_null_type(view) && declared.iter().any(Value::is_null),
-    })
-}
-
-/// Whether a view's own `type`, if it declares one, admits `null`.
-fn admits_null_type(view: &View) -> bool {
-    view.types
-        .as_ref()
-        .is_none_or(|types| types.contains(&TypeName::Null))
+    (!values.is_empty()).then(|| unique(values))
 }
 
 /// The discriminator every branch of this union inherits from one base schema.
@@ -2453,34 +2375,52 @@ fn mapping_of(resolved: &ResolvedDocument, id: SchemaId) -> Option<Discriminated
 /// A component name the mapping already sends elsewhere is not an implicit name for this branch,
 /// because a tag value names one schema, and the explicit entry is the one OpenAPI honours.
 ///
-/// Both halves work on the **branch's key** rather than on the addresses its parts were written
-/// at, and that is what makes them right for the inheritance spelling. A variant written as
-/// `allOf: [$ref Base, {…}]` contributes nothing of its own, so its key is the base's schema plus
-/// the extra part — the mapping's `#/components/schemas/BasicAuthApplication` is not among those
-/// addresses, and the one address that *is* a clean component is the base's, which every sibling
-/// shares. Reading a tag off that gave `okta` twenty unions whose variants were all tagged with
-/// their base's name.
+/// The mapping is compared by key rather than by address, and with `payload`, the branch apart from
+/// `null`, because an entry may name a schema that the branch refers to in another way.
+/// The name is the one the branch is written with, at `id`: `$ref: MaybeCat` is `MaybeCat`, whatever
+/// that component refers to in turn.
 fn tag_spellings(
     resolved: &ResolvedDocument,
     declared: &Discriminated,
     component_names: &ComponentNames,
-    branch: &ShapeKey,
-) -> (Option<String>, Vec<String>) {
-    let mut mapped = declared.mapping.iter().filter_map(|(name, target)| {
-        let id = resolved.discriminator_target(target)?;
-        (&merge::key_of(resolved, id) == branch).then(|| name.clone())
+    id: SchemaId,
+    payload: &ShapeKey,
+) -> Vec<String> {
+    let mapped = declared.mapping.iter().filter(|(_, target)| {
+        let target = resolved.discriminator_target(target);
+        let target = target.map(|id| merge::key_of(resolved, id));
+        target.and_then(|key| key.apart()).as_ref() == Some(payload)
     });
-    match mapped.next() {
-        Some(tag) => (Some(tag), mapped.collect()),
-        // No explicit entry: the component's own name is the implicit mapping.
-        None => (
-            component_names
-                .get(branch)
-                .filter(|name| !declared.mapping.contains_key(*name))
-                .cloned(),
-            Vec::new(),
-        ),
+    let mapped: Vec<String> = mapped.map(|(name, _)| name.clone()).collect();
+    if !mapped.is_empty() {
+        return mapped;
     }
+    // No explicit entry: the component's own name is the implicit mapping.
+    component_name(resolved, component_names, id)
+        .filter(|name| !declared.mapping.contains_key(*name))
+        .cloned()
+        .into_iter()
+        .collect()
+}
+
+/// The name of the component that the schema at `id` is, or refers to and says nothing more about
+/// than that it may be `null`.
+fn component_name<'a>(
+    resolved: &ResolvedDocument,
+    component_names: &'a ComponentNames,
+    id: SchemaId,
+) -> Option<&'a String> {
+    let mut current = id;
+    let mut seen = BTreeSet::new();
+    while seen.insert(current) {
+        if let Some(name) = component_names.get(&current) {
+            return Some(name);
+        }
+        let nullable = merge::Nullable::of(resolved, current).filter(|nullable| nullable.alone);
+        let other = nullable.map(|nullable| nullable.other);
+        current = merge::refers_to(resolved, current).or(other)?;
+    }
+    None
 }
 
 /// Why matching these branches by shape alone would be unsound, if it would be.
@@ -2533,7 +2473,7 @@ fn reads_strings_only(resolved: &ResolvedDocument, key: &ShapeKey) -> bool {
     let (Branch::Leaf(view) | Branch::Restricted(view)) = Branch::of(resolved, key) else {
         return false;
     };
-    kind_of(resolved, &view) == Some(Kind::String) && !declares_null(&view)
+    kind_of(resolved, &view) == Some(Kind::String) && !key.admits_null()
 }
 
 /// How far into nested arrays and unions the ambiguity test follows a branch before giving up.
@@ -2746,37 +2686,26 @@ impl Branch {
         // [`key`] gives up on these before it reads their branches, and [`kind_of`] reads them as
         // the arbitrary JSON they become.
         let degraded = view.impossible || view.conflict.is_some() || view.unions_collide;
-        let Some(branches) = view.union.as_deref().filter(|_| !degraded) else {
+        let whole = degraded || view.only_null;
+        let Some(branches) = view.union.as_deref().filter(|_| !whole) else {
             return Self::Leaf(Box::new(view));
         };
-        let (reading, nullable) = Reading::of_union(resolved, key, branches);
-        // A `null` among the branches makes the string optional, which reads `null` as well.
-        let strings = || {
-            if nullable {
-                BTreeSet::from([TypeName::String, TypeName::Null])
-            } else {
-                BTreeSet::from([TypeName::String])
-            }
-        };
-        match reading {
+        let strings = Some(BTreeSet::from([TypeName::String]));
+        match Reading::of_union(resolved, key, branches) {
             Reading::One(key) => Self::Through(key),
             // An enum that admits any other string reads every string, as a bare string does.
             Reading::Strings(listed) => Self::Leaf(Box::new(View {
-                types: Some(strings()),
+                types: strings,
                 enumeration: (!listed.any_other)
                     .then(|| listed.values.into_iter().map(Value::String).collect()),
                 ..View::default()
             })),
             Reading::String(_) => Self::Restricted(Box::new(View {
-                types: Some(strings()),
+                types: strings,
                 ..View::default()
             })),
             Reading::Variants(branches) => Self::Union(branches),
-            // What [`union`] makes of it: `null`, or arbitrary JSON when there is not even that.
-            Reading::Empty if nullable => Self::Leaf(Box::new(View {
-                types: Some(BTreeSet::from([TypeName::Null])),
-                ..View::default()
-            })),
+            // What [`union`] makes of it is arbitrary JSON.
             Reading::Empty => Self::Leaf(Box::default()),
         }
     }
@@ -2834,23 +2763,16 @@ fn declared_kind(view: &View) -> Option<Kind> {
             .get_or_insert_with(BTreeSet::new)
             .insert(TypeName::String);
     }
-    // The precedence [`nullable`] and [`core`] give the emitted type: `type: null` alone, then a
+    // The precedence [`key`] and [`core`] give the emitted type: `type: null` alone, then a
     // list of strings, which is a string enum whatever `type` says, then `type`, then the keywords
     // in [`untyped`]'s order.
-    if types
-        .as_ref()
-        .is_some_and(|types| types.len() == 1 && types.contains(&TypeName::Null))
-    {
+    if view.only_null {
         return Some(Kind::Null);
     }
     if enumerated_kind(view) == Some(Kind::String) {
         return Some(Kind::String);
     }
-    let named: Vec<&TypeName> = types
-        .iter()
-        .flatten()
-        .filter(|name| **name != TypeName::Null)
-        .collect();
+    let named: Vec<&TypeName> = types.iter().flatten().collect();
     match named.as_slice() {
         [TypeName::Object] => return Some(Kind::Object),
         [TypeName::Array] => return Some(Kind::Array),
@@ -2961,7 +2883,7 @@ fn rejects(resolved: &ResolvedDocument, earlier: &View, later: &View, depth: usi
             && view
                 .properties
                 .get(name)
-                .is_some_and(|key| !generates_option(resolved, key, 0))
+                .is_some_and(|key| !key.admits_null())
     };
     // A member the later branch does not declare is absent from its payloads only where nothing
     // else holds members: a map or a typed catch-all may carry any name.
@@ -3095,9 +3017,7 @@ fn reads_whole(resolved: &ResolvedDocument, view: &View, depth: usize) -> bool {
         Some(Kind::Object) => {
             view.additional_denied
                 && view.properties.iter().all(|(name, key)| {
-                    view.required.contains(name)
-                        && !generates_option(resolved, key, 0)
-                        && member(key)
+                    view.required.contains(name) && !key.admits_null() && member(key)
                 })
         }
     }
@@ -3157,19 +3077,10 @@ fn view_overreaches(resolved: &ResolvedDocument, view: &View, depth: usize) -> b
         // A list of `null` alone is the unit type, which reads nothing else.
         Some(Kind::Null) => false,
         // A list of both booleans admits every boolean, unless a constant beside it admits one.
-        // A `null` in the `type` or the list makes the field an `Option`, which reads `null`
-        // although the schema admits it only where both do.
         Some(Kind::Boolean)
             if view.constant.is_none()
-                && admitted_values(view).is_some_and(|values| {
-                    let typed_null = view
-                        .types
-                        .as_ref()
-                        .is_none_or(|types| types.contains(&TypeName::Null));
-                    values.contains("true")
-                        && values.contains("false")
-                        && (!declares_null(view) || (typed_null && values.contains("null")))
-                }) =>
+                && admitted_values(view)
+                    .is_some_and(|values| values.contains("true") && values.contains("false")) =>
         {
             false
         }
@@ -3190,11 +3101,10 @@ fn view_overreaches(resolved: &ResolvedDocument, view: &View, depth: usize) -> b
         // absent member as `None`, and one that a single direction requires may become one.
         Some(Kind::Object) => {
             !view.required_in.is_empty()
-                || view.required.iter().any(|name| {
-                    view.properties
-                        .get(name)
-                        .is_none_or(|key| generates_option(resolved, key, 0))
-                })
+                || view
+                    .required
+                    .iter()
+                    .any(|name| view.properties.get(name).is_none_or(ShapeKey::admits_null))
                 || view
                     .properties
                     .values()
@@ -3211,11 +3121,7 @@ fn view_overreaches(resolved: &ResolvedDocument, view: &View, depth: usize) -> b
         None => {
             admitted_values(view).is_some()
                 || !view.required.is_empty()
-                || view
-                    .types
-                    .iter()
-                    .flatten()
-                    .any(|name| *name != TypeName::Null)
+                || view.types.iter().flatten().next().is_some()
         }
     }
 }
@@ -3258,36 +3164,6 @@ fn admits_its_kind(resolved: &ResolvedDocument, view: &View) -> bool {
             view.prefix_items.is_none() && view.items.as_ref().is_none_or(unconstrained)
         }
         _ => false,
-    }
-}
-
-/// Whether the type generated for a schema is an `Option`, which reads an absent member as `None`.
-///
-/// Followed through a union of one branch, which is that branch's type, as far as
-/// [`MAX_AMBIGUITY_DEPTH`]; an alias chain longer than that answers yes, which is the direction
-/// that proves no separation.
-/// A `null` in a nested union [`spread_union`] may read as a branch of this one counts, whether
-/// or not the union is spread, for the same reason.
-fn generates_option(resolved: &ResolvedDocument, key: &ShapeKey, depth: usize) -> bool {
-    if depth > MAX_AMBIGUITY_DEPTH {
-        return true;
-    }
-    let view = merge::view(resolved, key);
-    if declares_null(&view) {
-        return true;
-    }
-    let Some(branches) = view.union.as_deref() else {
-        return false;
-    };
-    let mut spread = Vec::new();
-    spread_into(resolved, branches, &mut BTreeSet::new(), &mut spread);
-    match Reading::of(resolved, &spread) {
-        (_, true) => true,
-        (Reading::One(inner), false) => generates_option(resolved, &inner, depth.saturating_add(1)),
-        (
-            Reading::Empty | Reading::Strings(_) | Reading::String(_) | Reading::Variants(_),
-            false,
-        ) => false,
     }
 }
 
@@ -3339,12 +3215,7 @@ fn integer_refuses(view: &View, value: &Value) -> bool {
             Some(_) => {}
         }
     }
-    let named: Vec<&TypeName> = view
-        .types
-        .iter()
-        .flatten()
-        .filter(|name| **name != TypeName::Null)
-        .collect();
+    let named: Vec<&TypeName> = view.types.iter().flatten().collect();
     let integer = match named.as_slice() {
         [TypeName::Integer] => true,
         [] => integral(view),
@@ -3353,14 +3224,6 @@ fn integer_refuses(view: &View, value: &Value) -> bool {
     let fractional = value.as_f64().is_some_and(|number| number.fract() != 0.0);
     let negative = value.as_f64().is_some_and(|number| number < 0.0);
     integer && value.is_number() && (fractional || (view.unsigned && negative))
-}
-
-/// Whether a branch is the `null` type and nothing else.
-fn is_null(resolved: &ResolvedDocument, key: &ShapeKey) -> bool {
-    let view = merge::view(resolved, key);
-    view.types
-        .as_ref()
-        .is_some_and(|types| types.len() == 1 && types.contains(&TypeName::Null))
 }
 
 /// The strings an `enum`/`const` names, when every value is one.
@@ -3420,18 +3283,12 @@ fn same_kind(value: &Value, against: Option<&&Value>) -> bool {
 /// writes for "known values, or any other", names no value of its own.
 /// It makes every other string one the document allows, whichever order the branches come in.
 /// At least one branch has to list a value, or there is no enum.
-/// The second half of the answer says whether a branch admits `null` too, by listing it or as a
-/// catch-all whose type includes it, which the enum then has to keep.
 ///
 /// A branch with something to report, or a union of its own, is not folded in: it is reported and
 /// read where it is classified, and folded into the enum it would never be classified at all.
-fn folded_strings(
-    resolved: &ResolvedDocument,
-    branches: &[ShapeKey],
-) -> Option<(StringEnum, bool)> {
+fn folded_strings(resolved: &ResolvedDocument, branches: &[ShapeKey]) -> Option<StringEnum> {
     let mut values = Vec::new();
     let mut any_other = false;
-    let mut null = false;
     for branch in branches {
         let view = merge::view(resolved, branch);
         let reported = !view.uninterpreted.is_empty()
@@ -3448,27 +3305,17 @@ fn folded_strings(
             (None, Some(value)) => vec![value.clone()],
             (None, None) if reads_any_string(resolved, &view) => {
                 any_other = true;
-                null |= declares_null(&view);
                 continue;
             }
             (None, None) => return None,
         };
         for value in declared {
-            // A listed `null`, as a 3.0 `nullable` enum lists it, makes the enum optional, where
-            // the branch's own `type` admits it: `{type: string, enum: [a, null]}` does not.
-            if value.is_null() {
-                null |= admits_null_type(&view);
-                continue;
-            }
             values.push(value.as_str()?.to_owned());
         }
     }
-    (!values.is_empty()).then(|| {
-        let strings = StringEnum {
-            values: unique(values),
-            any_other,
-        };
-        (strings, null)
+    (!values.is_empty()).then(|| StringEnum {
+        values: unique(values),
+        any_other,
     })
 }
 
@@ -3481,8 +3328,7 @@ fn reads_any_string(resolved: &ResolvedDocument, view: &View) -> bool {
         && view.content_media_type.is_none()
 }
 
-/// The one string an `anyOf` of strings reads as, where its branches `rest` cannot be told
-/// apart, and whether it admits `null`.
+/// The one string an `anyOf` of strings reads as, where its branches `rest` cannot be told apart.
 ///
 /// airflow's `anyOf: [{$ref: DagWarningType}, {type: string, pattern: …}, {type: null}]` is one.
 /// As variants, the type generated for the enum reads every string, so it takes the strings meant
@@ -3498,22 +3344,17 @@ fn reads_any_string(resolved: &ResolvedDocument, view: &View) -> bool {
 /// enum, which reads the unlisted strings before the enum can.
 /// The written schemas are checked first ([`written_strings`]), so the comparison only ever sees
 /// scalar branches.
-fn string_union(
-    resolved: &ResolvedDocument,
-    key: &ShapeKey,
-    rest: &[ShapeKey],
-) -> Option<(Reading, bool)> {
+fn string_union(resolved: &ResolvedDocument, key: &ShapeKey, rest: &[ShapeKey]) -> Option<Reading> {
     let written = written_strings(resolved, key)?;
     ambiguity(resolved, rest)?;
-    let reading = if written.open {
+    Some(if written.open {
         Reading::Strings(StringEnum {
             values: unique(written.listed),
             any_other: true,
         })
     } else {
         Reading::String(written.restricted)
-    };
-    Some((reading, written.null))
+    })
 }
 
 /// What the branches of an `anyOf` written as strings alone admit.
@@ -3526,16 +3367,11 @@ struct WrittenStrings {
     /// The distinct length and pattern keywords of the string branches, which no string type
     /// holds.
     restricted: Vec<&'static str>,
-    /// Whether the union admits `null`.
-    null: bool,
 }
 
 /// What an `anyOf` admits, where it is written as strings alone.
 ///
-/// The union holds its branches, annotations, and perhaps a `type` of `string`, which refuses a
-/// `null` branch.
-/// A `type` that admits `null` leaves the union as it is, because [`nullable`] would make the
-/// string optional whatever its branches admit.
+/// The union holds its branches, annotations, and perhaps a `type` of `string`.
 /// Each branch is one of these:
 ///
 /// - a string `enum` or `const`, with annotations and perhaps a `type` of `string`;
@@ -3562,7 +3398,9 @@ fn written_strings(resolved: &ResolvedDocument, key: &ShapeKey) -> Option<Writte
         types: union.types.clone(),
         ..merge::annotations(union)
     };
-    let compatible = matches!(type_names(union).as_slice(), [] | [TypeName::String]);
+    let compatible = type_names(union)
+        .iter()
+        .all(|name| matches!(name, TypeName::String | TypeName::Null));
     if !part.dispatches() || plain != **union || !compatible {
         return None;
     }
@@ -3605,7 +3443,7 @@ fn written_strings(resolved: &ResolvedDocument, key: &ShapeKey) -> Option<Writte
             ..View::default()
         };
         match type_names(branch).as_slice() {
-            [TypeName::Null] if typed == **branch => written.null = true,
+            [TypeName::Null] if typed == **branch => {}
             [TypeName::String]
                 if restricted == **branch && string(&format) == Shape::Scalar(Scalar::String) =>
             {
@@ -3622,8 +3460,6 @@ fn written_strings(resolved: &ResolvedDocument, key: &ShapeKey) -> Option<Writte
             _ => return None,
         }
     }
-    // A `type` of `string` beside the union refuses its `null` branch.
-    written.null &= union.types.is_none();
     Some(written)
 }
 
@@ -3715,10 +3551,6 @@ fn report_uninterpreted(
     // unsigned integer, or a `maximum` of 65535 on a `u16`.
     let integer = match shape {
         Shape::Scalar(Scalar::Integer(integer)) => Some(*integer),
-        Shape::Optional(ShapeRef::Inline(inner)) => match **inner {
-            Shape::Scalar(Scalar::Integer(integer)) => Some(integer),
-            _ => None,
-        },
         _ => None,
     };
     let (least, greatest) = integer.map_or((None, None), |integer| {
@@ -3763,9 +3595,4 @@ fn report_uninterpreted(
 
 fn degrade(reports: &mut Vec<Diagnostic>, at: &JsonPointer, class: BreakageClass, detail: &str) {
     reports.push(Diagnostic::new(class, Action::Degrade, at.clone(), detail));
-}
-
-/// The docs a shape carries, for the contract layer.
-pub(crate) fn docs(resolved: &ResolvedDocument, key: &ShapeKey) -> Docs {
-    merge::view(resolved, key).docs
 }

@@ -28,10 +28,12 @@
 //! every one of those would become a distinct anonymous type instead of a reference to `Pet`.
 //! Documentation is read at the position that carries it and travels with the field.
 //!
-//! One key is not a set of schemas alone: [`ShapeKey::branches`] is the union a set of schemas
-//! declares, apart from the members declared beside it.
-//! No schema states that union on its own, but a struct holding those members flattens it as a
-//! type of its own, so it needs a key to be named and settled by.
+//! Two keys are not a set of schemas alone, because no schema states what they stand for on its
+//! own, and it still needs a key to be named and settled by.
+//! [`ShapeKey::branches`] is the union a set of schemas declares, apart from the members declared
+//! beside it, which a struct holding those members flattens as a type of its own.
+//! Whether `null` is a value ([`null`]) is a part of the key too: a nullable schema is an `Option` of
+//! what the same schemas are without it.
 
 mod admit;
 mod classify;
@@ -40,6 +42,7 @@ mod fit;
 mod inheritance;
 mod listed;
 mod merge;
+mod null;
 mod roots;
 mod trail;
 
@@ -50,9 +53,10 @@ use serde_json::Value;
 use crate::diag::{Ctx, Diagnostic, JsonPointer};
 use crate::doc::Direction;
 use crate::resolve::ResolvedDocument;
-use crate::schema::SchemaId;
+use crate::schema::{Schema, SchemaId};
 
 pub(crate) use fit::Fit;
+use null::Null;
 pub(crate) use roots::{Root, RootKind};
 pub(crate) use trail::Trail;
 
@@ -82,6 +86,8 @@ pub(crate) struct ShapeKey {
     /// No schema in the document states that union on its own, but a struct holding those members
     /// flattens it as a type of its own, which has to be named and settled like any other.
     branches: bool,
+    /// Whether `null` is a value of the schemas, which their type spells as an `Option`.
+    null: Null,
 }
 
 /// One schema of a key, and how much of it applies to the value.
@@ -104,6 +110,11 @@ enum Reading {
     /// Its own members and constraints apply, and the `oneOf`/`anyOf` and `discriminator` that
     /// dispatch to its subtypes do not, because the value is one of those subtypes already.
     InheritedBase,
+    /// The schema as one that says "this other schema, or `null`" in its `oneOf`/`anyOf`.
+    ///
+    /// The other schema's parts are in the key themselves and `null` is a part of the key of its
+    /// own, so the union has nothing left to say, and every other keyword applies.
+    BesideNull,
 }
 
 impl Part {
@@ -123,18 +134,27 @@ impl Part {
         }
     }
 
+    /// The schema at `id` without the union that says what it is beside `null`.
+    fn beside_null(id: SchemaId) -> Self {
+        Self {
+            id,
+            reading: Reading::BesideNull,
+        }
+    }
+
     /// The schema this part reads.
     pub(crate) fn id(self) -> SchemaId {
         self.id
     }
 
-    /// Whether the schema's `oneOf`, `anyOf` and `discriminator` apply to the value.
+    /// Whether the schema's `oneOf` and `anyOf` apply to the value.
     ///
-    /// They do except for an inheritance base, whose union names the subtype that folded it in.
+    /// They do except for an inheritance base, whose union names the subtype that folded it in, and
+    /// for a schema whose one branch beside `null` is in the key itself.
     pub(crate) fn dispatches(self) -> bool {
         match self.reading {
             Reading::Full => true,
-            Reading::InheritedBase => false,
+            Reading::InheritedBase | Reading::BesideNull => false,
         }
     }
 }
@@ -144,7 +164,7 @@ impl ShapeKey {
     ///
     /// A schema read in full and as an inheritance base is read in full, which says everything the
     /// projection does and more.
-    fn new(mut parts: Vec<Part>) -> Self {
+    fn new(mut parts: Vec<Part>, null: Null) -> Self {
         parts.sort_unstable();
         parts.dedup();
         let full: BTreeSet<SchemaId> = parts
@@ -156,11 +176,8 @@ impl ShapeKey {
         Self {
             parts,
             branches: false,
+            null,
         }
-    }
-
-    pub(crate) fn parts(&self) -> &[Part] {
-        &self.parts
     }
 
     /// The schema that gives this shape its address: the first part, in id order.
@@ -169,6 +186,10 @@ impl ShapeKey {
     /// deterministic choice that does not depend on which position reached the key first.
     pub(crate) fn anchor(&self) -> Option<SchemaId> {
         self.parts.first().map(|part| part.id)
+    }
+
+    pub(crate) fn parts(&self) -> &[Part] {
+        &self.parts
     }
 
     /// The key of everything these schemas declare, where this one stands for their union alone.
@@ -182,26 +203,33 @@ impl ShapeKey {
     /// The key of the `oneOf`/`anyOf` these schemas declare, apart from their own members.
     pub(crate) fn branches(&self) -> Self {
         Self {
-            parts: self.parts.clone(),
             branches: true,
+            ..self.clone()
         }
+    }
+
+    /// The key of what these schemas admit apart from `null`, if they admit anything else.
+    fn apart(&self) -> Option<Self> {
+        (self.null != Null::Only).then(|| self.with(Null::Never))
+    }
+
+    /// The key of the same schemas with another answer to whether `null` is a value.
+    fn with(&self, null: Null) -> Self {
+        Self {
+            null,
+            ..self.clone()
+        }
+    }
+
+    /// Whether `null` is a value of these schemas.
+    fn admits_null(&self) -> bool {
+        self.null != Null::Never
     }
 
     /// Whether this key stands for a union apart from the members declared beside it.
     pub(crate) fn is_branches(&self) -> bool {
         self.branches
     }
-}
-
-/// A child position: another shape by key, or one derived from this schema alone.
-///
-/// Most children are keys — a property's type is another schema's shape. Some are not: the inner
-/// shape of `type: ["string", "null"]` is "this schema without the null", which no schema in the
-/// document states on its own and which therefore has no key to be.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ShapeRef {
-    Key(ShapeKey),
-    Inline(Box<Shape>),
 }
 
 /// The strings a string enum names, and whether the document admits any other string too.
@@ -237,10 +265,10 @@ pub(crate) enum Shape {
     Struct(Struct),
     /// An object with no declared property names.
     Map {
-        value: Option<ShapeRef>,
+        value: Option<ShapeKey>,
     },
     Array {
-        item: Option<ShapeRef>,
+        item: Option<ShapeKey>,
     },
     /// `prefixItems`: fixed positions, each with its own type.
     ///
@@ -250,11 +278,11 @@ pub(crate) enum Shape {
     /// it — the arity claim lives in the classifier now, not in a field renderers must remember
     /// to read.
     Tuple {
-        items: Vec<ShapeRef>,
+        items: Vec<ShapeKey>,
     },
     /// `minItems == maxItems` over a uniform element type.
     FixedArray {
-        item: ShapeRef,
+        item: ShapeKey,
         len: u32,
     },
     Union(Union),
@@ -262,13 +290,13 @@ pub(crate) enum Shape {
     /// names the variant and whose value is its payload.
     Keyed(Keyed),
     /// A shape that also admits `null`.
-    Optional(ShapeRef),
+    Optional(ShapeKey),
     /// A shape that is exactly another one.
     ///
     /// Produced by a union with a single branch, and by the nullable-emulation pattern once the
     /// `null` branch has been peeled off. A named position holding one of these renders as a type
     /// alias, which is why it is a shape rather than something the lowering has to invent.
-    Alias(ShapeRef),
+    Alias(ShapeKey),
     /// The degradation target: `serde_json::Value`, which holds anything a document can say.
     Any,
 }
@@ -400,7 +428,7 @@ pub(crate) struct Struct {
     /// members and the union reads the rest.
     /// Set only where no branch names a member of `P`, so each member has exactly one reader, and
     /// [`Struct::extra`] is then [`Extra::Open`].
-    pub(crate) flattened: Option<ShapeRef>,
+    pub(crate) flattened: Option<ShapeKey>,
 }
 
 /// The policy for properties the schema does not name.
@@ -411,7 +439,7 @@ pub(crate) enum Extra {
     /// `additionalProperties: false`.
     Denied,
     /// `additionalProperties: <schema>`, or a uniform `patternProperties`.
-    Typed(ShapeRef),
+    Typed(ShapeKey),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -420,7 +448,7 @@ pub(crate) struct Field {
     pub(crate) wire: String,
     /// The schemas that declare the property, one for each merged schema that lists it.
     pub(crate) declared: Vec<SchemaId>,
-    pub(crate) shape: ShapeRef,
+    pub(crate) shape: ShapeKey,
     pub(crate) required: Required,
     pub(crate) docs: Docs,
     pub(crate) read_only: bool,
@@ -440,7 +468,7 @@ pub(crate) enum Required {
 /// One branch of a union, with the name the document suggests for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Variant {
-    pub(crate) shape: ShapeRef,
+    pub(crate) shape: ShapeKey,
     /// The value this variant's tag property takes, for a union that carries its tag internally.
     ///
     /// Set exactly when the enclosing [`Union::tag`] is set. It comes from the discriminator's
@@ -538,7 +566,7 @@ pub(crate) struct KeyedVariant {
     /// The value under the key, or `None` for a variant written as its bare string.
     ///
     /// `{"custom": null}` has a payload of `null` and is not the string `"custom"`.
-    pub(crate) payload: Option<ShapeRef>,
+    pub(crate) payload: Option<ShapeKey>,
 }
 
 /// The tag of a union whose variants shape alone cannot tell apart.
@@ -572,7 +600,7 @@ pub(crate) struct Tag {
     /// tagged object does, no earlier one takes the payloads of a later one of its kind, and no two
     /// of the objects read one payload, and [`admit`] types such a union only with a carried tag,
     /// scalar data in these and intact structs among them.
-    pub(crate) kinds: Vec<ShapeRef>,
+    pub(crate) kinds: Vec<ShapeKey>,
 }
 
 impl Tag {
@@ -644,6 +672,8 @@ pub(crate) struct Shapes {
     addresses: BTreeMap<ShapeKey, JsonPointer>,
     /// [`merge::composed`]
     composed: BTreeMap<ShapeKey, SchemaId>,
+    /// [`merge::beside_null`]
+    beside_null: BTreeMap<SchemaId, SchemaId>,
 }
 
 impl Shapes {
@@ -653,6 +683,14 @@ impl Shapes {
 
     pub(crate) fn roots(&self) -> &[Root] {
         &self.roots
+    }
+
+    /// The key of what a shape is apart from `null`: the one its `Option` holds, or `key` itself.
+    pub(crate) fn payload<'a>(&'a self, key: &'a ShapeKey) -> &'a ShapeKey {
+        match self.get(key) {
+            Some(Shape::Optional(payload)) => payload,
+            _ => key,
+        }
     }
 
     pub(crate) fn address(&self, key: &ShapeKey) -> Option<&JsonPointer> {
@@ -671,12 +709,38 @@ impl Shapes {
 
     /// Add what a key classified as, with where its schema is written.
     fn insert(&mut self, resolved: &ResolvedDocument, key: ShapeKey, shape: Shape) {
-        let declared = self.composed.get(&key).copied();
-        if let Some(id) = declared.or_else(|| key.anchor()) {
+        if let Some(id) = self.declared(&key) {
             self.addresses
                 .insert(key.clone(), resolved.schemas().address(id).clone());
         }
         self.by_key.insert(key, shape);
+    }
+
+    /// The schema that declares a shape.
+    fn declared(&self, key: &ShapeKey) -> Option<SchemaId> {
+        let composed = self.composed.get(&key.with(Null::Never)).copied();
+        composed.or_else(|| key.anchor())
+    }
+
+    /// What a shape's own schemas say about themselves, and those that only make it nullable, for
+    /// the doc comments a renderer writes.
+    pub(crate) fn docs(&self, resolved: &ResolvedDocument, key: &ShapeKey) -> Docs {
+        let mut docs = merge::view(resolved, key).docs;
+        let mut inner = self.declared(key);
+        while let Some(&outer) = inner.and_then(|id| self.beside_null.get(&id)) {
+            if let Schema::Object(object) = resolved.schema(outer) {
+                docs.title = docs.title.or_else(|| object.title.clone());
+                docs.description = docs.description.or_else(|| object.description.clone());
+                docs.deprecated |= object.deprecated == Some(true);
+            }
+            inner = Some(outer);
+        }
+        docs
+    }
+
+    /// The schemas written as the branch beside `null`.
+    pub(crate) fn beside_null(&self) -> impl Iterator<Item = SchemaId> {
+        self.beside_null.keys().copied()
     }
 
     /// Replace what a key classified as.
@@ -748,7 +812,6 @@ struct Discovered {
     shapes: Shapes,
     /// Every position that could name a shape, of which [`Shapes::roots`] holds those reached.
     named: Vec<Root>,
-    /// The name `components.schemas` gave each shape.
     component_names: classify::ComponentNames,
     /// The unions found readable by kind and then by tag, each classified as arbitrary JSON.
     found: BTreeMap<ShapeKey, classify::Found>,
@@ -779,18 +842,13 @@ fn discover(resolved: &ResolvedDocument, integers: crate::config::IntegerWidth) 
     let mut queue: Vec<ShapeKey> = selected.iter().map(|root| root.key.clone()).collect();
     let mut starts: Vec<SchemaId> = resolved.bundle_roots().iter().map(|root| root.id).collect();
     let mut named = Vec::new();
-    // The name `components.schemas` gave each shape, which is the discriminator's implicit
-    // mapping. Collected from the roots because their keys are computed here anyway, and because
-    // a variant's own name is not recoverable from its key: `allOf: [$ref Base, {…}]` contributes
-    // nothing of its own, so the key holds the base's address and the extra part's, and neither
-    // is the name the document knows the variant by.
     let mut component_names: classify::ComponentNames = BTreeMap::new();
     for site in roots {
         let key = merge::key_of(resolved, site.id);
         if site.kind == RootKind::Component
             && let Some(name) = site.hint.first()
         {
-            component_names.entry(key.clone()).or_insert(name.clone());
+            component_names.insert(site.id, name.clone());
         }
         if selected.is_empty() {
             queue.push(key.clone());
@@ -807,6 +865,7 @@ fn discover(resolved: &ResolvedDocument, integers: crate::config::IntegerWidth) 
 
     let mut shapes = Shapes {
         composed: merge::composed(resolved, starts),
+        beside_null: merge::beside_null(resolved),
         ..Shapes::default()
     };
     let mut reports = Vec::new();
@@ -866,17 +925,19 @@ impl Discovered {
 /// The positions in `named` that name a shape classification reached, in order.
 ///
 /// A name the bundle gives a type its roots never reach names nothing generated.
+/// One it gives a nullable type names what they reach of it apart from `null`.
 fn reached(named: &[Root], shapes: &Shapes) -> Vec<Root> {
-    named
-        .iter()
-        .filter(|root| shapes.by_key.contains_key(&root.key))
-        .cloned()
-        .collect()
-}
-
-/// What a shape's own schemas say about themselves, for the doc comments a renderer writes.
-pub(crate) fn docs_of(resolved: &ResolvedDocument, key: &ShapeKey) -> Docs {
-    classify::docs(resolved, key)
+    let reached = named.iter().filter_map(|root| {
+        if shapes.by_key.contains_key(&root.key) {
+            return Some(root.clone());
+        }
+        let key = root.key.apart()?;
+        shapes.by_key.contains_key(&key).then(|| Root {
+            key,
+            ..root.clone()
+        })
+    });
+    reached.collect()
 }
 
 /// The key a schema classifies under.
@@ -897,11 +958,7 @@ pub(crate) fn child_keys(shape: &Shape) -> Vec<ShapeKey> {
 
 /// Every key a shape refers to, so the work list can reach it.
 fn children(shape: &Shape, out: &mut Vec<ShapeKey>) {
-    let mut push = |reference: &ShapeRef| match reference {
-        ShapeRef::Key(key) => out.push(key.clone()),
-        // An inline shape is classified already; its own children still have to be reached.
-        ShapeRef::Inline(inner) => children(inner, out),
-    };
+    let mut push = |key: &ShapeKey| out.push(key.clone());
     match shape {
         Shape::Null | Shape::Scalar(_) | Shape::Format(_) | Shape::StringEnum(_) | Shape::Any => {}
         Shape::Struct(structure) => {
@@ -956,8 +1013,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        Extra, IntType, Scalar, Shape, ShapeKey, ShapeRef, Shapes, StringEnum, Tag, TagStyle,
-        Union, classify,
+        Extra, IntType, Scalar, Shape, ShapeKey, Shapes, StringEnum, Tag, TagStyle, Union, classify,
     };
     use crate::config::IntegerWidth;
     use crate::diag::{Action, BreakageClass, Ctx, Diagnostic};
@@ -1005,6 +1061,22 @@ mod tests {
         shapes
             .get(&root.key)
             .ok_or_else(|| eyre::eyre!("no shape for root named {name}"))
+    }
+
+    /// The shape a component is apart from `null`, where it is nullable.
+    pub(super) fn payload_of<'a>(shapes: &'a Shapes, name: &str) -> eyre::Result<&'a Shape> {
+        let Shape::Optional(payload) = shape_of(shapes, name)? else {
+            eyre::bail!("`{name}` is not nullable: {:?}", shape_of(shapes, name)?);
+        };
+        shapes.get(payload).ok_or_eyre("a payload is classified")
+    }
+
+    /// The shape a component is apart from `null`, whether it is nullable or not.
+    fn apart_from_null<'a>(shapes: &'a Shapes, name: &str) -> eyre::Result<&'a Shape> {
+        match shape_of(shapes, name)? {
+            Shape::Optional(_) => payload_of(shapes, name),
+            shape => Ok(shape),
+        }
     }
 
     /// A marker stands for the property wherever on its schema the document writes it.
@@ -1176,9 +1248,6 @@ mod tests {
                 .ok_or_eyre("the fixture declares this member")?,
             other => panic!("expected a struct, found {other:?}"),
         };
-        let ShapeRef::Key(seen) = seen else {
-            panic!("the member is a reference to a named shape");
-        };
         let seen = shapes.get(&seen).ok_or_eyre("the shape was classified")?;
         assert_eq!(tags(seen), want);
 
@@ -1236,7 +1305,7 @@ mod tests {
         let Shape::Struct(holder) = shape_of(&shapes, "Holder")? else {
             panic!("expected a struct");
         };
-        assert_eq!(holder.fields[0].shape, ShapeRef::Key(pet.key.clone()));
+        assert_eq!(holder.fields[0].shape, pet.key.clone());
         // The description travels with the field rather than making a new type.
         assert_eq!(
             holder.fields[0].docs.description.as_deref(),
@@ -1255,25 +1324,12 @@ mod tests {
         let Shape::Struct(node) = shape_of(&shapes, "Node")? else {
             panic!("expected a struct");
         };
-        let ShapeRef::Key(children) = &node.fields[0].shape else {
-            panic!("expected a key");
-        };
+        let children = &node.fields[0].shape;
         let Some(Shape::Array { item: Some(item) }) = shapes.get(children) else {
             panic!("expected an array");
         };
         // The element's key is the struct's own: the cycle is two entries in a map, not a loop.
-        assert_eq!(item, &ShapeRef::Key(shape_key_of(&shapes, "Node")?));
-    }
-
-    fn shape_key_of(shapes: &Shapes, name: &str) -> eyre::Result<super::ShapeKey> {
-        let root = shapes
-            .roots()
-            .iter()
-            .find(|root| root.hint.iter().any(|segment| segment == name))
-            .ok_or_else(|| eyre::eyre!("no root named {name}"))?
-            .key
-            .clone();
-        Ok(root)
+        assert_eq!(item, &component_key(&shapes, "Node")?);
     }
 
     #[test_util::test]
@@ -1371,6 +1427,412 @@ mod tests {
         assert!(matches!(subtype, Shape::Struct(_)), "{subtype:?}");
     }
 
+    /// A schema that says "this other schema, or `null`", as 3.0's `nullable: true` beside an
+    /// `allOf` becomes.
+    fn or_null(other: &Value) -> Value {
+        json!({"anyOf": [other, {"type": "null"}]})
+    }
+
+    /// What is said beside a nullable schema, by a subtype or by the schema itself, constrains what
+    /// that schema is apart from `null`, and the `null` stays unless a `type` refuses it.
+    #[test_util::test]
+    fn what_is_said_beside_a_nullable_schema_lands_in_it() {
+        let base = json!({"$ref": "#/components/schemas/Base"});
+        let (shapes, diagnostics) = shapes_of(with_schemas(json!({
+            "Base": or_null(&json!({
+                "type": "object",
+                "properties": {"id": {"type": "string"}},
+            })),
+            "Child": {"type": "object", "required": ["id"], "allOf": [base]},
+            "Loose": {"required": ["id"], "allOf": [base]},
+            "Through": {"required": ["id"], "allOf": [or_null(&base)]},
+            "Listing": {"required": ["id"], "anyOf": [
+                {"type": "object", "properties": {"id": {"type": "string"}}},
+                {"enum": [null]},
+            ]},
+        })))?;
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(fields_of(shape_of(&shapes, "Child")?)?, [("id", true)]);
+        for name in ["Loose", "Through", "Listing"] {
+            assert_eq!(
+                fields_of(payload_of(&shapes, name)?)?,
+                [("id", true)],
+                "{name}"
+            );
+        }
+    }
+
+    /// What a schema says of its undeclared members covers those that a sibling declares as well, which
+    /// a merge would lose, so members beside a nullable schema stay beside a union.
+    #[test_util::test]
+    fn members_beside_a_nullable_map_are_not_merged_into_it() {
+        let object =
+            |member: &str| json!({"type": "object", "properties": {member: {"type": "string"}}});
+        let entries = json!({"$ref": "#/components/schemas/Entries"});
+        for branch in [entries.clone(), or_null(&entries)] {
+            let mut beside = or_null(&branch);
+            beside["properties"] = json!({"home": object("label")});
+            for keyword in ["additionalProperties", "patternProperties"] {
+                let entry = match keyword {
+                    "patternProperties" => json!({"^h": object("id")}),
+                    _ => object("id"),
+                };
+                let schemas = json!({
+                    "Entries": {"type": "object", keyword: entry},
+                    "Beside": beside,
+                });
+                assert!(
+                    degrades_for_members_beside(schemas, "Beside", "`home`")?,
+                    "{keyword} {branch}"
+                );
+            }
+        }
+    }
+
+    /// A nullable schema is an `Option` of one other however often it is said to be nullable, and
+    /// however many parts say so of the same one.
+    #[test_util::test]
+    fn a_schema_nullable_twice_is_one_option_of_the_other_schema() {
+        let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+        let owner = |schema: Value| json!({"type": "object", "properties": {"owner": schema}});
+        let (shapes, diagnostics) = shapes_of(with_schemas(json!({
+            "User": {"type": ["object", "null"], "properties": {"name": {"type": "string"}}},
+            "Maybe": or_null(&reference("User")),
+            "Again": or_null(&reference("Maybe")),
+            "Parent": owner(or_null(&reference("User"))),
+            "Kid": {"allOf": [reference("Parent"), owner(or_null(&reference("User")))]},
+        })))?;
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let user = component_key(&shapes, "User")?;
+        for name in ["Maybe", "Again"] {
+            assert_eq!(component_key(&shapes, name)?, user, "{name}");
+        }
+        let Shape::Struct(kid) = shape_of(&shapes, "Kid")? else {
+            eyre::bail!("`Kid` is a struct");
+        };
+        assert_eq!(kid.fields[0].shape, user);
+    }
+
+    /// Whether `null` is a value composes along the schemas as they are written: what one schema
+    /// says decides over what it is composed of, siblings have to agree, and a union admits what
+    /// one of its branches does.
+    #[test_util::test]
+    fn whether_null_is_a_value_composes() {
+        let string = json!({"type": "string"});
+        let nothing = json!({"type": "null"});
+        let nullable = json!({"type": ["string", "null"]});
+        let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+        let (never, too, only) = ("never", "too", "only");
+        for (schema, expected) in [
+            // Siblings
+            (json!({"allOf": [nullable, string]}), never),
+            (json!({"allOf": [nullable, {"minLength": 1}]}), too),
+            (json!({"allOf": [nullable, {"enum": ["a"]}]}), never),
+            (
+                json!({"allOf": [nullable, {"anyOf": [string, {"type": "integer"}]}]}),
+                never,
+            ),
+            (json!({"allOf": [nothing, or_null(&string)]}), only),
+            // Nothing else is left, so the type is an `Option` of `()`.
+            (
+                json!({"allOf": [nullable, {"type": ["integer", "null"]}]}),
+                too,
+            ),
+            // A schema over what it is composed of
+            (json!({"type": ["string", "null"], "allOf": [string]}), too),
+            (
+                json!({"type": "string", "allOf": [or_null(&string)]}),
+                never,
+            ),
+            (
+                json!({"type": "string", "allOf": [reference("Several")]}),
+                never,
+            ),
+            (
+                json!({"enum": ["low"], "allOf": [reference("MaybeLevel")]}),
+                never,
+            ),
+            (
+                json!({"maxLength": 3, "allOf": [reference("MaybeLevel")]}),
+                too,
+            ),
+            // Unions
+            (json!({"type": "string", "anyOf": [string, nothing]}), too),
+            (
+                json!({"enum": ["a", null], "anyOf": [{"const": "a"}, {"type": "integer"}]}),
+                never,
+            ),
+            (json!({"enum": ["a"], "anyOf": [string, nothing]}), never),
+            (
+                json!({"enum": ["a", null], "anyOf": [{"type": "integer"}, nothing]}),
+                too,
+            ),
+            (json!({"anyOf": [string, reference("Null")]}), too),
+            (json!({"anyOf": [string, reference("Nothing")]}), too),
+            (json!({"anyOf": [false, {"const": null}]}), only),
+            (json!({"const": null}), only),
+        ] {
+            let (shapes, _) = shapes_of(with_schemas(json!({
+                "Schema": schema,
+                "Level": {"type": "string", "enum": ["low", "high"]},
+                "MaybeLevel": or_null(&reference("Level")),
+                "Several": {"anyOf": [string, {"type": "integer"}, nothing]},
+                "Null": nothing,
+                "Nothing": {"oneOf": [nothing]},
+            })))?;
+            let shape = shape_of(&shapes, "Schema")?;
+            let found = match shape {
+                Shape::Null => only,
+                Shape::Optional(_) => too,
+                _ => never,
+            };
+            assert_eq!(found, expected, "{schema}: {shape:?}");
+            assert_ne!(apart_from_null(&shapes, "Schema")?, &Shape::Any, "{schema}");
+        }
+    }
+
+    /// Schemas that lead back to one another have one answer, whichever is asked first.
+    #[test_util::test]
+    fn a_ring_of_schemas_is_nullable_from_either_end() {
+        let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+        let (shapes, _) = shapes_of(with_schemas(json!({
+            "Ring": {"anyOf": [reference("Back"), {"type": "string"}]},
+            "Back": or_null(&reference("Ring")),
+            "Both": {"allOf": [reference("Ring"), reference("Back")]},
+            "Swapped": {"allOf": [reference("Back"), reference("Ring")]},
+        })))?;
+        for name in ["Ring", "Back", "Both", "Swapped"] {
+            let shape = shape_of(&shapes, name)?;
+            assert!(matches!(shape, Shape::Optional(_)), "{name}: {shape:?}");
+        }
+    }
+
+    /// A schema is one type however it was reached, so what a nullable reference refers to is the
+    /// schema itself, and a sibling that says nothing changes nothing.
+    #[test_util::test]
+    fn a_schema_apart_from_null_is_one_type() {
+        let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+        let holding = |row: &Value| json!({"type": "object", "properties": {"row": row}});
+        let mut described = or_null(&reference("Row"));
+        described["description"] = json!("The row, or `null` where there is none.");
+        described["example"] = json!({"id": "1"});
+        let (shapes, _) = shapes_of(with_schemas(json!({
+            "Row": {"type": "object", "properties": {"id": {"type": "string"}}},
+            "MaybeRow": or_null(&reference("Row")),
+            "ByReference": {"anyOf": [reference("Row"), reference("Null")]},
+            "Listed": {"type": ["object", "null"], "allOf": [reference("Row")]},
+            "Strict": {"allOf": [reference("Listed"), reference("Row")]},
+            "Null": {"type": "null"},
+            "Holder": {"allOf": [holding(&described), holding(&json!(true))]},
+        })))?;
+        let row = component_key(&shapes, "Row")?;
+        let maybe_row = component_key(&shapes, "MaybeRow")?;
+        assert_eq!(shapes.payload(&maybe_row), &row);
+        assert_eq!(component_key(&shapes, "ByReference")?, maybe_row);
+        let Shape::Struct(holder) = shape_of(&shapes, "Holder")? else {
+            eyre::bail!("`Holder` is a struct");
+        };
+        assert_eq!(holder.fields[0].shape, maybe_row);
+
+        // Refused by a sibling, the `null` leaves the type the nullable schema has without it.
+        let strict = component_key(&shapes, "Strict")?;
+        assert_eq!(shapes.payload(&component_key(&shapes, "Listed")?), &strict);
+    }
+
+    /// A schema written inside one that only makes it nullable is read as it is on its own, and has
+    /// the docs of the outer one.
+    #[test_util::test]
+    fn a_schema_written_in_its_nullable_wrapper_is_read_on_its_own() {
+        let part = |member: &str| {
+            json!({
+                "allOf": [{"$ref": "#/components/schemas/Shape/anyOf/0"}],
+                "properties": {member: {"type": "string"}},
+            })
+        };
+        let mut shape = or_null(&json!({
+            "type": "object",
+            "required": ["kind"],
+            "properties": {"kind": {"type": "string"}},
+            "discriminator": {"propertyName": "kind", "mapping": {
+                "round": "#/components/schemas/Round",
+                "square": "#/components/schemas/Square",
+            }},
+        }));
+        shape["description"] = json!("What it looks like.");
+        let document = with_schemas(json!({
+            "Shape": shape,
+            "Round": part("radius"),
+            "Square": part("side"),
+            "Level": or_null(&json!({"oneOf": [{"const": 1}, {"const": 2}]})),
+        }));
+        let mut ctx = Ctx::new();
+        let parsed = doc_parse::document(normalize::normalize(document, &mut ctx)?, &mut ctx);
+        let resolved = resolve::resolve(parsed, &mut ctx);
+        let shapes = classify(&resolved, IntegerWidth::Wide, &mut ctx);
+        assert!(matches!(payload_of(&shapes, "Shape")?, Shape::Union(_)));
+        assert!(matches!(payload_of(&shapes, "Level")?, Shape::Scalar(_)));
+
+        let shape = component_key(&shapes, "Shape")?;
+        let docs = shapes.docs(&resolved, shapes.payload(&shape));
+        assert_eq!(docs.description.as_deref(), Some("What it looks like."));
+    }
+
+    /// The name a branch is written with is its implicit tag, although the variant is what the
+    /// branch is apart from `null`.
+    #[test_util::test]
+    fn a_nullable_branch_is_tagged_by_its_own_name() {
+        let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+        let animal = |member: &str| {
+            json!({
+                "type": "object",
+                "required": ["kind"],
+                "properties": {"kind": {"type": "string"}, member: {"type": "string"}},
+            })
+        };
+        let (shapes, _) = shapes_of(with_schemas(json!({
+            "Cat": animal("lives"),
+            // The same schema under another name
+            "ACat": or_null(&reference("Cat")),
+            "MaybeCat": or_null(&reference("Cat")),
+            "Dog": animal("pack"),
+            "Pet": {
+                "oneOf": [reference("MaybeCat"), reference("Dog"), reference("Cat")],
+                "discriminator": {"propertyName": "kind"},
+            },
+        })))?;
+        let Shape::Union(pet) = payload_of(&shapes, "Pet")? else {
+            eyre::bail!("`Pet` is a union");
+        };
+        let tags: Vec<_> = pet
+            .variants
+            .iter()
+            .map(|variant| (variant.tag.as_deref(), variant.aliases.as_slice()))
+            .collect();
+        let cat = "Cat".to_owned();
+        assert_eq!(
+            tags,
+            [
+                (Some("MaybeCat"), std::slice::from_ref(&cat)),
+                (Some("Dog"), &[]),
+            ]
+        );
+    }
+
+    /// The `null` of a union's variant is the union's own, so the variants are what their schemas
+    /// are apart from it, and a tag, or their members, tell them apart.
+    #[test_util::test]
+    fn a_nullable_variant_leaves_its_null_to_the_union() {
+        let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+        let tagged = |types: Value, member: &str| {
+            json!({
+                "type": types,
+                "required": ["kind"],
+                "properties": {"kind": {"type": "string"}, member: {"type": "string"}},
+            })
+        };
+        let (shapes, diagnostics) = shapes_of(with_schemas(json!({
+            "Card": tagged(json!(["object", "null"]), "digits"),
+            "Bank": or_null(&tagged(json!("object"), "iban")),
+            "Method": {
+                "oneOf": [reference("Card"), reference("Bank")],
+                "discriminator": {"propertyName": "kind", "mapping": {
+                    "card": "#/components/schemas/Card",
+                }},
+            },
+            "Either": {"anyOf": [
+                {"type": ["boolean", "null"]},
+                {"type": ["integer", "null"]},
+            ]},
+        })))?;
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let Shape::Union(method) = payload_of(&shapes, "Method")? else {
+            eyre::bail!("`Method` is a union");
+        };
+        let tags: Vec<Option<&str>> = method.variants.iter().map(|v| v.tag.as_deref()).collect();
+        assert_eq!(tags, [Some("card"), Some("Bank")]);
+        for (variant, member) in method.variants.iter().zip(["digits", "iban"]) {
+            let shape = shapes
+                .get(&variant.shape)
+                .ok_or_eyre("a variant is classified")?;
+            // The union writes the tag, so the variant gave it up.
+            assert_eq!(fields_of(shape)?, [(member, false)]);
+        }
+        let Shape::Union(either) = payload_of(&shapes, "Either")? else {
+            eyre::bail!("`Either` is a union");
+        };
+        for variant in &either.variants {
+            let shape = shapes.get(&variant.shape);
+            assert!(matches!(shape, Some(Shape::Scalar(_))), "{shape:?}");
+        }
+    }
+
+    /// A union that cannot be tagged after all is arbitrary JSON once, for the schema that makes it
+    /// nullable too.
+    #[test_util::test]
+    fn a_nullable_union_shares_what_its_union_is_demoted_to() {
+        let object = |member: &str| json!({"properties": {member: {"type": "string"}}});
+        let (shapes, _) = shapes_of(with_schemas(json!({
+            "Choice": {
+                "oneOf": [object("x"), object("y")],
+                "discriminator": {"propertyName": "kind"},
+            },
+            "MaybeChoice": or_null(&json!({"$ref": "#/components/schemas/Choice"})),
+        })))?;
+        let choice = component_key(&shapes, "Choice")?;
+        assert_eq!(shapes.get(&choice), Some(&Shape::Any));
+        assert_eq!(shape_of(&shapes, "MaybeChoice")?, &Shape::Optional(choice));
+    }
+
+    /// A nullable base that its own mapping names is no variant of itself.
+    #[test_util::test]
+    fn a_nullable_base_is_not_among_the_variants_its_mapping_names() {
+        let part = |member: &str| {
+            json!({
+                "type": "object",
+                "allOf": [{"$ref": "#/components/schemas/Base"}],
+                "properties": {member: {"type": "string"}},
+            })
+        };
+        let (shapes, _) = shapes_of(with_schemas(json!({
+            "Base": {
+                "type": ["object", "null"],
+                "required": ["kind"],
+                "properties": {"kind": {"type": "string"}},
+                "discriminator": {"propertyName": "kind", "mapping": {
+                    "base": "Base", "x": "X", "y": "Y",
+                }},
+            },
+            "X": part("x"),
+            "Y": part("y"),
+        })))?;
+        let Shape::Union(base) = payload_of(&shapes, "Base")? else {
+            eyre::bail!("`Base` is a union");
+        };
+        let tags: Vec<Option<&str>> = base.variants.iter().map(|v| v.tag.as_deref()).collect();
+        assert_eq!(tags, [Some("x"), Some("y")]);
+    }
+
+    /// A nullable variant that is on the wire outside its union keeps its tag, as any variant does.
+    #[test_util::test]
+    fn a_nullable_variant_used_elsewhere_keeps_its_tag() {
+        let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+        let mut card = named_object("kind", &["card"]);
+        card["type"] = json!(["object", "null"]);
+        let (shapes, _) = shapes_of(with_schemas(json!({
+            "Card": card,
+            "Bank": named_object("kind", &["bank"]),
+            "Method": {"oneOf": [reference("Card"), reference("Bank")]},
+            "Wallet": {"type": "object", "properties": {"card": reference("Card")}},
+        })))?;
+        let Shape::Union(method) = payload_of(&shapes, "Method")? else {
+            eyre::bail!("`Method` is a union");
+        };
+        let style = method.tag.as_ref().map(|tag| tag.style);
+        assert_eq!(style, Some(TagStyle::Carried));
+        let card = payload_of(&shapes, "Card")?;
+        assert_eq!(fields_of(card)?.first(), Some(&("kind", true)));
+    }
+
     #[test_util::test]
     fn a_property_two_branches_disagree_about_is_merged_one_level_down() {
         let (shapes, diagnostics) = shapes_of(with_schemas(json!({
@@ -1385,9 +1847,7 @@ mod tests {
         let Shape::Struct(merged) = shape_of(&shapes, "Merged")? else {
             panic!("expected a struct");
         };
-        let ShapeRef::Key(key) = &merged.fields[0].shape else {
-            panic!("expected a key");
-        };
+        let key = &merged.fields[0].shape;
         // Both statements about `a` hold, so its type has both properties.
         let Some(Shape::Struct(inner)) = shapes.get(key) else {
             panic!("expected a struct");
@@ -1435,11 +1895,9 @@ mod tests {
             "MaybePet": {"anyOf": [{"$ref": "#/components/schemas/Pet"}, {"type": "null"}]},
         })))?;
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        let Shape::Optional(ShapeRef::Inline(inner)) = shape_of(&shapes, "MaybePet")? else {
-            panic!("expected an optional");
-        };
         // 83% of every `anyOf` in the corpus is this, and it has an exact translation.
-        assert!(matches!(**inner, Shape::Alias(ShapeRef::Key(_))));
+        let pet = component_key(&shapes, "Pet")?;
+        assert_eq!(shape_of(&shapes, "MaybePet")?, &Shape::Optional(pet));
     }
 
     #[test_util::test]
@@ -1471,27 +1929,19 @@ mod tests {
                 {"type": ["string", "null"], "enum": ["a", null]},
                 {"type": "string", "enum": ["b"]},
             ]}),
+            // Tools widen the list alone, which says as clearly that `null` is a value.
+            json!({"oneOf": [
+                {"type": "string", "enum": ["a", null]},
+                {"type": "string", "enum": ["b"]},
+            ]}),
         ] {
             let (shapes, diagnostics) = shapes_of(with_schemas(json!({"Six": six})))?;
             assert!(diagnostics.is_empty(), "{diagnostics:?}");
-            let Shape::Optional(ShapeRef::Inline(inner)) = shape_of(&shapes, "Six")? else {
-                panic!("expected an optional: {:?}", shape_of(&shapes, "Six")?);
-            };
             assert_eq!(
-                **inner,
-                Shape::StringEnum(StringEnum::listed(vec!["a".to_owned(), "b".to_owned()]))
+                payload_of(&shapes, "Six")?,
+                &Shape::StringEnum(StringEnum::listed(vec!["a".to_owned(), "b".to_owned()]))
             );
         }
-
-        // A `null` the branch's own `type` forbids is no value of it, so the enum stays required.
-        let (shapes, _) = shapes_of(with_schemas(json!({"Six": {"oneOf": [
-            {"type": "string", "enum": ["a", null]},
-            {"type": "string", "enum": ["b"]},
-        ]}})))?;
-        assert_eq!(
-            shape_of(&shapes, "Six")?,
-            &Shape::StringEnum(StringEnum::listed(vec!["a".to_owned(), "b".to_owned()]))
-        );
     }
 
     #[test_util::test]
@@ -1500,12 +1950,9 @@ mod tests {
         let (shapes, _) = shapes_of(with_schemas(json!({
             "Colour": {"type": ["string", "null"], "enum": ["red", null]},
         })))?;
-        let Shape::Optional(ShapeRef::Inline(inner)) = shape_of(&shapes, "Colour")? else {
-            panic!("expected an optional");
-        };
         assert_eq!(
-            **inner,
-            Shape::StringEnum(StringEnum::listed(vec!["red".to_owned()]))
+            payload_of(&shapes, "Colour")?,
+            &Shape::StringEnum(StringEnum::listed(vec!["red".to_owned()]))
         );
     }
 
@@ -1740,10 +2187,10 @@ mod tests {
         assert_eq!(named(Some(json!("other"))), None);
     }
 
-    /// A `null` tag names a branch only where every constraint on its tag admits it — its `enum`,
-    /// its `type` and a union beside them — because a payload has to satisfy all of them.
+    /// A `null` tag names the branch whose tag may be `null`, by its `type`, its list or a union beside
+    /// them, unless that union and the list agree on no `null`.
     #[test_util::test]
-    fn a_null_tag_names_only_a_branch_whose_whole_domain_admits_it() {
+    fn a_null_tag_names_the_branch_whose_tag_may_be_null() {
         let tool = |kind: Value| {
             json!({
                 "type": "object",
@@ -1752,17 +2199,16 @@ mod tests {
             })
         };
         for (kind, null) in [
-            (json!({"type": ["string", "null"], "enum": ["a"]}), None),
-            (json!({"type": "string", "enum": ["a", null]}), None),
+            (json!({"type": ["string", "null"], "enum": ["a"]}), Some(0)),
+            (json!({"type": "string", "enum": ["a", null]}), Some(0)),
             (
                 json!({"type": ["string", "null"], "enum": ["a", null]}),
                 Some(0),
             ),
             (json!({"enum": ["a", null]}), Some(0)),
-            // A union beside the type, or beside the list, has to admit `null` as well.
             (
                 json!({"type": "string", "anyOf": [{"const": "a"}, {"type": "null"}]}),
-                None,
+                Some(0),
             ),
             (
                 json!({"enum": ["a", null], "anyOf": [{"const": "a"}, {"const": "z"}]}),
@@ -2206,7 +2652,7 @@ mod tests {
         let reported = diagnostics
             .iter()
             .any(|d| d.class() == crate::BreakageClass::WildUnion);
-        Ok(reported && shape_of(&shapes, name)? == &Shape::Any)
+        Ok(reported && apart_from_null(&shapes, name)? == &Shape::Any)
     }
 
     /// Whether a schema degrades to arbitrary JSON because a branch would drop members declared
@@ -2221,7 +2667,7 @@ mod tests {
             d.class() == crate::BreakageClass::UnsupportedConstruct
                 && d.detail().contains(&format!("declares {members} beside"))
         });
-        Ok(reported && shape_of(&shapes, name)? == &Shape::Any)
+        Ok(reported && apart_from_null(&shapes, name)? == &Shape::Any)
     }
 
     /// The `ImageUserInput` of issue #26, with its union under `keyword` and `branch` as the
@@ -2264,7 +2710,7 @@ mod tests {
             assert_eq!(wires, ["detail", "type"], "{keyword}");
             assert_eq!(structure.extra, Extra::Open, "{keyword}");
             // The union is keyed apart from the struct, and holds both branches.
-            let Some(ShapeRef::Key(branches)) = &structure.flattened else {
+            let Some(branches) = &structure.flattened else {
                 eyre::bail!("{keyword}: no flattened union");
             };
             assert!(branches.is_branches(), "{keyword}");
@@ -2316,23 +2762,20 @@ mod tests {
             .map(|field| field.wire.as_str())
             .collect();
         assert_eq!(wires, ["startedAtMs"]);
-        let Some(ShapeRef::Key(branches)) = &structure.flattened else {
+        let Some(branches) = &structure.flattened else {
             eyre::bail!("no flattened union");
         };
         // The image branch is a struct with its own union flattened beside its members.
         let Some(Shape::Union(union)) = shapes.get(branches) else {
             eyre::bail!("the flattened key is {:?}", shapes.get(branches));
         };
-        let variants: Vec<&ShapeRef> = union
+        let variants: Vec<&ShapeKey> = union
             .variants
             .iter()
             .map(|variant| &variant.shape)
             .collect();
-        let nested = variants.iter().any(|variant| match variant {
-            ShapeRef::Key(key) => {
-                matches!(shapes.get(key), Some(Shape::Struct(inner)) if inner.flattened.is_some())
-            }
-            ShapeRef::Inline(_) => false,
+        let nested = variants.iter().any(|key| {
+            matches!(shapes.get(key), Some(Shape::Struct(inner)) if inner.flattened.is_some())
         });
         assert!(nested, "{variants:?}");
         assert!(
@@ -2440,7 +2883,7 @@ mod tests {
             let Shape::Struct(structure) = shape_of(&shapes, "Item")? else {
                 eyre::bail!("{case}: `Item` is not a struct: {diagnostics:?}");
             };
-            let Some(ShapeRef::Key(union)) = &structure.flattened else {
+            let Some(union) = &structure.flattened else {
                 eyre::bail!("{case}: no flattened union");
             };
             assert_eq!(shapes.get(union), Some(&Shape::Any), "{case}");
@@ -2493,15 +2936,11 @@ mod tests {
 
     /// The shape of the union flattened into the struct `name`, nullable or not.
     fn flattened_of<'a>(shapes: &'a Shapes, name: &str) -> eyre::Result<&'a Shape> {
-        let structure = match shape_of(shapes, name)? {
+        let structure = match apart_from_null(shapes, name)? {
             Shape::Struct(structure) => structure,
-            Shape::Optional(ShapeRef::Inline(inner)) => match inner.as_ref() {
-                Shape::Struct(structure) => structure,
-                other => eyre::bail!("`{name}` is not a struct: {other:?}"),
-            },
             other => eyre::bail!("`{name}` is not a struct: {other:?}"),
         };
-        let Some(ShapeRef::Key(union)) = &structure.flattened else {
+        let Some(union) = &structure.flattened else {
             eyre::bail!("`{name}` flattens no union");
         };
         shapes
@@ -2564,7 +3003,7 @@ mod tests {
         let Shape::Struct(structure) = shape_of(&shapes, "Item")? else {
             eyre::bail!("`Item` is not a struct: {diagnostics:?}");
         };
-        let Some(ShapeRef::Key(union)) = &structure.flattened else {
+        let Some(union) = &structure.flattened else {
             eyre::bail!("no flattened union");
         };
         let tag_of = |key: &super::ShapeKey| match shapes.get(key) {
@@ -2578,15 +3017,9 @@ mod tests {
         let inner = outer
             .variants
             .iter()
-            .find_map(|variant| match &variant.shape {
-                ShapeRef::Key(key) => match shapes.get(key) {
-                    Some(Shape::Struct(image)) => match &image.flattened {
-                        Some(ShapeRef::Key(inner)) => Some(inner),
-                        _ => None,
-                    },
-                    _ => None,
-                },
-                ShapeRef::Inline(_) => None,
+            .find_map(|variant| match shapes.get(&variant.shape) {
+                Some(Shape::Struct(image)) => image.flattened.as_ref(),
+                _ => None,
             });
         let inner = inner.ok_or_eyre("the image flattens no union")?;
         assert_eq!(tag_of(inner).as_deref(), Some("format"), "{diagnostics:?}");
@@ -2644,22 +3077,13 @@ mod tests {
             "ImageUserInput",
             "`detail`, `type`",
         )?);
-        // A branch that is not an object has no members to sit beside the struct's, and one that
-        // may be `null` is not always one.
-        for branch in [
-            json!({"type": "string"}),
-            json!({"type": ["object", "null"], "required": ["fileId"],
-                   "properties": {"fileId": {"type": "string"}}}),
-        ] {
-            assert!(
-                degrades_for_members_beside(
-                    json!({ "ImageUserInput": image("anyOf", &branch) }),
-                    "ImageUserInput",
-                    "`detail`, `type`",
-                )?,
-                "{branch}"
-            );
-        }
+        // A branch that is not an object has no members to sit beside the struct's.
+        let branch = json!({"type": "string"});
+        assert!(degrades_for_members_beside(
+            json!({ "ImageUserInput": image("anyOf", &branch) }),
+            "ImageUserInput",
+            "`detail`, `type`",
+        )?);
         // One branch is an alias rather than a union, and stays a reported degradation, however
         // many times it is listed.
         let url = json!({"type": "object", "required": ["url"],
@@ -3349,22 +3773,6 @@ mod tests {
     }
 
     #[test_util::test]
-    fn nullable_emulation_beside_members_drops_them_like_any_union() {
-        // The one branch of nullable emulation drops them as surely as a union's branches do.
-        assert!(degrades_for_members_beside(
-            json!({
-                "Maybe": {
-                    "properties": {"note": {"type": "string"}},
-                    "anyOf": [{"$ref": "#/components/schemas/A"}, {"type": "null"}],
-                },
-                "A": {"type": "object", "properties": {"a": {"type": "string"}}},
-            }),
-            "Maybe",
-            "`note`",
-        )?);
-    }
-
-    #[test_util::test]
     fn typed_extra_members_beside_a_union_need_a_branch_that_captures_them() {
         // Extra members the schema types beside the union are dropped by a struct that has no
         // capture for them.
@@ -3445,7 +3853,7 @@ mod tests {
                     "properties": {"payload": {"type": "object", "properties": {
                         "id": {"type": "string"}, "note": {"type": "string"},
                     }}},
-                    "anyOf": [{"$ref": "#/components/schemas/A"}, {"type": "null"}],
+                    "anyOf": [{"$ref": "#/components/schemas/A"}, {"type": "string"}],
                 },
                 "A": {"type": "object", "properties": {"payload": {
                     "type": "object", "properties": {"id": {"type": "string"}},
@@ -3475,7 +3883,7 @@ mod tests {
                     json!({
                         "Holder": {
                             "properties": {"payload": payload.clone()},
-                            "anyOf": [branch.clone(), {"type": "null"}],
+                            "anyOf": [{"type": "string"}, branch.clone()],
                         },
                         "Base": {
                             "type": "object",
@@ -3515,7 +3923,7 @@ mod tests {
                         {"type": "object", "properties": {"payload": {
                             "type": "object", "properties": {"y": {"type": "string"}},
                         }}},
-                        {"type": "null"},
+                        {"type": "integer"},
                     ],
                 },
             }),
@@ -3843,7 +4251,7 @@ mod tests {
     }
 
     /// The keys of a union's variants, in the order they are tried.
-    fn variant_keys(shape: &Shape) -> Vec<ShapeRef> {
+    fn variant_keys(shape: &Shape) -> Vec<ShapeKey> {
         match shape {
             Shape::Union(union) => union
                 .variants
@@ -3869,7 +4277,7 @@ mod tests {
 
         // Each union tries `A`, `B` and then `C`, which reads a `C` payload as a `C`.
         let leaves = ["A", "B", "C"]
-            .map(|name| shape_key_of(&shapes, name).map(ShapeRef::Key))
+            .map(|name| component_key(&shapes, name))
             .into_iter()
             .collect::<eyre::Result<Vec<_>>>()?;
         for name in ["Outer", "Written"] {
@@ -3966,7 +4374,7 @@ mod tests {
             },
             // A `null` the outer union reads out of a nested one makes it optional too.
             "Spread": {"anyOf": [{"anyOf": [reference("G"), {"type": "null"}]}, reference("H")]},
-            // A `type` that admits `null` beside the branches wraps the optional union again.
+            // A `type` that lists `null` beside the branches says it once more.
             "Typed": {
                 "type": ["object", "null"],
                 "anyOf": [reference("I"), reference("J"), {"type": "null"}],
@@ -3978,13 +4386,9 @@ mod tests {
         })))?;
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
 
-        // The style of the tagged union inside however many `Option`s hold it.
+        // The style of the tagged union, nullable or not.
         let style = |name: &str| -> eyre::Result<Option<TagStyle>> {
-            let mut shape = shape_of(&shapes, name)?;
-            while let Shape::Optional(ShapeRef::Inline(inner)) = shape {
-                shape = inner;
-            }
-            Ok(match shape {
+            Ok(match payload_of(&shapes, name)? {
                 Shape::Union(Union { tag: Some(tag), .. }) => Some(tag.style),
                 _ => None,
             })
@@ -4064,7 +4468,7 @@ mod tests {
             ("type", TagStyle::Carried, true)
         );
         let leaves = ["Choice", "Legacy", "Text", "Number", "Flag"]
-            .map(|name| shape_key_of(&shapes, name).map(ShapeRef::Key))
+            .map(|name| component_key(&shapes, name))
             .into_iter()
             .collect::<eyre::Result<Vec<_>>>()?;
         assert_eq!(variant_keys(shape_of(&shapes, "Field")?), leaves);
@@ -4268,6 +4672,26 @@ mod tests {
         let mut schemas = json!({"A": {"allOf": all}});
         shared(&mut schemas);
         assert!(degrades_as_wild_union(schemas, "Field")?);
+    }
+
+    /// Two branches that share a tag value are told apart by the `null` that a member admits in one of
+    /// them, since the other would read it as an absent member.
+    #[test_util::test]
+    fn a_partition_tells_a_nullable_member_from_one_that_is_not() {
+        let string = json!({"type": "string"});
+        let schemas = |later: &Value| {
+            let of = |values: &[&str], note: &Value| {
+                tagged_object(listing(values), true, json!({"note": note}), &["type"])
+            };
+            json!({
+                "A": of(&["a", "b"], &string),
+                "B": of(&["b", "c"], later),
+                "C": of(&["c"], later),
+                "Field": {"anyOf": abc()},
+            })
+        };
+        assert!(!degrades_as_wild_union(schemas(&string), "Field")?);
+        assert!(degrades_as_wild_union(schemas(&or_null(&string)), "Field")?);
     }
 
     #[test_util::test]
@@ -4545,10 +4969,7 @@ mod tests {
             let (shapes, diagnostics) =
                 shapes_of(with_schemas(json!({"Model": {"anyOf": branches}})))?;
             assert!(diagnostics.is_empty(), "{diagnostics:?}");
-            let Shape::Optional(ShapeRef::Inline(inner)) = shape_of(&shapes, "Model")? else {
-                panic!("expected an optional: {:?}", shape_of(&shapes, "Model")?);
-            };
-            assert_eq!(**inner, admits(&["small", "large"]));
+            assert_eq!(payload_of(&shapes, "Model")?, &admits(&["small", "large"]));
         }
 
         // A string with a format is a different type, so it is no catch-all for the enum.
@@ -4706,7 +5127,7 @@ mod tests {
                 {"$ref": "#/components/schemas/A"},
                 {"$ref": "#/components/schemas/Inner"},
             ]},
-            // A union of nothing but `null` is `null`, which no object payload fits.
+            // A union of nothing but `null` is `null`, and so the outer union's own.
             "Nothing": {"anyOf": [{"type": "null"}, {"type": "null"}]},
             "Null": {"anyOf": [
                 {"$ref": "#/components/schemas/Nothing"},
@@ -4715,7 +5136,7 @@ mod tests {
         })))?;
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         assert!(matches!(shape_of(&shapes, "Repeats")?, Shape::Union(_)));
-        assert!(matches!(shape_of(&shapes, "Null")?, Shape::Union(_)));
+        assert!(matches!(payload_of(&shapes, "Null")?, Shape::Alias(_)));
     }
 
     #[test_util::test]
@@ -4838,9 +5259,6 @@ mod tests {
             json!({"oneOf": [{"type": "array", "prefixItems": [], "items": false}, {}]}),
             // A constant beside both booleans admits one of them.
             json!({"oneOf": [{"type": "boolean", "enum": [true, false], "const": true}, {}]}),
-            // An `Option` of both booleans reads `null`, which the list or the `type` leaves out.
-            json!({"oneOf": [{"type": ["boolean", "null"], "enum": [true, false]}, {}]}),
-            json!({"oneOf": [{"type": "boolean", "enum": [true, false, null]}, {}]}),
             // A catch-all for objects alone is reached only by what the earlier branch refuses.
             json!({"oneOf": [listed(false), {"type": "object"}]}),
         ];
@@ -4947,12 +5365,11 @@ mod tests {
         )?);
     }
 
-    /// A branch that admits `null` beside its strings is compared with the branches before it,
-    /// though a plain string branch already reads every string it is meant for.
+    /// A `null` that a branch admits is the union's own, however the branch says so, so no earlier
+    /// branch's fallback reads it first.
     #[test_util::test]
-    fn a_nullable_string_branch_is_not_skipped_after_a_plain_string() {
-        // The middle union's fallback reads `null` before the last branch is tried, whether that
-        // branch lists `null` itself or is a union of strings and `null`.
+    fn a_null_of_a_later_branch_is_read_before_any_branch() {
+        // The middle union's fallback would read a `null` before the last branch is tried.
         // Its `type` keeps it the type generated for it.
         let either = |last: &Value| {
             json!({"Either": {"oneOf": [
@@ -4967,24 +5384,16 @@ mod tests {
         let last = [
             json!({"type": ["string", "null"], "enum": ["a", null]}),
             json!({"anyOf": [{"enum": ["a", null]}, {"enum": ["b"]}]}),
+            json!({"anyOf": [{"const": "a"}, {"const": "b"}, {"type": "null"}]}),
         ];
         for last in last {
-            assert!(degrades_as_wild_union(either(&last), "Either")?, "{last}");
+            let (shapes, diagnostics) = shapes_of(with_schemas(either(&last)))?;
+            assert!(diagnostics.is_empty(), "{last}: {diagnostics:?}");
+            assert!(
+                matches!(payload_of(&shapes, "Either")?, Shape::Union(_)),
+                "{last}"
+            );
         }
-
-        // A last union that lists `null` as a branch of its own is read as its branches, so the
-        // whole union is optional and reads `null` before any branch is tried.
-        let (shapes, diagnostics) = shapes_of(with_schemas(either(&json!({"anyOf": [
-            {"const": "a"},
-            {"const": "b"},
-            {"type": "null"},
-        ]}))))?;
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        assert!(
-            matches!(shape_of(&shapes, "Either")?, Shape::Optional(_)),
-            "{:?}",
-            shape_of(&shapes, "Either")?
-        );
     }
 
     #[test_util::test]
@@ -5031,13 +5440,9 @@ mod tests {
             shape_of(&shapes, "Code")?,
             &Shape::Scalar(Scalar::Integer(IntType::I64))
         );
-        assert!(
-            matches!(
-                shape_of(&shapes, "Nullable")?,
-                Shape::Optional(ShapeRef::Inline(inner)) if **inner == Shape::Scalar(Scalar::Number)
-            ),
-            "{:?}",
-            shape_of(&shapes, "Nullable")?
+        assert_eq!(
+            payload_of(&shapes, "Nullable")?,
+            &Shape::Scalar(Scalar::Number)
         );
         Ok(())
     }
@@ -5056,7 +5461,7 @@ mod tests {
         for name in ["Either", "Maybe"] {
             let shape = shape_of(&shapes, name)?;
             let folded = matches!(shape, Shape::Scalar(_))
-                || matches!(shape, Shape::Optional(ShapeRef::Inline(inner)) if matches!(**inner, Shape::Scalar(_)));
+                || matches!(shape, Shape::Optional(payload) if matches!(shapes.get(payload), Some(Shape::Scalar(_))));
             assert!(!folded, "{name}: {shape:?}");
         }
         Ok(())
@@ -5192,21 +5597,12 @@ mod tests {
         let string = Shape::Scalar(Scalar::String);
 
         // As variants the enum would read every string, so the union is the string it admits,
-        // optional where a branch is `null` and no `type` beside the union refuses it.
-        assert_eq!(
-            shape_of(&shapes, "Parameter")?,
-            &Shape::Optional(ShapeRef::Inline(Box::new(string.clone())))
-        );
+        // optional where a branch is `null`.
+        assert_eq!(payload_of(&shapes, "Parameter")?, &string);
         assert_eq!(shape_of(&shapes, "Field")?, &string);
-        assert_eq!(shape_of(&shapes, "Typed")?, &string);
-        assert!(
-            matches!(
-                shape_of(&shapes, "Named")?,
-                Shape::Optional(ShapeRef::Inline(inner)) if matches!(**inner, Shape::Alias(_))
-            ),
-            "{:?}",
-            shape_of(&shapes, "Named")?
-        );
+        assert_eq!(payload_of(&shapes, "Typed")?, &string);
+        let listed = component_key(&shapes, "DagWarningType")?;
+        assert_eq!(shape_of(&shapes, "Named")?, &Shape::Optional(listed));
 
         // Each folded union reports the length and pattern the string does not hold, and none
         // degrades.
@@ -5279,6 +5675,10 @@ mod tests {
             // A `format` progeny gives no type of its own restricts nothing it enforces, so the
             // branch reads every string beside the restricted one.
             "Formatted": {"anyOf": [to, {"type": "string", "format": "email"}, custom_warning()]},
+            "Nullable": {
+                "type": ["string", "null"],
+                "anyOf": [to, {"type": "string"}, custom_warning(), {"type": "null"}],
+            },
         })))?;
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
         let open = |values: &[&str]| {
@@ -5291,6 +5691,7 @@ mod tests {
             shape_of(&shapes, "Open")?,
             &open(&["asset conflict", "duplicate dag id"])
         );
+        assert_eq!(payload_of(&shapes, "Nullable")?, shape_of(&shapes, "Open")?);
         assert_eq!(
             shape_of(&shapes, "Combined")?,
             &open(&["custom", "asset conflict", "duplicate dag id", "unknown"])
@@ -5319,14 +5720,7 @@ mod tests {
                 .all(|d| d.class() != BreakageClass::WildUnion),
             "{diagnostics:#?}"
         );
-        assert!(
-            matches!(
-                shape_of(&shapes, "Reversed")?,
-                Shape::Optional(ShapeRef::Inline(inner)) if matches!(**inner, Shape::Union(_))
-            ),
-            "{:?}",
-            shape_of(&shapes, "Reversed")?
-        );
+        assert!(matches!(payload_of(&shapes, "Reversed")?, Shape::Union(_)));
 
         let unfolded = [
             // A `oneOf` refuses a listed value the restricted branch admits too.
@@ -5348,22 +5742,6 @@ mod tests {
                 "{schema} should stay a union"
             );
         }
-
-        // A `type` that admits `null` would make the string optional whatever its branches
-        // admit, so the union is left to degrade as it does without the fold.
-        let (_, diagnostics) = shapes_of(with_schemas(json!({
-            "DagWarningType": warning_type(),
-            "Nullable": {
-                "type": ["string", "null"],
-                "anyOf": [to, custom_warning(), {"type": "null"}],
-            },
-        })))?;
-        assert!(
-            diagnostics
-                .iter()
-                .any(|d| d.class() == BreakageClass::WildUnion),
-            "{diagnostics:#?}"
-        );
         Ok(())
     }
 
@@ -5431,15 +5809,7 @@ mod tests {
     /// Whether `shape` is the plain struct of its members, optional or not, with no union beside
     /// them.
     fn plain_struct(shape: &Shape) -> bool {
-        let structure = match shape {
-            Shape::Struct(structure) => structure,
-            Shape::Optional(ShapeRef::Inline(inner)) => match inner.as_ref() {
-                Shape::Struct(structure) => structure,
-                _ => return false,
-            },
-            _ => return false,
-        };
-        structure.flattened.is_none()
+        matches!(shape, Shape::Struct(structure) if structure.flattened.is_none())
     }
 
     /// The wire names of a struct's fields, each with whether it is required.
@@ -5540,11 +5910,8 @@ mod tests {
         assert_eq!(fields_of(shape_of(&shapes, "Required")?)?, required);
         assert_eq!(fields_of(shape_of(&shapes, "Exclusive")?)?, required);
         // An `anyOf` beside `null` admits `null`, which every branch does.
-        let Shape::Optional(ShapeRef::Inline(inner)) = shape_of(&shapes, "Nullable")? else {
-            eyre::bail!("not optional: {:?}", shape_of(&shapes, "Nullable")?);
-        };
         assert_eq!(
-            fields_of(inner)?,
+            fields_of(payload_of(&shapes, "Nullable")?)?,
             [("id", false), ("name", false), ("slug", false)]
         );
         // The struct is closed, and both keywords it does not hold are reported together.
@@ -5624,7 +5991,7 @@ mod tests {
         for schema in cases {
             let schemas = json!({"Code": schema.clone(), "RequiresB": requires(&["b"])});
             let (shapes, _) = shapes_of(with_schemas(schemas))?;
-            let shape = shape_of(&shapes, "Code")?;
+            let shape = apart_from_null(&shapes, "Code")?;
             assert!(
                 !plain_struct(shape),
                 "{schema} should stay a union, not {shape:?}"
@@ -5841,10 +6208,8 @@ mod tests {
             "anyOf": [{"const": "a"}, {"type": "null"}],
         }})))?;
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        let Shape::Optional(ShapeRef::Inline(inner)) = shape_of(&shapes, "Code")? else {
-            eyre::bail!("an optional shape was expected");
-        };
-        assert!(!matches!(**inner, Shape::Optional(_)), "{inner:?}");
+        let payload = payload_of(&shapes, "Code")?;
+        assert!(!matches!(payload, Shape::Optional(_)), "{payload:?}");
 
         // A `type` that admits `null` beside a union that refuses it is no `Option`.
         let (shapes, diagnostics) = shapes_of(with_schemas(json!({"Code": {
@@ -6010,9 +6375,7 @@ mod tests {
         let Shape::Struct(holder) = shape_of(&shapes, "Holder")? else {
             panic!("expected a struct");
         };
-        let ShapeRef::Key(either) = &holder.fields[0].shape else {
-            panic!("expected a key");
-        };
+        let either = &holder.fields[0].shape;
         // Inline branches have no component name, and the mapping names nothing either, so there
         // is no string the tag would hold that the document actually stated.
         assert_eq!(shapes.get(either), Some(&Shape::Any));
@@ -6450,13 +6813,14 @@ mod tests {
     fn the_swagger_era_file_type_is_repaired_into_a_binary_string() {
         let (shapes, diagnostics) = shapes_of(with_schemas(json!({
             "Upload": {"type": "file"},
+            "MaybeUpload": {"type": ["file", "null"]},
         })))?;
-        assert_eq!(
-            shape_of(&shapes, "Upload")?,
-            &Shape::Format(super::Format::Binary)
-        );
+        let binary = Shape::Format(super::Format::Binary);
+        assert_eq!(shape_of(&shapes, "Upload")?, &binary);
+        assert_eq!(payload_of(&shapes, "MaybeUpload")?, &binary);
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].action(), crate::Action::Repair);
+        assert_eq!(diagnostics[0].occurrences().get(), 2);
     }
 
     /// A lower bound of zero is what an unsigned integer expresses, so it is not a degradation.
@@ -6486,7 +6850,7 @@ mod tests {
             ),
             case(
                 r#"{"type": ["integer", "null"], "format": "uint32", "minimum": 0}"#,
-                Some(Shape::Optional(ShapeRef::Inline(Box::new(unsigned())))),
+                Some(unsigned()),
                 false,
             ),
             case(
@@ -6503,7 +6867,7 @@ mod tests {
             ),
             case(
                 r#"{"type": ["integer", "null"], "minimum": 0.0}"#,
-                Some(Shape::Optional(ShapeRef::Inline(Box::new(unsigned())))),
+                Some(unsigned()),
                 false,
             ),
             case(
@@ -6564,7 +6928,7 @@ mod tests {
                 .any(|found| found.class() == BreakageClass::UnsupportedConstruct);
             assert_eq!(reported, bound_reported, "{schema}: {diagnostics:#?}");
             if let Some(shape) = shape {
-                assert_eq!(shape_of(&shapes, "Bounded")?, &shape, "{schema}");
+                assert_eq!(apart_from_null(&shapes, "Bounded")?, &shape, "{schema}");
             }
         }
     }
@@ -6575,11 +6939,6 @@ mod tests {
     fn integers_sized_by_format_follow_a_format_they_fit() {
         use crate::config::IntegerWidth;
 
-        let optional = |integer| {
-            Shape::Optional(ShapeRef::Inline(Box::new(Shape::Scalar(Scalar::Integer(
-                integer,
-            )))))
-        };
         let integer = |integer| Shape::Scalar(Scalar::Integer(integer));
         // The schema, the shape it becomes, and a phrase its one report says, if it has one.
         let cases = [
@@ -6590,7 +6949,7 @@ mod tests {
             ),
             (
                 json!({"type": ["integer", "null"], "format": "uint16", "minimum": 0}),
-                optional(IntType::U16),
+                integer(IntType::U16),
                 None,
             ),
             // A bound at the end of the range is what the type expresses.
@@ -6659,7 +7018,7 @@ mod tests {
                 with_schemas(json!({"Count": schema.clone()})),
                 IntegerWidth::ByFormat,
             )?;
-            assert_eq!(shape_of(&shapes, "Count")?, &shape, "{schema}");
+            assert_eq!(apart_from_null(&shapes, "Count")?, &shape, "{schema}");
             match reported {
                 Some(phrase) => assert!(
                     diagnostics.iter().any(|d| d.detail().contains(phrase)),
@@ -6712,7 +7071,7 @@ mod tests {
         // A format beside a union sizes nothing, which is reported.
         let (_, diagnostics) = shapes_sized(
             with_schemas(json!({"Count": {
-                "format": "int32", "anyOf": [{"type": "integer"}, {"type": "null"}],
+                "format": "int32", "anyOf": [{"type": "integer"}, {"type": "string"}],
             }})),
             IntegerWidth::ByFormat,
         )?;
@@ -6794,13 +7153,13 @@ mod tests {
     }
 
     /// The key of the component named `name`.
-    fn component_key(shapes: &Shapes, name: &str) -> eyre::Result<ShapeRef> {
+    fn component_key(shapes: &Shapes, name: &str) -> eyre::Result<ShapeKey> {
         let root = shapes
             .roots()
             .iter()
             .find(|root| root.hint.iter().any(|segment| segment == name))
             .ok_or_else(|| eyre::eyre!("no root named {name}"))?;
-        Ok(ShapeRef::Key(root.key.clone()))
+        Ok(root.key.clone())
     }
 
     /// An object requiring `member` with the values `values`, beside a member every such object
@@ -6815,7 +7174,7 @@ mod tests {
 
     /// The tagged variants of `union` as the component each holds and the tag it writes, and the
     /// branches of other kinds.
-    fn tagged_and_kinds(union: &Union) -> (Vec<(ShapeRef, Option<String>)>, Vec<ShapeRef>) {
+    fn tagged_and_kinds(union: &Union) -> (Vec<(ShapeKey, Option<String>)>, Vec<ShapeKey>) {
         let tagged = union
             .variants
             .iter()
@@ -6866,7 +7225,7 @@ mod tests {
         }
         assert_eq!(tagged, expected);
         // The string is the one branch of another kind, and it reads as the string it lists.
-        let [ShapeRef::Key(string)] = kinds.as_slice() else {
+        let [string] = kinds.as_slice() else {
             eyre::bail!("one branch of another kind: {kinds:?}");
         };
         assert_eq!(
@@ -6921,7 +7280,7 @@ mod tests {
             .map(|variant| variant.aliases.as_slice())
             .collect();
         assert_eq!(aliases, [&["Point".to_owned()][..], &[][..]]);
-        let [ShapeRef::Key(list)] = kinds.as_slice() else {
+        let [list] = kinds.as_slice() else {
             eyre::bail!("one branch of another kind: {kinds:?}");
         };
         assert!(matches!(shapes.get(list), Some(Shape::Array { .. })));
@@ -6950,9 +7309,8 @@ mod tests {
         );
     }
 
-    /// Beside a string, objects that share a spelling of their tag name no branch by it, an
-    /// earlier listed number takes the payloads of a later plain one, and a `null` hidden in a
-    /// union of its own is no variant, so each union still degrades.
+    /// Beside a string, objects that share a spelling of their tag name no branch by it, and an
+    /// earlier listed number takes the payloads of a later plain one, so each union still degrades.
     #[test_util::test]
     fn what_the_kind_and_tag_reading_cannot_settle_still_degrades() {
         let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
@@ -6972,22 +7330,16 @@ mod tests {
                 {"type": "integer"},
                 reference("Square"),
             ]},
-            "Nothing": {"oneOf": [
-                {"oneOf": [{"type": "null"}]},
-                reference("Circle"),
-                reference("Square"),
-            ]},
         })))?;
         assert_eq!(
             reported_at(&diagnostics, BreakageClass::WildUnion),
             [
-                "/components/schemas/Nothing",
                 "/components/schemas/Numbers",
                 "/components/schemas/Overlapping",
             ],
             "{diagnostics:?}"
         );
-        for name in ["Overlapping", "Numbers", "Nothing"] {
+        for name in ["Overlapping", "Numbers"] {
             assert_eq!(shape_of(&shapes, name)?, &Shape::Any, "{name}");
         }
     }
@@ -7207,7 +7559,7 @@ mod tests {
         let Shape::Struct(envelope) = shape_of(&shapes, "Envelope")? else {
             eyre::bail!("`Envelope` is a struct");
         };
-        let Some(ShapeRef::Key(flattened)) = &envelope.flattened else {
+        let Some(flattened) = &envelope.flattened else {
             eyre::bail!("the envelope's union is flattened: {envelope:?}");
         };
         assert_eq!(shapes.get(flattened), Some(&Shape::Any));
@@ -7550,16 +7902,12 @@ mod tests {
                 assert_eq!(installed, shape, "{key:?}");
                 continue;
             }
-            // Only the arbitrary JSON is typed, inside every `Option` it was in.
-            let (untyped, union) = untyped(installed);
-            assert_eq!(&untyped, shape, "{key:?}");
-            let union = union.ok_or_eyre("an admitted union is typed")?;
-            for kind in union.tag.iter().flat_map(|tag| &tag.kinds) {
-                match kind {
-                    ShapeRef::Key(key) => queue.push(key.clone()),
-                    ShapeRef::Inline(inner) => super::children(inner, &mut queue),
-                }
-            }
+            // Only the arbitrary JSON is typed.
+            assert_eq!(shape, &Shape::Any, "{key:?}");
+            let Shape::Union(union) = installed else {
+                eyre::bail!("an admitted union is typed: {installed:?}");
+            };
+            queue.extend(union.tag.iter().flat_map(|tag| &tag.kinds).cloned());
         }
         // What the branches of other kinds reach that classification did not.
         let mut reached = BTreeSet::new();
@@ -7577,18 +7925,6 @@ mod tests {
             .collect();
         assert_eq!(added, reached);
         Ok(admitted)
-    }
-
-    /// `shape` with the union inside its `Option`s back to arbitrary JSON, and that union.
-    fn untyped(shape: &Shape) -> (Shape, Option<&Union>) {
-        match shape {
-            Shape::Optional(ShapeRef::Inline(inner)) => {
-                let (inner, union) = untyped(inner);
-                (Shape::Optional(ShapeRef::Inline(Box::new(inner))), union)
-            }
-            Shape::Union(union) => (Shape::Any, Some(union)),
-            other => (other.clone(), None),
-        }
     }
 
     /// A union beside other kinds stays arbitrary JSON where settling read a variant's tag
@@ -7639,8 +7975,9 @@ mod tests {
         assert!(matches!(shape_of(&shapes, "Control")?, Shape::Union(_)));
         // How `Either` reads its tag and what its variants keep, by name.
         let reading = |shapes: &Shapes| -> eyre::Result<_> {
-            let (_, either) = untyped(shape_of(shapes, "Either")?);
-            let either = either.ok_or_eyre("`Either` is a union")?;
+            let Shape::Union(either) = payload_of(shapes, "Either")? else {
+                eyre::bail!("`Either` is a union");
+            };
             let tag = either.tag.as_ref().ok_or_eyre("`Either` is tagged")?;
             let mut members = Vec::new();
             for name in ["Labelled", "Marked"] {
@@ -7663,9 +8000,9 @@ mod tests {
     }
 
     /// A union beside other kinds that is nullable both by its `type` and by a branch is typed
-    /// inside both `Option`s.
+    /// inside the one `Option` it is.
     #[test_util::test]
-    fn a_union_beside_other_kinds_typed_keeps_every_option_around_it() {
+    fn a_union_beside_other_kinds_typed_keeps_the_option_around_it() {
         let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
         let (shapes, diagnostics) = shapes_admitting(with_schemas(json!({
             "Google": named_object("provider", &["google"]),
@@ -7681,13 +8018,7 @@ mod tests {
             },
         })))?;
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        let Shape::Optional(ShapeRef::Inline(outer)) = shape_of(&shapes, "Detection")? else {
-            eyre::bail!("`Detection` is optional");
-        };
-        let Shape::Optional(ShapeRef::Inline(inner)) = outer.as_ref() else {
-            eyre::bail!("`Detection` is optional twice: {outer:?}");
-        };
-        assert!(matches!(inner.as_ref(), Shape::Union(_)), "{inner:?}");
+        assert!(matches!(payload_of(&shapes, "Detection")?, Shape::Union(_)));
     }
 
     /// A bundle whose roots reach a string only through a union beside other kinds adds it when
@@ -7724,9 +8055,7 @@ mod tests {
         let resolved = resolve::resolve(parsed, &mut ctx);
         assert_eq!(installs_only_what_it_admits(&resolved)?.len(), 1);
         let shapes = classify(&resolved, IntegerWidth::Wide, &mut ctx);
-        let ShapeRef::Key(off) = component_key(&shapes, "Off")? else {
-            eyre::bail!("a component is a key");
-        };
+        let off = component_key(&shapes, "Off")?;
         assert!(
             matches!(shapes.get(&off), Some(Shape::StringEnum(_))),
             "{:?}",
@@ -7774,12 +8103,36 @@ mod tests {
             let Shape::Struct(live) = shape_of(&shapes, "Live")? else {
                 eyre::bail!("`Live` is a struct");
             };
-            let super::ShapeRef::Key(entry) = &live.fields[0].shape else {
-                eyre::bail!("`entry` has a shape of its own");
-            };
-            let address = shapes.address(entry).map(ToString::to_string);
+            let address = shapes
+                .address(&live.fields[0].shape)
+                .map(ToString::to_string);
             assert_eq!(address.as_deref(), Some(at));
         }
+    }
+
+    /// A bundle whose root reaches a nullable type only as a variant names what the variant is.
+    #[test_util::test]
+    fn a_bundle_names_a_nullable_type_only_a_variant_reaches() {
+        let bundle = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {
+                "Code": {"type": ["string", "null"]},
+                "Choice": {"anyOf": [{"$ref": "#/definitions/Code"}, {"type": "boolean"}]},
+            },
+        });
+        let input = crate::SchemaInput {
+            namespaces: vec!["/definitions".to_owned()],
+            roots: vec![crate::SchemaRoot {
+                name: "Choice".to_owned(),
+                direction: crate::doc::Direction::Sent,
+            }],
+        };
+        let mut ctx = Ctx::new();
+        let parsed = crate::bundle::read(bundle, &input, &mut ctx)?;
+        let resolved = resolve::resolve(parsed, &mut ctx);
+        let shapes = classify(&resolved, IntegerWidth::Wide, &mut ctx);
+        let code = component_key(&shapes, "Code")?;
+        assert_eq!(shapes.get(&code), Some(&Shape::Scalar(Scalar::String)));
     }
 
     /// Scalar data two typed unions share is classified and reported once, and scalar data only a

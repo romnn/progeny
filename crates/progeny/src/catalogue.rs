@@ -214,9 +214,9 @@ fn wiring(class: BreakageClass) -> Wiring {
             "A": {"oneOf": [{"$ref": "#/components/schemas/B"}]},
             "B": {"oneOf": [{"$ref": "#/components/schemas/A"}]},
         }))),
-        // A union listing itself beside `null`: a decoder handed anything else reads it again
-        // as the same union.
-        BreakageClass::NonConsumingCycle => Wiring::Fixture(document(json!({
+        // A union listing itself beside `null` admits `null` alone, which is what it is typed as.
+        // Lowering still breaks such a cycle, and no known document reaches it.
+        BreakageClass::NonConsumingCycle => Wiring::Dissolved(document(json!({
             "A": {"oneOf": [{"$ref": "#/components/schemas/A"}, {"type": "null"}]},
         }))),
         // A base listing its one subtype, which extends it back: merged whole, the subtype would

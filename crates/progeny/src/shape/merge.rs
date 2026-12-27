@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Number, Value};
 
 use super::listed::Narrowed;
-use super::{Docs, MAX_FIXED_ARRAY, Part, Reading, ShapeKey};
+use super::{Docs, MAX_FIXED_ARRAY, Null, Part, Reading, ShapeKey};
 use crate::doc::Direction;
 use crate::resolve::ResolvedDocument;
 use crate::schema::{Schema, SchemaId, SchemaObject, TypeName};
@@ -20,21 +20,29 @@ use crate::schema::{Schema, SchemaId, SchemaObject, TypeName};
 const MAX_PARTS: usize = 512;
 
 /// The key of the shape written at `id`.
+pub(crate) fn key_of(resolved: &ResolvedDocument, id: SchemaId) -> ShapeKey {
+    merged_key(resolved, &[id])
+}
+
+/// The key of the shape all of these schemas describe together.
 ///
 /// Follows `$ref` and flattens `allOf`, collecting the schemas that actually constrain the value.
 /// A schema that only points somewhere — `{$ref: X}`, `{allOf: [X]}`, `{$ref: X, description: …}` —
 /// contributes nothing of its own and so drops out of the key entirely, which is what makes a
 /// reference position share a type with its target instead of copying it.
+/// So does one that says only "X, or `null`", because whether `null` is a value is a part of the key
+/// of its own ([`super::null`]).
+/// Where X is the schema's own subtype, it is the base of a family instead.
 /// An `allOf` member naming the base of a family the schema belongs to contributes that base as an
 /// inherited base ([`super::inheritance`]).
-/// A walk cut short at [`MAX_PARTS`] keeps `id` among the parts, so a key that lost schemas never
+/// A walk cut short at [`MAX_PARTS`] keeps `ids` among the parts, so a key that lost schemas never
 /// looks like the one schema it kept.
-pub(crate) fn key_of(resolved: &ResolvedDocument, id: SchemaId) -> ShapeKey {
+fn merged_key(resolved: &ResolvedDocument, ids: &[SchemaId]) -> ShapeKey {
     let mut parts = Vec::new();
     // By reading as well as by schema, so a base reached in full after it was reached as an
     // inherited base is still expanded.
     let mut seen = BTreeSet::new();
-    let mut stack = vec![Part::full(id)];
+    let mut stack: Vec<Part> = ids.iter().map(|&id| Part::full(id)).collect();
     let mut truncated = false;
     while let Some(current) = stack.pop() {
         if !seen.insert(current) {
@@ -44,13 +52,10 @@ pub(crate) fn key_of(resolved: &ResolvedDocument, id: SchemaId) -> ShapeKey {
             truncated = true;
             continue;
         }
-        match current.reading {
-            Reading::Full => {}
+        if current.reading == Reading::InheritedBase {
             // The base refers to nothing itself, which the rule that recognized it checked.
-            Reading::InheritedBase => {
-                parts.push(current);
-                continue;
-            }
+            parts.push(current);
+            continue;
         }
         match resolved.schema(current.id) {
             // `true` accepts anything, so it constrains nothing and adds nothing to a merge.
@@ -63,33 +68,155 @@ pub(crate) fn key_of(resolved: &ResolvedDocument, id: SchemaId) -> ShapeKey {
                 for &member in object.all_of.iter().flatten() {
                     stack.push(super::inheritance::part(resolved, current.id, member));
                 }
-                if constrains(object) {
+                if let Some(nullable) = Nullable::of(resolved, current.id)
+                    && !super::inheritance::lists_subtypes(resolved, current.id)
+                {
+                    stack.push(Part::full(nullable.other));
+                    if !nullable.alone {
+                        parts.push(Part::beside_null(current.id));
+                    }
+                } else if constrains(object) {
                     parts.push(current);
                 }
             }
         }
     }
-    if parts.is_empty() || (truncated && !parts.contains(&Part::full(id))) {
-        // Nothing constrains the value, or not everything that does was reached: the key holds the
-        // schema itself, which classifies as "any" alone.
-        parts.push(Part::full(id));
+    if truncated {
+        parts.extend(ids.iter().map(|&id| Part::full(id)));
     }
-    ShapeKey::new(parts)
+    if parts.is_empty() {
+        // Nothing constrains the value: the key holds the schema itself, which classifies as "any"
+        // alone.
+        parts.extend(ids.first().map(|&id| Part::full(id)));
+    }
+    ShapeKey::new(parts, super::null::of(resolved, ids))
 }
 
-/// The key of the shape all of these schemas describe together.
-fn merged_key(resolved: &ResolvedDocument, ids: &[SchemaId]) -> ShapeKey {
-    let mut parts: Vec<Part> = Vec::new();
-    for &id in ids {
-        parts.extend_from_slice(key_of(resolved, id).parts());
+/// A schema that says "this other schema, or `null`" in its `oneOf` or `anyOf`.
+///
+/// `anyOf: [T, {type: null}]` is how 3.1 writes a nullable reference, and what 3.0's
+/// `nullable: true` beside a composition becomes.
+/// A schema that lists values beside its union is none, because [`narrow_listed`] reads the list
+/// against the whole union, `null` included.
+/// Neither is one that speaks of members, because what each of the two says of its undeclared ones
+/// holds for those the other declares, and a merge holds it only for those nothing declares.
+/// It may declare members beside a union, which has none itself.
+pub(super) struct Nullable {
+    /// The branch that is not `null`.
+    pub(super) other: SchemaId,
+    /// Whether the schema says nothing else about the value.
+    pub(super) alone: bool,
+}
+
+impl Nullable {
+    pub(super) fn of(resolved: &ResolvedDocument, id: SchemaId) -> Option<Self> {
+        let Schema::Object(object) = resolved.schema(id) else {
+            return None;
+        };
+        if object.enumeration.is_some()
+            || object.constant.is_some()
+            || object.pattern_properties.is_some()
+            || limits_undeclared(resolved, object)
+        {
+            return None;
+        }
+        let ((Some(branches), None) | (None, Some(branches))) = (&object.any_of, &object.one_of)
+        else {
+            return None;
+        };
+        let mut others = branches.iter().filter(|&&id| !is_null(resolved, id));
+        let (Some(&other), None) = (others.next(), others.next()) else {
+            return None;
+        };
+        let beside_union = || {
+            matches!(resolved.schema(other), Schema::Object(union) if says_only_a_union(union))
+                && Self::of(resolved, other).is_none()
+        };
+        if branches.len() < 2 || (object.properties.is_some() && !beside_union()) {
+            return None;
+        }
+        Some(Self {
+            other,
+            alone: says_only_a_union(object),
+        })
     }
-    ShapeKey::new(parts)
+}
+
+/// Whether a schema refuses or types the members it does not declare.
+pub(super) fn limits_undeclared(resolved: &ResolvedDocument, object: &SchemaObject) -> bool {
+    let rest = object.additional_properties;
+    rest.is_some_and(|rest| !matches!(resolved.schema(rest), Schema::Bool(true)))
+}
+
+/// Whether the schema at `id` is `null` alone, or refers to one that is.
+pub(super) fn is_null(resolved: &ResolvedDocument, id: SchemaId) -> bool {
+    matches!(resolved.schema(referred(resolved, id)), Schema::Object(object)
+        if super::null::is_named_alone(object))
+}
+
+/// Each schema that is written as the branch beside `null`, with the schema that lists both.
+///
+/// A type is named after the outer one and carries its documentation.
+pub(super) fn beside_null(resolved: &ResolvedDocument) -> BTreeMap<SchemaId, SchemaId> {
+    let schemas = resolved.schemas().iter();
+    let nullable = schemas.filter_map(|(id, _)| Some((Nullable::of(resolved, id)?.other, id)));
+    nullable.collect()
+}
+
+/// The schema that the one at `id` only refers to, through `$ref` or an `allOf` of one, or `id`
+/// itself.
+fn referred(resolved: &ResolvedDocument, id: SchemaId) -> SchemaId {
+    let mut current = id;
+    let mut seen = BTreeSet::new();
+    while seen.insert(current)
+        && let Some(next) = refers_to(resolved, current)
+    {
+        current = next;
+    }
+    current
+}
+
+/// The one schema that the one at `id` refers to where it says nothing else about the value.
+pub(super) fn refers_to(resolved: &ResolvedDocument, id: SchemaId) -> Option<SchemaId> {
+    let Schema::Object(object) = resolved.schema(id) else {
+        return None;
+    };
+    if constrains(object) {
+        return None;
+    }
+    match (resolved.follow(id), object.all_of.as_deref()) {
+        (Some(target), None) => Some(target),
+        (None, Some([member])) => Some(*member),
+        _ => None,
+    }
+}
+
+/// Whether a schema says nothing about the value beside its `oneOf` or `anyOf`.
+pub(super) fn says_only_a_union(object: &SchemaObject) -> bool {
+    let union = SchemaObject {
+        any_of: object.any_of.clone(),
+        one_of: object.one_of.clone(),
+        ..annotations(object)
+    };
+    union == *object
+}
+
+/// The branches of the unions a key declares, as they are written.
+pub(super) fn branches(resolved: &ResolvedDocument, key: &ShapeKey) -> Vec<SchemaId> {
+    let dispatching = key.parts().iter().filter(|part| part.dispatches());
+    let objects = dispatching.filter_map(|part| match resolved.schema(part.id) {
+        Schema::Object(object) => Some(object),
+        Schema::Bool(_) => None,
+    });
+    let unions = objects.flat_map(|object| object.any_of.iter().chain(&object.one_of));
+    unions.flatten().copied().collect()
 }
 
 /// The schema that declares each shape that merges several, the earliest where more than one of
 /// those that `roots` lead to does.
 ///
 /// Such a shape is none of the schemas it merges, which often are components of their own.
+/// The key is the shape's apart from `null`.
 pub(super) fn composed(
     resolved: &ResolvedDocument,
     roots: Vec<SchemaId>,
@@ -112,31 +239,18 @@ pub(super) fn composed(
         let Schema::Object(object) = resolved.schema(id) else {
             continue;
         };
-        let merges = object.all_of.is_some() || resolved.follow(id).is_some();
-        if !merges || refers_to(resolved, id).is_some() {
+        let nullable = Nullable::of(resolved, id);
+        let merges = object.all_of.is_some() || resolved.follow(id).is_some() || nullable.is_some();
+        let refers = refers_to(resolved, id).is_some() || nullable.is_some_and(|it| it.alone);
+        if !merges || refers {
             continue;
         }
-        let key = key_of(resolved, id);
+        let key = key_of(resolved, id).with(Null::Never);
         if key.parts().len() > 1 {
             composed.entry(key).or_insert(id);
         }
     }
     composed
-}
-
-/// The one schema that the one at `id` refers to where it says nothing else about the value.
-pub(super) fn refers_to(resolved: &ResolvedDocument, id: SchemaId) -> Option<SchemaId> {
-    let Schema::Object(object) = resolved.schema(id) else {
-        return None;
-    };
-    if constrains(object) {
-        return None;
-    }
-    match (resolved.follow(id), object.all_of.as_deref()) {
-        (Some(target), None) => Some(target),
-        (None, Some([member])) => Some(*member),
-        _ => None,
-    }
 }
 
 /// Whether a schema says anything about the *value*, as opposed to about itself.
@@ -206,6 +320,8 @@ pub(crate) struct Discriminated {
 #[derive(Debug, Default)]
 pub(crate) struct View {
     pub(crate) types: Option<BTreeSet<TypeName>>,
+    /// Whether nothing but `null` is left of what the parts admit together.
+    pub(crate) only_null: bool,
     pub(crate) enumeration: Option<Vec<Value>>,
     pub(crate) constant: Option<Value>,
     /// Every declared property, with the key its schemas merge into.
@@ -279,7 +395,12 @@ pub(crate) fn view(resolved: &ResolvedDocument, key: &ShapeKey) -> View {
         fold_values(&mut view, object);
         match part.reading {
             Reading::Full => {
-                fold_dispatch(&mut view, object, resolved);
+                fold_discriminator(&mut view, object);
+                fold_union(&mut view, object, resolved);
+                fold_docs(&mut view, object);
+            }
+            Reading::BesideNull => {
+                fold_discriminator(&mut view, object);
                 fold_docs(&mut view, object);
             }
             // An inherited base dispatches to the subtype the value is already, and its title and
@@ -290,13 +411,6 @@ pub(crate) fn view(resolved: &ResolvedDocument, key: &ShapeKey) -> View {
         fold_array(&mut view, object, resolved, &mut items);
         fold_annotations(&mut view, object);
         note_uninterpreted(&mut view, object);
-    }
-
-    if view.conflict.is_none()
-        && let Some(types) = &mut view.types
-        && restores_null(resolved, key)
-    {
-        types.insert(TypeName::Null);
     }
 
     for (name, ids) in &view.declared {
@@ -323,16 +437,11 @@ pub(crate) fn view(resolved: &ResolvedDocument, key: &ShapeKey) -> View {
     if !items.is_empty() {
         view.items = Some(merged_key(resolved, &items));
     }
-    if !patterns.is_empty() {
+    if let Some((&first, rest)) = patterns.split_first() {
         // Uniform means every pattern names the same value schema; anything else has no single
         // element type and is reported rather than guessed at.
-        let first = patterns.first().map_or_else(
-            || ShapeKey::new(Vec::new()),
-            |&id| merged_key(resolved, &[id]),
-        );
-        let uniform = patterns
-            .iter()
-            .all(|&id| merged_key(resolved, &[id]) == first);
+        let first = key_of(resolved, first);
+        let uniform = rest.iter().all(|&id| key_of(resolved, id) == first);
         if uniform {
             view.uniform_pattern = Some(first);
         } else {
@@ -341,47 +450,35 @@ pub(crate) fn view(resolved: &ResolvedDocument, key: &ShapeKey) -> View {
     }
     remove_typed_array_bounds(&mut view);
     if key.is_branches() {
-        return branches_only(view);
+        view = branches_only(view);
+    } else {
+        if let Some(keyword) = presence_rule(resolved, key) {
+            view.union = None;
+            view.uninterpreted.push(keyword);
+        }
+        narrow_listed(resolved, key, &mut view);
     }
-    if let Some(keyword) = presence_rule(resolved, key) {
-        view.union = None;
-        view.uninterpreted.push(keyword);
-    }
-    narrow_listed(resolved, key, &mut view);
+    take_null_out(&mut view);
     view
 }
 
-/// Whether a key admits `null` although the types of its parts, intersected, do not.
-///
-/// Tools write a nullable reference as `type: [object, "null"]`, or 3.0's `type: object` with
-/// `nullable: true`, beside an `allOf` with the reference.
-/// Read to the letter, the referenced schema's `type: object` refuses the `null` again, and the
-/// `null` the document writes would say nothing.
-///
-/// So the `type` of a schema that lists `null` decides over those of its `$ref` and `allOf`, and
-/// the key admits `null` where every part whose `type` refuses it is composed by such a schema.
-/// A subtype that says `type: object` itself over a nullable base refuses it.
-/// A key holds each schema once, so one that is named both by a nullable reference and beside it
-/// counts as composed.
-pub(super) fn restores_null(resolved: &ResolvedDocument, key: &ShapeKey) -> bool {
-    let lists_null = |id: SchemaId| match resolved.schema(id) {
-        Schema::Object(object) => {
-            let types = object.types.as_ref()?;
-            Some(types.iter().any(|name| *name == TypeName::Null))
-        }
-        Schema::Bool(_) => None,
-    };
-    let ids = || key.parts().iter().map(|part| part.id());
-    let mut refusing = ids().filter(|&id| lists_null(id) == Some(false)).peekable();
-    if refusing.peek().is_none() {
-        return false;
+/// Leave what the schemas admit apart from `null`, which their key holds.
+fn take_null_out(view: &mut View) {
+    if let Some(types) = &mut view.types {
+        // A spelling that is no type still says that there are other values.
+        view.only_null |=
+            types.remove(&TypeName::Null) && types.is_empty() && view.unknown_types.is_empty();
     }
-    let composed: BTreeSet<SchemaId> = ids()
-        .filter(|&id| lists_null(id) == Some(true))
-        .flat_map(|id| key_of(resolved, id).parts)
-        .map(Part::id)
-        .collect();
-    refusing.all(|id| composed.contains(&id))
+    if let Some(values) = &mut view.enumeration {
+        let listed = values.len();
+        values.retain(|value| !value.is_null());
+        view.only_null |= values.is_empty() && listed > 0;
+    }
+    if let Some(branches) = &mut view.union {
+        let written = branches.len();
+        branches.retain(|branch| branch.null != Null::Only);
+        view.only_null |= branches.is_empty() && written > 0;
+    }
 }
 
 /// The keyword of a union that says only which of a schema's own members are present, as
@@ -721,7 +818,8 @@ fn listed_numbers(
 
 /// A schema with only the annotations of another, which say nothing about the values it admits.
 ///
-/// OpenAPI's `x-` extensions are among them, which carry tooling metadata.
+/// OpenAPI's `x-` extensions are among them, which carry tooling metadata, and its `example`, which
+/// 3.1 keeps beside JSON Schema's `examples`.
 /// Other keywords progeny does not know are not, because some validators act on keywords of their
 /// own.
 pub(super) fn annotations(object: &SchemaObject) -> SchemaObject {
@@ -738,7 +836,7 @@ pub(super) fn annotations(object: &SchemaObject) -> SchemaObject {
         unknown: object
             .unknown
             .iter()
-            .filter(|(keyword, _)| keyword.starts_with("x-"))
+            .filter(|(keyword, _)| keyword.starts_with("x-") || *keyword == "example")
             .map(|(keyword, value)| (keyword.clone(), value.clone()))
             .collect(),
         ..SchemaObject::default()
@@ -923,8 +1021,8 @@ fn fold_values(view: &mut View, object: &SchemaObject) {
     }
 }
 
-/// Fold the union a schema declares and the discriminator that tags it.
-fn fold_dispatch(view: &mut View, object: &SchemaObject, resolved: &ResolvedDocument) {
+/// Fold the discriminator that tags a schema's union, or the subtypes its mapping names.
+fn fold_discriminator(view: &mut View, object: &SchemaObject) {
     if let Some(discriminator) = &object.discriminator
         && view.discriminator.is_none()
         && let Some(property) = discriminator.property_name.clone()
@@ -934,6 +1032,10 @@ fn fold_dispatch(view: &mut View, object: &SchemaObject, resolved: &ResolvedDocu
             mapping: discriminator.mapping.clone().unwrap_or_default(),
         });
     }
+}
+
+/// Fold the union a schema declares.
+fn fold_union(view: &mut View, object: &SchemaObject, resolved: &ResolvedDocument) {
     for branches in [&object.one_of, &object.any_of] {
         let Some(branches) = branches else {
             continue;
@@ -1215,7 +1317,7 @@ fn access(resolved: &ResolvedDocument, id: SchemaId) -> (bool, bool) {
             pending.extend(schema.all_of.iter().flatten());
             for branches in [&schema.any_of, &schema.one_of].into_iter().flatten() {
                 if let [first, second] = *branches.as_slice() {
-                    let null = |id| super::listed::is_null(resolved, &key_of(resolved, id));
+                    let null = |id| is_null(resolved, id);
                     match (null(first), null(second)) {
                         (false, true) => pending.push(first),
                         (true, false) => pending.push(second),

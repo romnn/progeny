@@ -90,6 +90,17 @@
   `ComponentsSchemasChildPropertiesDetail` is `ChildDetail`, the place of a schema in an `allOf` is no
   part of a name, and an inline schema that extends a component is named after its place, no longer
   after the component with a number.
+- **Breaking: a nullable schema is its type or `null` wherever it is used.** What extends one with
+  `allOf` keeps its own members and required names, where it became the nullable type or arbitrary
+  JSON, and a member that is nullable twice is one `Option`. Types that were named beside an alias of
+  their `Option` take its name: `CreateImageRequestQuality0` is `CreateImageRequestQuality`. A
+  component that only makes another one nullable has no type of its own any more: `MaybePet` is
+  `Option<Pet>` where it is used.
+- **Breaking: a component that only refers to another one no longer names its type,** also where it
+  is listed first. The type has the name of the component it is written in, and configuration reaches
+  it by that name alone.
+- **Breaking: the `null` of a variant is the union's own.** The variants hold no `Option` and the union
+  is one, so a discriminated union with a nullable variant stays an enum where it was arbitrary JSON.
 
 ## v0.3.0
 

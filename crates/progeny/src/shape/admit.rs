@@ -13,8 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::classify::{self, Known};
-use super::discriminate::{Settlement, with_union};
-use super::{Discovered, Shape, ShapeKey, ShapeRef, Shapes, Struct, Union};
+use super::discriminate::Settlement;
+use super::{Discovered, Shape, ShapeKey, Shapes, Struct, Union};
 use crate::config::IntegerWidth;
 use crate::diag::Diagnostic;
 use crate::resolve::ResolvedDocument;
@@ -77,11 +77,7 @@ pub(super) fn admit(
         if !untagged {
             continue;
         }
-        // The union is arbitrary JSON inside every `Option` it was classified in.
-        let Some(fallback) = probe.shapes.get(key) else {
-            continue;
-        };
-        unions.insert(key.clone(), with_union(fallback, union.clone()));
+        unions.insert(key.clone(), Shape::Union(union.clone()));
         reached.append(&mut data);
     }
     let mut data = probe.classified;
@@ -106,14 +102,7 @@ fn intact_objects(shapes: &Shapes, union: &Union, settlement: &Settlement) -> bo
 }
 
 /// The plain struct of the settled graph a branch is, where it kept every property.
-fn intact<'a>(
-    shapes: &'a Shapes,
-    reference: &ShapeRef,
-    settlement: &Settlement,
-) -> Option<&'a Struct> {
-    let ShapeRef::Key(key) = reference else {
-        return None;
-    };
+fn intact<'a>(shapes: &'a Shapes, key: &ShapeKey, settlement: &Settlement) -> Option<&'a Struct> {
     let Some(Shape::Struct(structure)) = shapes.get(key) else {
         return None;
     };
@@ -141,23 +130,18 @@ impl Probe<'_> {
     /// shapes the union would add to the graph.
     fn scalar_data(
         &mut self,
-        reference: &ShapeRef,
+        key: &ShapeKey,
         depth: usize,
         reached: &mut BTreeSet<ShapeKey>,
     ) -> bool {
         if depth > MAX_DATA_DEPTH {
             return false;
         }
-        let shape = match reference {
-            ShapeRef::Inline(shape) => (**shape).clone(),
-            ShapeRef::Key(key) => {
-                if let Some(shape) = self.shapes.get(key) {
-                    shape.clone()
-                } else {
-                    reached.insert(key.clone());
-                    self.classify(key).clone()
-                }
-            }
+        let shape = if let Some(shape) = self.shapes.get(key) {
+            shape.clone()
+        } else {
+            reached.insert(key.clone());
+            self.classify(key).clone()
         };
         match &shape {
             Shape::Scalar(_) | Shape::Format(_) | Shape::StringEnum(_) => true,

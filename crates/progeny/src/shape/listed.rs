@@ -16,7 +16,7 @@
 
 use serde_json::Value;
 
-use super::{Part, ShapeKey};
+use super::{Null, Part, ShapeKey};
 use crate::resolve::ResolvedDocument;
 use crate::schema::{Schema, SchemaObject, TypeName};
 
@@ -88,7 +88,7 @@ pub(super) fn narrow(
 fn aliases(resolved: &ResolvedDocument, branches: &[ShapeKey], values: &[Value]) -> bool {
     let nulls = branches
         .iter()
-        .filter(|branch| is_null(resolved, branch))
+        .filter(|branch| branch.null == Null::Only)
         .count();
     // A `null` branch makes the kept union an `Option`, which is the schema's only where the
     // kept values include `null`.
@@ -98,17 +98,6 @@ fn aliases(resolved: &ResolvedDocument, branches: &[ShapeKey], values: &[Value])
         && branches
             .iter()
             .all(|branch| holds_only(resolved, branch, values))
-}
-
-/// Whether a branch is the `null` type, the one branch a union's reading peels off as an
-/// `Option` rather than counting it.
-pub(super) fn is_null(resolved: &ResolvedDocument, branch: &ShapeKey) -> bool {
-    branch.parts().iter().any(|&part| {
-        matches!(resolved.schema(part.id()), Schema::Object(object)
-        if object.types.as_ref().is_some_and(|types| {
-            types.iter().all(|name| *name == TypeName::Null)
-        }))
-    })
 }
 
 /// Whether a branch admits nothing but the given values: one of its parts lists values of its own,
@@ -217,7 +206,7 @@ pub(super) fn admits(
         })
     });
     // The merged view reads such a key as nullable, so its `null` is not surely refused.
-    if admission == Admission::No && value.is_null() && super::merge::restores_null(resolved, key) {
+    if admission == Admission::No && value.is_null() && key.admits_null() {
         return Admission::Unknown;
     }
     admission

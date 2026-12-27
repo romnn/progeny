@@ -1210,7 +1210,6 @@ mod tests {
             })
         };
         let document = with_schemas(json!({
-            // Both components are one type, which this one names.
             "Alias": {"$ref": "#/components/schemas/Target"},
             "Target": {
                 "properties": {"id": {"type": "string"}},
@@ -1225,9 +1224,9 @@ mod tests {
             .into(),
             ..Config::default()
         };
-        let (contracts, _) = contracts_of(document.clone(), &named("Alias"))?;
+        let (contracts, _) = contracts_of(document.clone(), &named("Target"))?;
         assert!(type_names(&contracts).contains(&"Source"));
-        assert!(contracts_of(document.clone(), &named("Target")).is_err());
+        assert!(contracts_of(document.clone(), &named("Alias")).is_err());
 
         // An entry for one struct leaves the union it shares with another one alone.
         let patch = json!({
@@ -1309,6 +1308,47 @@ mod tests {
                 .contains(&Derive::Eq)
         );
         assert!(!named(&contracts, "Full")?.derives().contains(&Derive::Eq));
+    }
+
+    /// The step to the branch beside `null` says nothing, so neither the type there nor those
+    /// inside it have it in their names.
+    #[test_util::test]
+    fn a_nullable_inline_shape_is_named_after_where_its_union_sits() {
+        let nullable = |schema: Value| json!({"anyOf": [schema, {"type": "null"}]});
+        let object = |member: Value| json!({"type": "object", "properties": {"by": member}});
+        let approval = nullable(object(nullable(object(json!({"type": "string"})))));
+        let (contracts, _) = contracts_of(
+            with_schemas(json!({"Transfer": object(approval)})),
+            &Config::default(),
+        )?;
+        assert_eq!(
+            type_names(&contracts),
+            ["Transfer", "TransferBy", "TransferByBy"]
+        );
+    }
+
+    /// A component that refers to another one leaves the shared type the name of the one it is written
+    /// in, wherever it stands and however either says that it may be `null`.
+    #[test_util::test]
+    fn the_component_that_declares_a_type_names_it() {
+        let reference = json!({"$ref": "#/components/schemas/User"});
+        let config = Config {
+            names: [("User".to_owned(), "Person".to_owned())].into(),
+            ..Config::default()
+        };
+        let nullable = |schema: Value| json!({"anyOf": [schema, {"type": "null"}]});
+        let listing = json!({"type": ["object", "null"], "properties": {"id": {"type": "string"}}});
+        for (author, user) in [
+            (reference.clone(), listing.clone()),
+            (nullable(reference.clone()), listing),
+            (nullable(reference), nullable(same_shape())),
+        ] {
+            let document = with_schemas(json!({"Author": author, "User": user}));
+            let (contracts, _) = contracts_of(document.clone(), &Config::default())?;
+            assert_eq!(type_names(&contracts), ["User"], "{author} {user}");
+            let (contracts, _) = contracts_of(document, &config)?;
+            assert_eq!(type_names(&contracts), ["Person"], "{author} {user}");
+        }
     }
 
     #[test_util::test]
@@ -1728,12 +1768,12 @@ mod tests {
             collapsed,
             [
                 (at("any"), CollapseKind::NullReadsAbsent),
-                (at("doubled"), CollapseKind::NullReadsAbsent),
+                (at("doubled"), CollapseKind::Presence),
                 (at("either"), CollapseKind::NullReadsAbsent),
                 (at("maybe"), CollapseKind::Presence),
                 (at("mixed"), CollapseKind::NullReadsAbsent),
                 (at("named"), CollapseKind::NullReadsAbsent),
-                (at("named_wrapped"), CollapseKind::NullReadsAbsent),
+                (at("named_wrapped"), CollapseKind::Presence),
                 (at("nothing"), CollapseKind::NullReadsAbsent),
                 (at("wrapped"), CollapseKind::Presence),
             ]

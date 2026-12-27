@@ -1294,7 +1294,6 @@ mod tests {
                             "note": {"type": ["string", "null"]},
                             "title": {"type": ["string", "null"]},
                         }},
-                        {"type": "null"},
                     ]},
                     "encoding": encoding,
                 }}},
@@ -1339,7 +1338,6 @@ mod tests {
             "multipart/form-data": {"schema": {"anyOf": [
                 {"type": "object", "required": ["note"],
                  "properties": {"note": {"type": ["string", "null"]}}},
-                {"type": "null"},
             ]}},
         }}}});
         let (_, diagnostics) = model_of(document)?;
