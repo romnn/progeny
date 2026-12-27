@@ -160,6 +160,22 @@ pub(super) fn run(
         }
     }
 
+    // A name from a title or a position gives way to one a component or the configuration has,
+    // whichever is lowered first.
+    let components = lower.components.iter().filter(|(key, name)| {
+        let at = lower.address(key).to_string();
+        config.name_for(Some(name), &at).is_none()
+    });
+    let names = components
+        .map(|(_, name)| name)
+        .chain(config.names.values());
+    let names: Vec<RustIdent> = names
+        .map(|name| RustIdent::type_name(std::slice::from_ref(name)))
+        .collect();
+    for name in &names {
+        lower.namer.keep(name);
+    }
+
     // Only a component forces a name for a shape that has an anonymous form.
     // An inline position contributes its *name* — so a struct inside a request body is called
     // after the operation, unless its own title names it — but a query parameter whose schema is
@@ -395,7 +411,7 @@ impl Lower<'_> {
             let wanted = RustIdent::type_name(std::slice::from_ref(chosen));
             // A configured name joins the namer like any auto-derived one, so later claims step
             // around it instead of colliding into an `E0428` in source the caller never wrote.
-            if !self.namer.take(&wanted) {
+            if !self.namer.take_own(&wanted) {
                 self.name_conflicts.push(NameConflict {
                     chosen: chosen.clone(),
                     at: address.clone(),
@@ -408,7 +424,10 @@ impl Lower<'_> {
             (titled, true)
         } else {
             {
-                let named = self.namer.claim(&segments);
+                let named = match component {
+                    Some(_) => self.namer.claim_own(&segments),
+                    None => self.namer.claim(&segments),
+                };
                 if named.collided_with.is_some() {
                     // The sentence names no identifier on purpose: a detail that varies per
                     // occurrence cannot be aggregated, and `zoom` alone collides 19 times. The count
@@ -492,12 +511,7 @@ impl Lower<'_> {
             return None;
         }
         let wanted = RustIdent::type_name(&[title]);
-        let reserved = self
-            .components
-            .values()
-            .chain(self.config.names.values())
-            .any(|name| RustIdent::type_name(std::slice::from_ref(name)) == wanted);
-        if reserved || !self.namer.take(&wanted) {
+        if !self.namer.take(&wanted) {
             // The sentence names no identifier, so the record aggregates like the positional one.
             ctx.report(Diagnostic::new(
                 BreakageClass::CollidingTypeName,

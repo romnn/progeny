@@ -9,7 +9,7 @@
 //! * The wire name is always kept in the contract. Renaming is a Rust-side concern; the bytes on
 //!   the wire are decided by the document and nothing else.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use heck::{ToSnakeCase, ToUpperCamelCase};
 
@@ -219,6 +219,7 @@ pub(crate) const REPORT: [&str; 7] = [
 #[derive(Debug, Default)]
 pub(crate) struct Namer {
     taken: BTreeMap<String, u32>,
+    kept: BTreeSet<String>,
 }
 
 /// A name, and whether it had to be changed to stay unique.
@@ -233,7 +234,13 @@ impl Namer {
     pub(crate) fn holding(names: &[&str]) -> Self {
         Self {
             taken: names.iter().map(|name| ((*name).to_owned(), 1)).collect(),
+            kept: BTreeSet::new(),
         }
+    }
+
+    /// Keep a name for the type that asks for it as its own, whichever type is named first.
+    pub(crate) fn keep(&mut self, name: &RustIdent) {
+        self.kept.insert(name.as_str().to_owned());
     }
 
     /// Claim a name built from these segments.
@@ -242,26 +249,27 @@ impl Namer {
     /// a name that says where it came from is worth more than a short one, and only then a counter.
     pub(crate) fn claim(&mut self, segments: &[String]) -> Named {
         let wanted = RustIdent::type_name(segments);
-        if self.take(&wanted) {
+        let taken = self.take(&wanted);
+        self.named(wanted, taken)
+    }
+
+    /// Claim a name that is the type's own, which may be one that [`Self::keep`] holds.
+    pub(crate) fn claim_own(&mut self, segments: &[String]) -> Named {
+        let wanted = RustIdent::type_name(segments);
+        let taken = self.take_own(&wanted);
+        self.named(wanted, taken)
+    }
+
+    fn named(&mut self, wanted: RustIdent, taken: bool) -> Named {
+        if taken {
             return Named {
                 ident: wanted,
                 collided_with: None,
             };
         }
-        for index in 2..u32::MAX {
-            let candidate = wanted.suffixed(index);
-            if self.take(&candidate) {
-                return Named {
-                    ident: candidate,
-                    collided_with: Some(wanted),
-                };
-            }
-        }
-        // Unreachable in practice: `u32::MAX` distinct suffixes for one name would need a document
-        // no machine can hold. Returning the wanted name keeps this total.
         Named {
-            ident: wanted,
-            collided_with: None,
+            ident: self.suffixed(&wanted),
+            collided_with: Some(wanted),
         }
     }
 
@@ -274,16 +282,25 @@ impl Namer {
         if self.take(&ident) {
             return ident;
         }
-        for index in 2..u32::MAX {
-            let candidate = ident.suffixed(index);
-            if self.take(&candidate) {
-                return candidate;
-            }
-        }
-        ident
+        self.suffixed(&ident)
     }
 
+    /// The first free name that is `wanted` with a number.
+    fn suffixed(&mut self, wanted: &RustIdent) -> RustIdent {
+        let mut candidates = (2..u32::MAX).map(|index| wanted.suffixed(index));
+        let free = candidates.find(|candidate| self.take(candidate));
+        // `u32::MAX` distinct suffixes for one name would need a document no machine can hold, and
+        // returning the wanted name keeps this total.
+        free.unwrap_or_else(|| wanted.clone())
+    }
+
+    /// Take a name that nothing has and that is kept for no other type.
     pub(crate) fn take(&mut self, candidate: &RustIdent) -> bool {
+        !self.kept.contains(candidate.as_str()) && self.take_own(candidate)
+    }
+
+    /// Take a name for the type it is kept for.
+    pub(crate) fn take_own(&mut self, candidate: &RustIdent) -> bool {
         let slot = self.taken.entry(candidate.as_str().to_owned()).or_default();
         *slot += 1;
         *slot == 1
