@@ -2730,6 +2730,82 @@ mod tests {
         }
     }
 
+    /// The field beside a flattened union takes its member before the union sees it, so the schema is
+    /// arbitrary JSON where a branch says more of the member than the field would keep.
+    #[test_util::test]
+    fn a_member_beside_a_union_keeps_what_a_branch_says_of_undeclared_ones() {
+        let object =
+            |member: &str| json!({"type": "object", "properties": {member: {"type": "string"}}});
+        let tagged = |kind: &str| {
+            json!({
+                "type": "object",
+                "required": ["kind"],
+                "properties": {"kind": {"type": "string", "enum": [kind]}},
+            })
+        };
+        let text = json!({"type": "string"});
+        let maybe_text = json!({"anyOf": [text, {"type": "null"}]});
+        let itself = json!({"$ref": "#/components/schemas/Directory"});
+        let list = |item: Value| json!({"type": "array", "items": item});
+        let (home, homes) = (object("label"), list(object("label")));
+        let patterns = json!({"^h": object("id"), "^x-": text});
+        for (home, keyword, others, kept) in [
+            (&home, "additionalProperties", object("id"), false),
+            (&home, "patternProperties", patterns.clone(), false),
+            (
+                &home,
+                "additionalProperties",
+                json!({"patternProperties": patterns}),
+                false,
+            ),
+            (&homes, "additionalProperties", list(object("id")), false),
+            (&home, "additionalProperties", object("label"), true),
+            (&home, "additionalProperties", json!({}), true),
+            // A scalar has nothing in it to lose, and no value is of two kinds.
+            (&text, "additionalProperties", maybe_text, true),
+            (&homes, "additionalProperties", object("id"), true),
+            (&itself, "additionalProperties", json!({}), true),
+        ] {
+            let mut local = tagged("local");
+            local[keyword] = others.clone();
+            let mut path = json!({"type": "object", "required": ["path"],
+                                  "properties": {"path": {"type": "string"}}});
+            path[keyword] = others.clone();
+            let mut nested = tagged("local");
+            nested["anyOf"] = json!([
+                path,
+                {"type": "object", "required": ["url"], "properties": {"url": {"type": "string"}}},
+            ]);
+            for branch in [local, nested] {
+                let (shapes, diagnostics) = shapes_of(with_schemas(json!({
+                    "Directory": {
+                        "type": "object",
+                        "properties": {"home": home},
+                        "oneOf": [branch, tagged("remote")],
+                    },
+                    "Either": {"anyOf": [object("kind"), itself]},
+                    "Or": {"anyOf": [itself, text]},
+                })))?;
+                let directory = shape_of(&shapes, "Directory")?;
+                let flattened = matches!(directory, Shape::Struct(it) if it.flattened.is_some());
+                assert_eq!(flattened, kept, "{home}, {others}: {directory:?}");
+                assert_eq!(*directory == Shape::Any, !kept, "{home}, {others}");
+                // An object tried before it would drop `home`, and it would take every string.
+                if !kept {
+                    assert_eq!(
+                        shape_of(&shapes, "Either")?,
+                        &Shape::Any,
+                        "{home}, {others}"
+                    );
+                    assert_eq!(shape_of(&shapes, "Or")?, &Shape::Any, "{home}, {others}");
+                }
+                let mut found = diagnostics.iter();
+                let reported = found.any(|it| it.detail().contains("`home` beside"));
+                assert_eq!(reported, !kept, "{home}, {others}: {diagnostics:?}");
+            }
+        }
+    }
+
     /// A branch that is itself members beside a union flattens too, so the outer struct keeps
     /// its own members, as `schemars` exports a flattened enum one of whose variants flattens
     /// another (#167).
@@ -3075,7 +3151,7 @@ mod tests {
         assert!(degrades_for_members_beside(
             json!({ "ImageUserInput": patterned }),
             "ImageUserInput",
-            "`detail`, `type`",
+            "`detail`, `type`, the members its `patternProperties` describes",
         )?);
         // A branch that is not an object has no members to sit beside the struct's.
         let branch = json!({"type": "string"});
