@@ -246,6 +246,13 @@ pub(crate) fn view(resolved: &ResolvedDocument, key: &ShapeKey) -> View {
         note_uninterpreted(&mut view, object);
     }
 
+    if view.conflict.is_none()
+        && let Some(types) = &mut view.types
+        && restores_null(resolved, key)
+    {
+        types.insert(TypeName::Null);
+    }
+
     for (name, ids) in properties {
         view.properties.insert(name, merged_key(resolved, &ids));
     }
@@ -295,6 +302,39 @@ pub(crate) fn view(resolved: &ResolvedDocument, key: &ShapeKey) -> View {
     }
     narrow_listed(resolved, key, &mut view);
     view
+}
+
+/// Whether a key admits `null` although the types of its parts, intersected, do not.
+///
+/// Tools write a nullable reference as `type: [object, "null"]`, or 3.0's `type: object` with
+/// `nullable: true`, beside an `allOf` with the reference.
+/// Read to the letter, the referenced schema's `type: object` refuses the `null` again, and the
+/// `null` the document writes would say nothing.
+///
+/// So the `type` of a schema that lists `null` decides over those of its `$ref` and `allOf`, and
+/// the key admits `null` where every part whose `type` refuses it is composed by such a schema.
+/// A subtype that says `type: object` itself over a nullable base refuses it.
+/// A key holds each schema once, so one that is named both by a nullable reference and beside it
+/// counts as composed.
+pub(super) fn restores_null(resolved: &ResolvedDocument, key: &ShapeKey) -> bool {
+    let lists_null = |id: SchemaId| match resolved.schema(id) {
+        Schema::Object(object) => {
+            let types = object.types.as_ref()?;
+            Some(types.iter().any(|name| *name == TypeName::Null))
+        }
+        Schema::Bool(_) => None,
+    };
+    let ids = || key.parts().iter().map(|part| part.id());
+    let mut refusing = ids().filter(|&id| lists_null(id) == Some(false)).peekable();
+    if refusing.peek().is_none() {
+        return false;
+    }
+    let composed: BTreeSet<SchemaId> = ids()
+        .filter(|&id| lists_null(id) == Some(true))
+        .flat_map(|id| key_of(resolved, id).parts)
+        .map(Part::id)
+        .collect();
+    refusing.all(|id| composed.contains(&id))
 }
 
 /// The keyword of a union that says only which of a schema's own members are present, as

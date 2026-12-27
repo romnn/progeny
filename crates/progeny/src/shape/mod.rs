@@ -1325,6 +1325,37 @@ mod tests {
         );
     }
 
+    /// A schema's own `type` says whether it admits `null`, and a schema it composes does not take
+    /// the `null` away again.
+    #[test_util::test]
+    fn a_schema_that_lists_null_keeps_it_beside_an_all_of() {
+        let user = json!({"$ref": "#/components/schemas/User"});
+        let nullable = json!({"type": ["object", "null"], "allOf": [user]});
+        let (shapes, _) = shapes_of(with_schemas(json!({
+            "User": {"type": "object", "properties": {"name": {"type": "string"}}},
+            "Level": {"type": "string", "enum": ["low", "high"]},
+            "Reference": nullable,
+            "Enumerated": {
+                "type": ["string", "null"],
+                "allOf": [{"$ref": "#/components/schemas/Level"}],
+            },
+            "Extended": {
+                "type": ["object", "null"],
+                "allOf": [user, {"type": "object", "properties": {"id": {"type": "string"}}}],
+            },
+            // A schema that says nothing about the type refuses no `null`.
+            "Described": {"allOf": [{"$ref": "#/components/schemas/Reference"}, {"minProperties": 1}]},
+            // What composes a nullable schema and says `object` itself admits none.
+            "Subtype": {"type": "object", "allOf": [{"$ref": "#/components/schemas/Reference"}]},
+        })))?;
+        for name in ["Reference", "Enumerated", "Extended", "Described"] {
+            let shape = shape_of(&shapes, name)?;
+            assert!(matches!(shape, Shape::Optional(_)), "{name}: {shape:?}");
+        }
+        let subtype = shape_of(&shapes, "Subtype")?;
+        assert!(matches!(subtype, Shape::Struct(_)), "{subtype:?}");
+    }
+
     #[test_util::test]
     fn a_property_two_branches_disagree_about_is_merged_one_level_down() {
         let (shapes, diagnostics) = shapes_of(with_schemas(json!({

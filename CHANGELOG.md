@@ -71,6 +71,9 @@
 - **Breaking: a component or an operation gives way to the names of the generated modules.** A component
   `Site` becomes `Site2` under lenient decoding, and an operation `new` becomes `new2`, as for any other
   name that is taken. A `names` entry that asks for one of them is refused. Most of these did not compile.
+- **Breaking: a schema that lists `null` beside an `allOf` keeps it.** Tools write a nullable reference as
+  `type: object` with `nullable: true`, or `type: [object, "null"]`, beside an `allOf`; its generated type
+  refused the `null` and is now an `Option`.
 
 ## v0.3.0
 
