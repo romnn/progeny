@@ -240,6 +240,7 @@ pub(super) fn capture_member(used: &mut Namer) -> FieldContract {
         rust_name: used.unique(RustIdent::field("extra")),
         // A flattened member has no wire name of its own: it *is* the leftovers.
         wire_name: String::new(),
+        declared_in: None,
         ty: TypeRef::Map(Box::new(TypeRef::Value)),
         presence: Presence::Required,
         one_way: None,

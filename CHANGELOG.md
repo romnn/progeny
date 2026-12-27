@@ -76,6 +76,20 @@
   refused the `null` and is now an `Option`.
 - **A paginated stream ends at a next cursor that is written as no parameter,** such as an empty list. It
   asked for the first page again and never ended.
+- **Breaking: a component that extends an earlier one is known by its own name.** Configuration reaches
+  it, where its keys were refused, and an entry for the component it extends no longer applies to it: a
+  `type-unknown-fields` policy or a derive wanted on both needs an entry for each. A `names` entry keyed
+  by pointer names the place that gives the type its name, not a schema inside it.
+- **Breaking: an anonymous type that `type-derives`, `type-unknown-fields`, `extra-derives` or
+  `json-schema` names by its pointer is no longer merged into an identical one,** which lost the entry
+  without a word.
+- **Breaking: a member is reported where it is written,** also one that a type takes over from a schema
+  it extends, by diagnostics as by `Site::pointer`, and a `nullability-overrides` entry on such a member
+  is kept. An `accept` entry may need the new location.
+- **Breaking: the types inside a schema that extends another are named after it.**
+  `ComponentsSchemasChildPropertiesDetail` is `ChildDetail`, the place of a schema in an `allOf` is no
+  part of a name, and an inline schema that extends a component is named after its place, no longer
+  after the component with a number.
 
 ## v0.3.0
 

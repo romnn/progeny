@@ -43,6 +43,7 @@ pub struct Site {
     type_name: &'static str,
     origin: &'static str,
     member: Option<&'static str>,
+    declared_in: Option<&'static str>,
 }
 
 impl Site {
@@ -58,6 +59,7 @@ impl Site {
             type_name,
             origin,
             member,
+            declared_in: None,
         }
     }
 
@@ -93,7 +95,8 @@ impl Site {
         match self.member() {
             Some(member) => {
                 let escaped = member.replace('~', "~0").replace('/', "~1");
-                format!("{}/properties/{escaped}", self.origin())
+                let object = self.declared_in.unwrap_or(self.origin);
+                format!("{object}/properties/{escaped}")
             }
             None => self.origin().to_owned(),
         }
@@ -126,6 +129,7 @@ pub struct MemberSite {
     type_name: &'static str,
     origin: &'static str,
     member: &'static str,
+    declared_in: Option<&'static str>,
 }
 
 impl MemberSite {
@@ -137,6 +141,18 @@ impl MemberSite {
             type_name,
             origin,
             member,
+            declared_in: None,
+        }
+    }
+
+    /// The same member, which another object than the type's own declares: the pointer of a schema
+    /// the type extends.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn declared_in(self, object: &'static str) -> Self {
+        Self {
+            declared_in: Some(object),
+            ..self
         }
     }
 
@@ -162,7 +178,12 @@ impl MemberSite {
     /// The general site, which is what a report keys this member's entries at.
     #[must_use]
     pub const fn site(self) -> Site {
-        Site::new(self.type_name, self.origin, Some(self.member))
+        Site {
+            type_name: self.type_name,
+            origin: self.origin,
+            member: Some(self.member),
+            declared_in: self.declared_in,
+        }
     }
 
     /// The JSON Pointer of the member's schema, which is what an override would be keyed by.

@@ -475,6 +475,7 @@ fn object(view: &View) -> Shape {
         .iter()
         .map(|(name, key)| Field {
             wire: name.clone(),
+            declared: view.declared.get(name).cloned().unwrap_or_default(),
             shape: ShapeRef::Key(key.clone()),
             required: match view.required_in.get(name) {
                 Some(&direction) => Required::In(direction),
@@ -482,7 +483,6 @@ fn object(view: &View) -> Shape {
                 None => Required::Never,
             },
             docs: view.property_docs.get(name).cloned().unwrap_or_default(),
-            default: view.property_defaults.get(name).cloned(),
             read_only: view.read_only.contains(name),
             write_only: view.write_only.contains(name),
         })

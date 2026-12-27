@@ -86,6 +86,59 @@ fn merged_key(resolved: &ResolvedDocument, ids: &[SchemaId]) -> ShapeKey {
     ShapeKey::new(parts)
 }
 
+/// The schema that declares each shape that merges several, the earliest where more than one of
+/// those that `roots` lead to does.
+///
+/// Such a shape is none of the schemas it merges, which often are components of their own.
+pub(super) fn composed(
+    resolved: &ResolvedDocument,
+    roots: Vec<SchemaId>,
+) -> BTreeMap<ShapeKey, SchemaId> {
+    let mut reached = BTreeSet::new();
+    let mut pending = roots;
+    while let Some(id) = pending.pop() {
+        if reached.insert(id)
+            && let Schema::Object(object) = resolved.schema(id)
+        {
+            object.applied(|child| pending.push(child));
+            pending.extend(resolved.follow(id));
+            let mapping = object.discriminator.iter().flat_map(|it| &it.mapping);
+            let targets = mapping.flat_map(|mapping| mapping.values());
+            pending.extend(targets.filter_map(|target| resolved.discriminator_target(target)));
+        }
+    }
+    let mut composed = BTreeMap::new();
+    for id in reached {
+        let Schema::Object(object) = resolved.schema(id) else {
+            continue;
+        };
+        let merges = object.all_of.is_some() || resolved.follow(id).is_some();
+        if !merges || refers_to(resolved, id).is_some() {
+            continue;
+        }
+        let key = key_of(resolved, id);
+        if key.parts().len() > 1 {
+            composed.entry(key).or_insert(id);
+        }
+    }
+    composed
+}
+
+/// The one schema that the one at `id` refers to where it says nothing else about the value.
+pub(super) fn refers_to(resolved: &ResolvedDocument, id: SchemaId) -> Option<SchemaId> {
+    let Schema::Object(object) = resolved.schema(id) else {
+        return None;
+    };
+    if constrains(object) {
+        return None;
+    }
+    match (resolved.follow(id), object.all_of.as_deref()) {
+        (Some(target), None) => Some(target),
+        (None, Some([member])) => Some(*member),
+        _ => None,
+    }
+}
+
 /// Whether a schema says anything about the *value*, as opposed to about itself.
 ///
 /// Annotations are excluded deliberately — see the module documentation in
@@ -157,6 +210,8 @@ pub(crate) struct View {
     pub(crate) constant: Option<Value>,
     /// Every declared property, with the key its schemas merge into.
     pub(crate) properties: BTreeMap<String, ShapeKey>,
+    /// The schemas that declare each of them, in the order of the key's parts.
+    pub(crate) declared: BTreeMap<String, Vec<SchemaId>>,
     /// The members every payload carries, whichever way it travels.
     pub(crate) required: BTreeSet<String>,
     /// The members that only payloads travelling the given way carry, because OpenAPI applies
@@ -166,7 +221,6 @@ pub(crate) struct View {
     pub(crate) required_in: BTreeMap<String, Direction>,
     /// Per-property annotations, read from the position that carries them.
     pub(crate) property_docs: BTreeMap<String, Docs>,
-    pub(crate) property_defaults: BTreeMap<String, Value>,
     pub(crate) read_only: BTreeSet<String>,
     pub(crate) write_only: BTreeSet<String>,
     pub(crate) additional: Option<ShapeKey>,
@@ -208,7 +262,6 @@ pub(crate) struct View {
 /// Fold every part of a key into one view.
 pub(crate) fn view(resolved: &ResolvedDocument, key: &ShapeKey) -> View {
     let mut view = View::default();
-    let mut properties: BTreeMap<String, Vec<SchemaId>> = BTreeMap::new();
     let mut additional: Vec<SchemaId> = Vec::new();
     let mut items: Vec<SchemaId> = Vec::new();
     let mut patterns: Vec<SchemaId> = Vec::new();
@@ -233,14 +286,7 @@ pub(crate) fn view(resolved: &ResolvedDocument, key: &ShapeKey) -> View {
             // description say what the base is rather than what the subtype is.
             Reading::InheritedBase => {}
         }
-        fold_object(
-            &mut view,
-            object,
-            resolved,
-            &mut properties,
-            &mut additional,
-            &mut patterns,
-        );
+        fold_object(&mut view, object, resolved, &mut additional, &mut patterns);
         fold_array(&mut view, object, resolved, &mut items);
         fold_annotations(&mut view, object);
         note_uninterpreted(&mut view, object);
@@ -253,8 +299,9 @@ pub(crate) fn view(resolved: &ResolvedDocument, key: &ShapeKey) -> View {
         types.insert(TypeName::Null);
     }
 
-    for (name, ids) in properties {
-        view.properties.insert(name, merged_key(resolved, &ids));
+    for (name, ids) in &view.declared {
+        view.properties
+            .insert(name.clone(), merged_key(resolved, ids));
     }
     // In JSON Schema the markers are annotations, and `required` holds whatever they say.
     // Both together say that the member never travels, which no document means.
@@ -1003,12 +1050,11 @@ fn fold_object(
     view: &mut View,
     object: &SchemaObject,
     resolved: &ResolvedDocument,
-    properties: &mut BTreeMap<String, Vec<SchemaId>>,
     additional: &mut Vec<SchemaId>,
     patterns: &mut Vec<SchemaId>,
 ) {
     for (name, &id) in object.properties.iter().flatten() {
-        properties.entry(name.clone()).or_default().push(id);
+        view.declared.entry(name.clone()).or_default().push(id);
         property_annotations(view, resolved, name, id);
     }
     for name in object.required.iter().flatten() {
@@ -1139,11 +1185,6 @@ fn property_annotations(view: &mut View, resolved: &ResolvedDocument, name: &str
     };
     if !docs.is_empty() {
         view.property_docs.entry(name.to_owned()).or_insert(docs);
-    }
-    if let Some(default) = &property.default {
-        view.property_defaults
-            .entry(name.to_owned())
-            .or_insert_with(|| default.clone());
     }
     let (read_only, write_only) = access(resolved, id);
     if read_only {
