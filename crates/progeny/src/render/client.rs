@@ -920,6 +920,21 @@ fn stream(
             Wrap::Box => quote! { ::std::boxed::Box::new(#value) },
         });
     let assign = quote! { page_request.params.#cursor = #value; };
+    let mut params = operation.params_at(Location::Query);
+    let sent = params
+        .find(|param| param.rust_name == pagination.cursor_param)
+        .filter(|_| pagination.cursor_vanishes)
+        .map(|param| {
+            let value = param_value(param);
+            let pairs = query_pairs(param);
+            quote! {
+                // One that is written as no parameter would ask for the first page again.
+                let next = next.filter(|value| {
+                    let value = #value;
+                    !#pairs.is_empty()
+                });
+            }
+        });
     // A page whose arm types a header is its payload, and the walk starts at its body.
     let body = success_arms(operation)
         .first()
@@ -927,8 +942,13 @@ fn stream(
         .then(|| quote! { .body });
     let page = page_walk(pagination, body.as_ref(), contracts, config, decoding);
     let docs = format!(
-        " Every item of every page, following `{}` until the service stops sending one.",
-        pagination.cursor_param
+        " Every item of every page, following `{}` until the service stops sending one{}.",
+        pagination.cursor_param,
+        if pagination.cursor_vanishes {
+            " or sends one that is written as no parameter"
+        } else {
+            ""
+        }
     );
     let errors = if decoding.is_lenient() {
         quote! {
@@ -979,6 +999,7 @@ fn stream(
                         #assign
                     }
                     #page
+                    #sent
                     // The end of the stream is the service declining to send a next cursor, which
                     // is the only signal the declaration gives and the only one this trusts. A page
                     // that came back empty is not the same statement and does not stop it.
@@ -1474,13 +1495,11 @@ fn url_query(operation: &OperationContract) -> TokenStream {
         .filter(|param| param.style.allow_reserved())
         .map(|param| {
             let field = ident(&param.rust_name);
-            let wire = &param.wire_name;
-            let style = style_tokens(param.style.style());
-            let explode = param.style.explode();
             let value_of = param_value(param);
+            let pairs = query_pairs(param);
             let body = quote! {
                 let value = #value_of;
-                reserved.extend(support::style::query_pairs(#wire, &value, #style, #explode));
+                reserved.extend(#pairs);
             };
             read_param(param, &field, &body)
         })
@@ -1507,13 +1526,11 @@ fn query(operation: &OperationContract) -> TokenStream {
         .filter(|param| !param.style.allow_reserved())
         .map(|param| {
             let field = ident(&param.rust_name);
-            let wire = &param.wire_name;
-            let style = style_tokens(param.style.style());
-            let explode = param.style.explode();
             let value_of = param_value(param);
+            let pairs = query_pairs(param);
             let body = quote! {
                 let value = #value_of;
-                query.extend(support::style::query_pairs(#wire, &value, #style, #explode));
+                query.extend(#pairs);
             };
             read_param(param, &field, &body)
         })
@@ -2385,6 +2402,14 @@ fn request_name(operation: &OperationContract) -> proc_macro2::Ident {
 
 fn ident(name: &RustIdent) -> proc_macro2::Ident {
     format_ident!("{}", name.as_str())
+}
+
+/// The pairs that a query parameter is written as, from its JSON value in `value`.
+fn query_pairs(param: &ParamContract) -> TokenStream {
+    let wire = &param.wire_name;
+    let style = style_tokens(param.style.style());
+    let explode = param.style.explode();
+    quote! { support::style::query_pairs(#wire, &value, #style, #explode) }
 }
 
 /// The JSON value a parameter is serialized from.

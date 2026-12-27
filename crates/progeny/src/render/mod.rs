@@ -3299,6 +3299,49 @@ mod tests {
             nullable.contains("page_request.params.cursor = ::std::option::Option::Some(cursor);"),
             "{nullable}"
         );
+        // Text always says something, so nothing has to be left out.
+        let compact: String = nullable.split_whitespace().collect();
+        assert!(!compact.contains("next.filter"), "{nullable}");
+    }
+
+    /// An empty list is written as no parameter, which asks for the first page again, so the
+    /// stream ends there.
+    #[test_util::test]
+    fn a_paginated_stream_ends_at_a_cursor_that_is_written_as_nothing() {
+        let list = json!({"type": "array", "items": {"type": "string"}});
+        let document = json!({
+            "openapi": "3.1.0",
+            "paths": {"/orders": {"get": {
+                "operationId": "listOrders",
+                "parameters": [{"name": "after", "in": "query", "schema": list}],
+                "responses": {"200": {"description": "a page", "content": {"application/json": {
+                    "schema": {"type": "object", "properties": {"orders": list, "next": list}},
+                }}}},
+            }}},
+        });
+        let pagination = crate::config::Pagination {
+            cursor_param: "after".to_owned(),
+            next_cursor: "next".to_owned(),
+            items: "orders".to_owned(),
+        };
+        let config = Config {
+            pagination: [("list_orders".to_owned(), pagination)].into(),
+            ..Config::default()
+        };
+        let files = files(document, &config)?;
+        let client = files.get(camino::Utf8Path::new("src/client.rs"));
+        let client = client.ok_or_eyre("a client")?;
+        syn::parse_file(client)?;
+        // The function that writes the parameter decides, and what it decides on goes on.
+        let compact: String = client.split_whitespace().collect();
+        let kept = concat!(
+            "letnext=next.filter(|value|{",
+            "letvalue=::serde_json::to_value(value).unwrap_or(::serde_json::Value::Null);",
+            r#"!support::style::query_pairs("after",&value,support::style::Style::Form,true,)"#,
+            ".is_empty()});",
+            "letstate=next.map(",
+        );
+        assert!(compact.contains(kept), "{client}");
     }
 
     #[test_util::test]

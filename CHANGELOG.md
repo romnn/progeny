@@ -74,6 +74,8 @@
 - **Breaking: a schema that lists `null` beside an `allOf` keeps it.** Tools write a nullable reference as
   `type: object` with `nullable: true`, or `type: [object, "null"]`, beside an `allOf`; its generated type
   refused the `null` and is now an `Option`.
+- **A paginated stream ends at a next cursor that is written as no parameter,** such as an empty list. It
+  asked for the first page again and never ended.
 
 ## v0.3.0
 

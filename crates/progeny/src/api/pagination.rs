@@ -26,6 +26,9 @@ pub(crate) struct PaginationContract {
     pub(crate) cursor_param: RustIdent,
     /// What the params field holds the cursor in, from the outside in.
     pub(crate) cursor_wraps: Vec<Wrap>,
+    /// Whether the cursor can be a value that is written as no parameter, such as an empty list,
+    /// which asks for the first page again.
+    pub(crate) cursor_vanishes: bool,
     /// Member path to the next cursor, one step per member.
     pub(crate) next_cursor: Vec<Step>,
     /// Member path to the page's items, one step per member.
@@ -150,10 +153,10 @@ fn resolve(
         operation,
         "next-cursor",
     )?;
-    // An absent next cursor is the only thing that ends the stream, so a member that is always
-    // present would loop forever. Required rather than worked around: the alternatives — stopping
-    // on an empty string, on an empty page — are conventions the declaration did not state and this
-    // has no business assuming. Judged by what the description declares rather than by the
+    // Having no next cursor to send is the only thing that ends the stream, so a member that is
+    // always present would loop forever. Required rather than worked around: the alternatives —
+    // stopping on an empty string, on an empty page — are conventions the declaration did not state
+    // and this has no business assuming. Judged by what the description declares rather than by the
     // member's type: in a read form every member is an `Option`, and the one the service always
     // sends is no less always sent for it.
     if cursor_presence == Presence::Required {
@@ -189,6 +192,15 @@ fn resolve(
     Ok(PaginationContract {
         cursor_param: cursor.rust_name.clone(),
         cursor_wraps: optional.into_iter().chain(param_wraps).collect(),
+        cursor_vanishes: !cursor.style.content()
+            && !matches!(
+                param_ty,
+                TypeRef::String
+                    | TypeRef::Integer(_)
+                    | TypeRef::F64
+                    | TypeRef::Bool
+                    | TypeRef::Format(_)
+            ),
         next_cursor,
         items,
         item,
