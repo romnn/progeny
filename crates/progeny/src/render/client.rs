@@ -920,6 +920,23 @@ fn stream(
             Wrap::Box => quote! { ::std::boxed::Box::new(#value) },
         });
     let assign = quote! { page_request.params.#cursor = #value; };
+    let mut params = operation.params_at(Location::Query);
+    let sent = params
+        .find(|param| param.rust_name == pagination.cursor_param)
+        .filter(|_| pagination.cursor_vanishes)
+        .map(|param| {
+            let wire = &param.wire_name;
+            let style = style_tokens(param.style.style());
+            let explode = param.style.explode();
+            let value = param_value(param);
+            quote! {
+                // One that is written as no parameter would ask for the first page again.
+                let next = next.filter(|value| {
+                    let value = #value;
+                    !support::style::query_pairs(#wire, &value, #style, #explode).is_empty()
+                });
+            }
+        });
     // A page whose arm types a header is its payload, and the walk starts at its body.
     let body = success_arms(operation)
         .first()
@@ -979,6 +996,7 @@ fn stream(
                         #assign
                     }
                     #page
+                    #sent
                     // The end of the stream is the service declining to send a next cursor, which
                     // is the only signal the declaration gives and the only one this trusts. A page
                     // that came back empty is not the same statement and does not stop it.

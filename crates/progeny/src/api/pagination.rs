@@ -26,6 +26,9 @@ pub(crate) struct PaginationContract {
     pub(crate) cursor_param: RustIdent,
     /// What the params field holds the cursor in, from the outside in.
     pub(crate) cursor_wraps: Vec<Wrap>,
+    /// Whether the cursor can be a value that is written as no parameter, such as an empty list,
+    /// which asks for the first page again.
+    pub(crate) cursor_vanishes: bool,
     /// Member path to the next cursor, one step per member.
     pub(crate) next_cursor: Vec<Step>,
     /// Member path to the page's items, one step per member.
@@ -189,6 +192,14 @@ fn resolve(
     Ok(PaginationContract {
         cursor_param: cursor.rust_name.clone(),
         cursor_wraps: optional.into_iter().chain(param_wraps).collect(),
+        cursor_vanishes: !matches!(
+            contracts.unaliased(&param_ty),
+            TypeRef::String
+                | TypeRef::Integer(_)
+                | TypeRef::F64
+                | TypeRef::Bool
+                | TypeRef::Format(_)
+        ),
         next_cursor,
         items,
         item,
