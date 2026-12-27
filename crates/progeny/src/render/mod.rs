@@ -3300,7 +3300,8 @@ mod tests {
             "{nullable}"
         );
         // Text always says something, so nothing has to be left out.
-        assert!(!nullable.contains("next.filter"), "{nullable}");
+        let compact: String = nullable.split_whitespace().collect();
+        assert!(!compact.contains("next.filter"), "{nullable}");
     }
 
     /// An empty list is written as no parameter, which asks for the first page again, so the
@@ -3331,8 +3332,16 @@ mod tests {
         let client = files.get(camino::Utf8Path::new("src/client.rs"));
         let client = client.ok_or_eyre("a client")?;
         syn::parse_file(client)?;
-        // The same writing that sends the parameter decides.
-        assert_eq!(client.matches("support::style::query_pairs").count(), 2);
+        // The function that writes the parameter decides, and what it decides on goes on.
+        let compact: String = client.split_whitespace().collect();
+        let kept = concat!(
+            "letnext=next.filter(|value|{",
+            "letvalue=::serde_json::to_value(value).unwrap_or(::serde_json::Value::Null);",
+            r#"!support::style::query_pairs("after",&value,support::style::Style::Form,true,)"#,
+            ".is_empty()});",
+            "letstate=next.map(",
+        );
+        assert!(compact.contains(kept), "{client}");
     }
 
     #[test_util::test]
