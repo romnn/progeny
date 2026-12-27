@@ -1351,6 +1351,43 @@ mod tests {
         }
     }
 
+    /// A component has its own name, whichever type is lowered first, and a name from a position steps
+    /// around it.
+    #[test_util::test]
+    fn a_position_does_not_take_the_name_of_a_component() {
+        let document = with_schemas(json!({
+            "User": {"type": "object", "properties": {"role": same_shape()}},
+            "UserRole": {"type": "object", "properties": {"scope": {"type": "string"}}},
+        }));
+        let (contracts, diagnostics) = contracts_of(document, &Config::default())?;
+        let mut names = type_names(&contracts);
+        names.sort_unstable();
+        assert_eq!(names, ["User", "UserRole", "UserRole2"]);
+        let role = named(&contracts, "UserRole")?.origin().to_string();
+        assert_eq!(role, "/components/schemas/UserRole");
+        let reported = diagnostics.iter().map(|found| found.location().to_string());
+        let reported: Vec<String> = reported.collect();
+        assert_eq!(reported, ["/components/schemas/User/properties/role"]);
+    }
+
+    /// A component with a configured name leaves its own to whoever asks for it.
+    #[test_util::test]
+    fn a_renamed_component_leaves_its_name_to_a_position() {
+        let document = with_schemas(json!({
+            "User": {"type": "object", "properties": {"role": same_shape()}},
+            "UserRole": {"type": "object", "properties": {"scope": {"type": "string"}}},
+        }));
+        let config = Config {
+            names: [("UserRole".to_owned(), "AccountRole".to_owned())].into(),
+            ..Config::default()
+        };
+        let (contracts, diagnostics) = contracts_of(document, &config)?;
+        let mut names = type_names(&contracts);
+        names.sort_unstable();
+        assert_eq!(names, ["AccountRole", "User", "UserRole"]);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
     #[test_util::test]
     fn an_inline_shape_is_named_after_where_it_sits() {
         let (contracts, _) = contracts_of(

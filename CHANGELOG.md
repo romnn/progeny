@@ -76,6 +76,8 @@
   refused the `null` and is now an `Option`.
 - **A paginated stream ends at a next cursor that is written as no parameter,** such as an empty list. It
   asked for the first page again and never ended.
+- **Breaking: a component keeps its name when an inline schema asks for the same one.** The inline schema's
+  type gets the number: with a `role` in `User`, the component `UserRole` was `UserRole2`.
 - **Breaking: a component that extends an earlier one is known by its own name.** Configuration reaches
   it, where its keys were refused, and an entry for the component it extends no longer applies to it: a
   `type-unknown-fields` policy or a derive wanted on both needs an entry for each. A `names` entry keyed
