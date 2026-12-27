@@ -102,7 +102,7 @@ pub(super) fn run(
         resolved,
         shapes,
         config,
-        uploads: upload_bodies(resolved, shapes),
+        uploads: upload_bodies(resolved, shapes, ctx),
         namer: match config.decoding {
             Decoding::Lenient => Namer::holding(&name::REPORT),
             Decoding::Strict => Namer::default(),
@@ -709,14 +709,12 @@ impl Lower<'_> {
             let nullable = matches!(self.shapes.get(&field.shape), Some(Shape::Optional(_)))
                 || (field.required == Required::Never && self.holds_null(&field.shape));
             let carries_null = self.holds_null(self.shapes.payload(&field.shape));
-            let inner = self.key(&field.shape, ctx);
             // A binary member of a multipart body is a file part, and a file part is bytes plus
             // metadata no `String` carries.
-            let inner = if multipart_body {
-                upload_shape(self.shapes, &field.shape, 0).unwrap_or(inner)
-            } else {
-                inner
-            };
+            let upload = multipart_body.then(|| upload_shape(self.shapes, &field.shape, 0));
+            let inner = upload
+                .flatten()
+                .unwrap_or_else(|| self.key(&field.shape, ctx));
             let position = field.declared.first();
             let position = position.map_or_else(JsonPointer::root, |&id| {
                 self.resolved.schemas().address(id).clone()
@@ -1406,15 +1404,16 @@ struct UploadBodies {
 ///
 /// The upload object form on a wire the document types as a plain string would change that wire
 /// silently, so a body any other position can see keeps its ordinary type for them.
-fn upload_bodies(resolved: &ResolvedDocument, shapes: &Shapes) -> UploadBodies {
+fn upload_bodies(resolved: &ResolvedDocument, shapes: &Shapes, ctx: &mut Ctx) -> UploadBodies {
     let positions = wire_positions(resolved);
     // Each multipart position is resolved to the core key its struct lowers under before
     // anything else looks at it — see [`core_key`].
-    let multipart: Vec<ShapeKey> = positions
+    let multipart: BTreeSet<ShapeKey> = positions
         .multipart
         .iter()
         .map(|key| core_key(shapes, key))
         .collect();
+    report_files_in_json(resolved, shapes, &multipart, ctx);
     // Everything a non-multipart position can see, plus everything *below* a multipart body's
     // own fields. A file member only ever references a binary scalar, which has no members to
     // retype, so seeding every child never makes a legitimate upload root need a second form.
@@ -1489,33 +1488,107 @@ pub(super) fn spelled(presence: Presence, skip: SkipRule, inner: TypeRef) -> Typ
 /// member is not binary-shaped and keeps its lowered type.
 ///
 /// Wrappers that keep the member a file part are looked through: an optional file is still a
-/// file, and an array of files is one part per file. The decision — and the wrapper structure of
-/// the answer — is the *shape's*, because a `$ref` to a named binary alias lowers to the
-/// component's bare name, and judging the lowered type alone would keep the JSON spelling where
-/// the wire wants a file part. Anything that is not binary-shaped — a nested object, a plain
-/// string — answers `None` and stays a JSON part with its own rules.
+/// file, and an array of files is one part per file.
+/// A union of one file and a list of files is one part per file either way, which the list says for
+/// both.
+///
+/// The decision — and the wrapper structure of the answer — is the *shape's*, because a `$ref` to a
+/// named binary alias lowers to the component's bare name, and judging the lowered type alone would
+/// keep the JSON spelling where the wire wants a file part. Anything that is not binary-shaped — a
+/// nested object, a plain string — answers `None` and stays a JSON part with its own rules.
 fn upload_shape(shapes: &Shapes, key: &ShapeKey, depth: usize) -> Option<TypeRef> {
     if depth > 16 {
         return None;
     }
     match shapes.get(key)? {
-        Shape::Format(Format::Binary) => Some(TypeRef::Upload),
         Shape::Optional(inner) => Some(TypeRef::Option(Box::new(upload_shape(
             shapes,
             inner,
             depth + 1,
         )?))),
         Shape::Alias(inner) => upload_shape(shapes, inner, depth + 1),
-        Shape::Array { item: Some(item) } => Some(TypeRef::Vec(Box::new(upload_shape(
+        Shape::Array { item: Some(item) } => {
+            Some(TypeRef::Vec(Box::new(file_shape(shapes, item, 0)?)))
+        }
+        Shape::FixedArray { item, len } => {
+            Some(TypeRef::Array(Box::new(file_shape(shapes, item, 0)?), *len))
+        }
+        Shape::Union(union) if union.tag.is_none() => {
+            let files = |ty| match ty {
+                TypeRef::Vec(item) => *item == TypeRef::Upload,
+                ty => ty == TypeRef::Upload,
+            };
+            let mut variants = union.variants.iter();
+            let all = variants
+                .all(|variant| upload_shape(shapes, &variant.shape, depth + 1).is_some_and(files));
+            all.then(|| TypeRef::Vec(Box::new(TypeRef::Upload)))
+        }
+        _ => file_shape(shapes, key, 0),
+    }
+}
+
+/// [`upload_shape`] for one part: a file, optional or not.
+fn file_shape(shapes: &Shapes, key: &ShapeKey, depth: usize) -> Option<TypeRef> {
+    if depth > 16 {
+        return None;
+    }
+    match shapes.get(key)? {
+        Shape::Format(Format::Binary) => Some(TypeRef::Upload),
+        Shape::Optional(inner) => Some(TypeRef::Option(Box::new(file_shape(
             shapes,
-            item,
+            inner,
             depth + 1,
         )?))),
-        Shape::FixedArray { item, len } => Some(TypeRef::Array(
-            Box::new(upload_shape(shapes, item, depth + 1)?),
-            *len,
-        )),
+        Shape::Alias(inner) => file_shape(shapes, inner, depth + 1),
         _ => None,
+    }
+}
+
+/// Whether a member can hold a file, alone, in a list or as a variant.
+fn holds_file(shapes: &Shapes, key: &ShapeKey, seen: &mut BTreeSet<ShapeKey>) -> bool {
+    if !seen.insert(key.clone()) {
+        return false;
+    }
+    match shapes.get(key) {
+        Some(Shape::Format(Format::Binary)) => true,
+        Some(
+            Shape::Optional(inner)
+            | Shape::Alias(inner)
+            | Shape::Array { item: Some(inner) }
+            | Shape::FixedArray { item: inner, .. },
+        ) => holds_file(shapes, inner, seen),
+        Some(Shape::Union(union)) => {
+            let mut variants = union.variants.iter();
+            variants.any(|variant| holds_file(shapes, &variant.shape, seen))
+        }
+        _ => false,
+    }
+}
+
+/// Report the members of multipart bodies whose files are sent as text, because a form has no parts
+/// for all that the member can be.
+fn report_files_in_json(
+    resolved: &ResolvedDocument,
+    shapes: &Shapes,
+    bodies: &BTreeSet<ShapeKey>,
+    ctx: &mut Ctx,
+) {
+    let structures = bodies.iter().filter_map(|key| body_struct(shapes, key));
+    for field in structures.flat_map(|structure| &structure.fields) {
+        let Some(&declared) = field.declared.first() else {
+            continue;
+        };
+        if upload_shape(shapes, &field.shape, 0).is_none()
+            && holds_file(shapes, &field.shape, &mut BTreeSet::new())
+        {
+            ctx.report(Diagnostic::new(
+                BreakageClass::UnsupportedConstruct,
+                Action::Degrade,
+                resolved.schemas().address(declared).clone(),
+                "a form has no parts for all that this member of a multipart body can be, so the \
+                 files in it are sent as text and not as uploads",
+            ));
+        }
     }
 }
 
