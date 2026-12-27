@@ -298,7 +298,7 @@ fn united(
     at: &JsonPointer,
 ) -> Shape {
     // Members beside the union that no branch reads are a struct with the union flattened.
-    if let Some(structure) = flattened(resolved, view, key, branches) {
+    if let Some(structure) = flattened(resolved, view, key, branches, reports, at) {
         return structure;
     }
     let shape = match &view.discriminator {
@@ -1258,14 +1258,31 @@ fn names_its_subtypes(resolved: &ResolvedDocument, view: &View, key: &ShapeKey) 
 /// - `P` says what its other members are, with `additionalProperties` or `patternProperties`,
 ///   because the union reads those members too;
 /// - the discriminator names a member of `P`, because the union could not read its own tag.
+///
+/// It is arbitrary JSON where [`flattens`] finds a member that its field would not keep whole.
 fn flattened(
     resolved: &ResolvedDocument,
     view: &View,
     key: &ShapeKey,
     branches: &[ShapeKey],
+    reports: &mut Vec<Diagnostic>,
+    at: &JsonPointer,
 ) -> Option<Shape> {
-    if !flattens(resolved, view, branches) {
-        return None;
+    let lost = flattens(resolved, view, branches)?;
+    if !lost.is_empty() {
+        degrade(
+            reports,
+            at,
+            BreakageClass::UnsupportedConstruct,
+            &format!(
+                "this schema declares {} beside its `oneOf`/`anyOf`, and the \
+                 `additionalProperties` or `patternProperties` of a branch say more of them, which \
+                 their fields would drop; the value is typed as arbitrary JSON so that no member is \
+                 lost",
+                lost.join(", ")
+            ),
+        );
+        return Some(Shape::Any);
     }
     let Shape::Struct(mut structure) = object(view) else {
         return None;
@@ -1274,8 +1291,9 @@ fn flattened(
     Some(Shape::Struct(structure))
 }
 
-/// Whether [`flattened`] reads a view's members and its union `branches` as a struct, by the
-/// rules it lists.
+/// Whether a view's members and its union `branches` can be a struct, by the rules [`flattened`]
+/// lists, and then the members whose fields would lose what a branch says of them, each named for
+/// the diagnostic.
 ///
 /// A branch that is itself members beside a union is an object when it flattens by the same
 /// rules, and its union's members count as its own. Each branch is summarized once per call, and a
@@ -1283,8 +1301,42 @@ fn flattened(
 /// each other, does not flatten.
 /// A view [`key`] degrades before it reads the union flattens nothing, because it becomes
 /// arbitrary JSON.
-fn flattens(resolved: &ResolvedDocument, view: &View, branches: &[ShapeKey]) -> bool {
-    flattens_within(resolved, view, branches, &mut BTreeMap::new(), 0)
+///
+/// The fields take their members before a branch sees them, and a branch's `additionalProperties`
+/// and `patternProperties` speak of every member it does not name.
+/// Where one of them says more than the field keeps, the schema is arbitrary JSON as well.
+fn flattens(
+    resolved: &ResolvedDocument,
+    view: &View,
+    branches: &[ShapeKey],
+) -> Option<Vec<String>> {
+    let mut summaries = BTreeMap::new();
+    if !flattens_within(resolved, view, branches, &mut summaries, 0) {
+        return None;
+    }
+    let mut said = BTreeSet::new();
+    for part in summaries.keys().flat_map(ShapeKey::parts) {
+        if let Schema::Object(object) = resolved.schema(part.id()) {
+            let patterns = object.pattern_properties.iter().flatten();
+            let others = patterns
+                .map(|(_, &id)| id)
+                .chain(object.additional_properties);
+            said.extend(others.map(|id| merge::key_of(resolved, id)));
+        }
+    }
+    let kind = |key: &ShapeKey| declared_kind(&merge::view(resolved, key));
+    let kept = |member: &ShapeKey| {
+        let held = kind(member);
+        said.iter().all(|other| match (held, kind(other)) {
+            // A scalar is one value, which the field holds whole.
+            (Some(Kind::String | Kind::Number | Kind::Boolean | Kind::Null), _) => true,
+            // No value is of two kinds.
+            (Some(held), Some(other)) if held != other => true,
+            _ => lands_intact(resolved, Some(other), Some(member), 0),
+        })
+    };
+    let lost = view.properties.iter().filter(|(_, member)| !kept(member));
+    Some(lost.map(|(name, _)| format!("`{name}`")).collect())
 }
 
 /// How many unions deep a flatten may nest before it is refused, so a long chain of references
@@ -1504,6 +1556,13 @@ fn dropped_members(
             dropped.push(format!("the members its `{keyword}` describes"));
         }
     }
+    // Members that patterns of several types describe are whole in a map of arbitrary JSON alone.
+    let typed = !target.properties.is_empty()
+        || target.additional.is_some()
+        || target.uniform_pattern.is_some();
+    if source.uninterpreted.contains(&"patternProperties") && (typed || !keeps(None)) {
+        dropped.push("the members its `patternProperties` describes".to_owned());
+    }
     dropped
 }
 
@@ -1560,6 +1619,7 @@ fn lands_intact(
         && source.required.is_empty()
         && source.additional.is_none()
         && source.uniform_pattern.is_none()
+        && !source.uninterpreted.contains(&"patternProperties")
         && source.items.is_none()
         && source.prefix_items.is_none();
     if declares_nothing || (!target_union && kind_of(resolved, &target).is_none()) {
@@ -1845,7 +1905,7 @@ fn read_kind(resolved: &ResolvedDocument, key: &ShapeKey, depth: usize) -> Optio
     }
     match Branch::of(resolved, key) {
         Branch::Through(inner) => read_kind(resolved, &inner, depth.saturating_add(1)),
-        Branch::Union(_) => None,
+        Branch::Union(_) | Branch::Lossy => None,
         Branch::Flattened(_) => Some(Kind::Object),
         Branch::Leaf(view) | Branch::Restricted(view) => kind_of(resolved, &view),
     }
@@ -2483,6 +2543,11 @@ fn reads_strings_only(resolved: &ResolvedDocument, key: &ShapeKey) -> bool {
 /// and the cap answers "ambiguous", which is the direction that degrades rather than guesses.
 const MAX_AMBIGUITY_DEPTH: usize = 4;
 
+/// Why [`Branch::Lossy`] is told apart from no other branch.
+const LOSSY_BRANCH: &str = "one of its branches is arbitrary JSON because its fields would drop \
+                            members, so it accepts the payloads of the others, and they accept its \
+                            payloads without those members";
+
 /// Why the branch tried first would accept a payload meant for the later one, if it would.
 ///
 /// A branch is compared as the type generated for it, which for a nested union is not the
@@ -2525,6 +2590,7 @@ fn swallows_payloads_of(
                     .to_owned(),
             );
         }
+        Branch::Lossy => return Some(LOSSY_BRANCH.to_owned()),
         Branch::Leaf(view) => (view, false),
         Branch::Flattened(view) | Branch::Restricted(view) => (view, true),
     };
@@ -2535,6 +2601,7 @@ fn swallows_payloads_of(
                 .iter()
                 .find_map(|branch| swallows_payloads_of(resolved, earlier, branch, depth));
         }
+        Branch::Lossy => return Some(LOSSY_BRANCH.to_owned()),
         Branch::Leaf(view) | Branch::Restricted(view) => (view, false),
         Branch::Flattened(view) => (view, true),
     };
@@ -2664,6 +2731,11 @@ enum Branch {
     /// As the later branch its payloads may also carry any member its union's branches declare,
     /// which its view does not list, so no earlier object is shown to refuse them.
     Flattened(Box<View>),
+    /// Such a struct that is arbitrary JSON, because its fields would lose members ([`flattens`]).
+    ///
+    /// It reads every payload, and still declares members that an earlier object may drop, so an
+    /// untagged union with it is arbitrary JSON as well.
+    Lossy,
 }
 
 impl Branch {
@@ -2675,13 +2747,14 @@ impl Branch {
         if subtypes.len() >= 2 {
             return Self::Union(subtypes);
         }
-        if view
-            .union
-            .as_deref()
-            .is_some_and(|branches| flattens(resolved, &view, branches))
-        {
-            view.union = None;
-            return Self::Flattened(Box::new(view));
+        let branches = view.union.as_deref();
+        match branches.and_then(|branches| flattens(resolved, &view, branches)) {
+            Some(lost) if lost.is_empty() => {
+                view.union = None;
+                return Self::Flattened(Box::new(view));
+            }
+            Some(_) => return Self::Lossy,
+            None => {}
         }
         // [`key`] gives up on these before it reads their branches, and [`kind_of`] reads them as
         // the arbitrary JSON they become.
@@ -2728,11 +2801,9 @@ enum Kind {
 /// union unmatched, so it is deliberately not folded into some default.
 fn kind_of(resolved: &ResolvedDocument, view: &View) -> Option<Kind> {
     // Members beside a union no branch names are a struct, whatever the union holds.
-    if view
-        .union
-        .as_deref()
-        .is_some_and(|branches| flattens(resolved, view, branches))
-    {
+    if view.union.as_deref().is_some_and(|branches| {
+        flattens(resolved, view, branches).is_some_and(|lost| lost.is_empty())
+    }) {
         return Some(Kind::Object);
     }
     // The open and long tuples [`array`] gives up on are arbitrary JSON, for the reason the
@@ -3049,7 +3120,7 @@ fn overreaches(resolved: &ResolvedDocument, key: &ShapeKey, depth: usize) -> boo
     }
     match Branch::of(resolved, key) {
         Branch::Through(inner) => overreaches(resolved, &inner, depth.saturating_add(1)),
-        Branch::Union(_) | Branch::Flattened(_) | Branch::Restricted(_) => true,
+        Branch::Union(_) | Branch::Flattened(_) | Branch::Lossy | Branch::Restricted(_) => true,
         Branch::Leaf(view) => view_overreaches(resolved, &view, depth),
     }
 }
@@ -3145,9 +3216,11 @@ fn admits_its_kind(resolved: &ResolvedDocument, view: &View) -> bool {
         Branch::Leaf(view) => {
             kind_of(resolved, &view).is_none() && admitted_values(&view).is_none()
         }
-        Branch::Through(_) | Branch::Union(_) | Branch::Flattened(_) | Branch::Restricted(_) => {
-            false
-        }
+        Branch::Through(_)
+        | Branch::Union(_)
+        | Branch::Flattened(_)
+        | Branch::Lossy
+        | Branch::Restricted(_) => false,
     };
     if admitted_values(view).is_some() {
         return false;

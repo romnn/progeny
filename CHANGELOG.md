@@ -101,6 +101,9 @@
   it by that name alone.
 - **Breaking: the `null` of a variant is the union's own.** The variants hold no `Option` and the union
   is one, so a discriminated union with a nullable variant stays an enum where it was arbitrary JSON.
+- **Breaking: a union flattened beside members no longer drops what a branch says of them.** Where a
+  branch types the members it does not name, through `additionalProperties` or `patternProperties`, and
+  a field beside the union would lose some of that, the schema is `serde_json::Value`, which is reported.
 
 ## v0.3.0
 
